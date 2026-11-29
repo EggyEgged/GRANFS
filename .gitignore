@@ -1,0 +1,32 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Upstream kernel tree, tarballs, and build outputs
+/kernel/linux-*/
+/kernel/*.tar.xz
+/kernel/initramfs*
+/kernel/root_install_stage/
+/kernel/root_installer.cpio.gz
+/kernel/fuzz_stage/
+/kernel/fuzz_initramfs.cpio.gz
+/kernel/fuzz_imgs/
+/kernel/*.img
+
+# Kernel & C build artifacts
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+*.a
+modules.order
+Module.symvers
+
+# Test logs & temporary artifacts
+/benches/results/*.log
+*.img
+*.tmp
+*.swp
+*~
+.DS_Store

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config GRANFS_FS
+	tristate "GRANFS (Granola Filesystem) pure-Rust high-performance filesystem"
+	depends on RUST && BLOCK && FS_IOMAP
+	select CRC32
+	select LZ4_COMPRESS
+	select LZ4_DECOMPRESS
+	help
+	  GRANFS (Granola Filesystem) is a high-performance, daily-drivable
+	  filesystem written in Rust featuring Linux iomap direct/buffered I/O,
+	  inline small files, sequential group-commit WAL, dual CoW checkpoints,
+	  hardware CRC32C checksums, and O(1) CoW reflinks & snapshots.

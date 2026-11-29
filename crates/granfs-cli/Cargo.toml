@@ -1,0 +1,30 @@
+[package]
+name = "granfs-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GRANFS (Granola Filesystem) daily-driver CLI utilities: mkfs.granfs, mount.granfs, fsck.granfs, granfs"
+
+[[bin]]
+name = "mkfs-granfs"
+path = "src/bin/mkfs_granfs.rs"
+
+[[bin]]
+name = "mount-granfs"
+path = "src/bin/mount_granfs.rs"
+
+[[bin]]
+name = "fsck-granfs"
+path = "src/bin/fsck_granfs.rs"
+
+[[bin]]
+name = "granfs"
+path = "src/bin/granfs.rs"
+
+[dependencies]
+granfs-io = { path = "../granfs-io" }
+granfs-core = { path = "../granfs-core" }
+granfs-fuse = { path = "../granfs-fuse" }
+clap.workspace = true
+anyhow.workspace = true
+libc.workspace = true

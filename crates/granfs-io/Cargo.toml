@@ -1,0 +1,12 @@
+[package]
+name = "granfs-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GRANFS (Granola Filesystem) pure-Rust io_uring + O_DIRECT block I/O engine"
+
+[dependencies]
+libc.workspace = true
+io-uring.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "meta-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GRANFS pure-Rust metadata, small-file, compressible I/O, and reflink benchmark suite"
+
+[dependencies]
+clap.workspace = true
+libc.workspace = true

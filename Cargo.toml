@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/granfs-io",
+    "crates/granfs-core",
+    "crates/granfs-fuse",
+    "crates/granfs-cli",
+    "benches/meta_bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+libc = "0.2"
+io-uring = "0.7"
+parking_lot = "0.12"
+crc32c = "0.6"
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
+blake3 = { version = "1.5", default-features = false, features = ["pure", "std"] }
+rustc-hash = "2.1"
+clap = { version = "4.5", features = ["derive"] }
+anyhow = "1.0"
+thiserror = "2.0"
+getrandom = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false
+debug = false
+
+[profile.bench]
+inherits = "release"

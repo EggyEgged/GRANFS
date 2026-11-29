@@ -1,0 +1,949 @@
+// SPDX-License-Identifier: GPL-2.0
+//! In-kernel GRANFS inode metadata: inline small files (<= 3.5 KiB), L1-cache contiguous
+//! extent list, FastDir, xattrs, and CoW snapshots.
+
+use crate::allocator::ExtentAllocator;
+use crate::format::{
+    kvec_insert, nonzero_crc, validate_name, BinReader, BinWriter, Timestamp, BLOCK_SIZE_U64,
+    BLOCK_SIZE_USIZE, INLINE_MAX_SIZE, MAX_EXTENTS_PER_INODE, MAX_NAME_LEN, MAX_SYMLINK_LEN,
+    MAX_XATTRS_PER_INODE, MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN,
+};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use kernel::alloc::KVec;
+use kernel::bindings;
+use kernel::prelude::*;
+
+/// Compact 32-byte extent descriptor stored in a contiguous sorted `KVec` (L1-cache friendly!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extent {
+    pub logical_offset: u64,
+    pub logical_len: u64,
+    pub phys_block: u64,
+    pub phys_blocks: u64,
+}
+
+impl Extent {
+    pub fn encode(&self, w: &mut BinWriter) -> Result {
+        w.write_u64(self.logical_offset)?;
+        w.write_u64(self.logical_len)?;
+        w.write_u64(self.phys_block)?;
+        w.write_u64(self.phys_blocks)
+    }
+
+    pub fn decode(r: &mut BinReader<'_>) -> Result<Self> {
+        Ok(Self {
+            logical_offset: r.read_u64()?,
+            logical_len: r.read_u64()?,
+            phys_block: r.read_u64()?,
+            phys_blocks: r.read_u64()?,
+        })
+    }
+}
+
+/// Contiguous sorted extent table with O(log N) binary search and automatic contiguous merging!
+pub struct ExtentList {
+    pub items: KVec<Extent>,
+}
+
+impl ExtentList {
+    pub fn new() -> Self {
+        Self { items: KVec::new() }
+    }
+
+    pub fn clone_list(&self) -> Result<Self> {
+        let mut items = KVec::with_capacity(self.items.len(), GFP_KERNEL)?;
+        for &e in self.items.iter() {
+            items.push(e, GFP_KERNEL)?;
+        }
+        Ok(Self { items })
+    }
+
+    /// Find extent covering `pos`, or the next extent starting after `pos`.
+    #[inline]
+    pub fn find_covering(&self, pos: u64) -> Option<(usize, Extent)> {
+        let idx = match self
+            .items
+            .binary_search_by_key(&pos, |e| e.logical_offset)
+        {
+            Ok(i) => i,
+            Err(0) => return None,
+            Err(i) => i - 1,
+        };
+        let ext = self.items[idx];
+        if pos >= ext.logical_offset && pos < ext.logical_offset + ext.logical_len {
+            Some((idx, ext))
+        } else {
+            None
+        }
+    }
+
+    /// Return the logical offset of the next extent starting strictly after `pos` (for hole lengths & SEEK_DATA).
+    #[inline]
+    pub fn next_extent_after(&self, pos: u64) -> Option<Extent> {
+        let idx = match self
+            .items
+            .binary_search_by_key(&pos, |e| e.logical_offset)
+        {
+            Ok(i) => i,
+            Err(i) => i,
+        };
+        self.items.get(idx).copied()
+    }
+
+    pub fn total_phys_blocks(&self) -> u64 {
+        let mut sum = 0u64;
+        for e in self.items.iter() {
+            sum += e.phys_blocks;
+        }
+        sum
+    }
+
+    /// Splice `[range_start .. range_end)` out of the list (decrementing refcounts of overwritten
+    /// physical blocks in `allocator`) and optionally insert `new_ext`, auto-merging adjacent contiguous runs!
+    pub fn splice_range(
+        &mut self,
+        range_start: u64,
+        range_end: u64,
+        new_ext: Option<Extent>,
+        alloc: Option<&ExtentAllocator>,
+    ) -> Result {
+        self.splice_range_discard(
+            range_start,
+            range_end,
+            new_ext,
+            alloc,
+            core::ptr::null_mut(),
+        )
+    }
+
+    pub fn splice_range_discard(
+        &mut self,
+        range_start: u64,
+        range_end: u64,
+        new_ext: Option<Extent>,
+        alloc: Option<&ExtentAllocator>,
+        discard_bdev: *mut bindings::block_device,
+    ) -> Result {
+        // Walk overlapping extents
+        let mut idx = match self
+            .items
+            .binary_search_by_key(&range_start, |e| e.logical_offset)
+        {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+
+        while idx < self.items.len() {
+            let ext = self.items[idx];
+            let ext_s = ext.logical_offset;
+            let ext_e = ext_s + ext.logical_len;
+            if ext_s >= range_end {
+                break;
+            }
+            if ext_e <= range_start {
+                idx += 1;
+                continue;
+            }
+
+            // Overlaps `[range_start .. range_end)`!
+            let _ = self.items.remove(idx);
+
+            // Compute exact overwritten physical blocks -> dec_ref (+ optional discard)
+            let ov_s = range_start.max(ext_s);
+            let ov_e = range_end.min(ext_e);
+            if let Some(a) = alloc {
+                if ov_e > ov_s {
+                    let skip_blks = (ov_s - ext_s) / BLOCK_SIZE_U64;
+                    let ov_blks = (ov_e - ov_s + BLOCK_SIZE_U64 - 1) / BLOCK_SIZE_U64;
+                    let clamped = ov_blks.min(ext.phys_blocks.saturating_sub(skip_blks));
+                    if clamped > 0 {
+                        a.dec_ref_maybe_discard(ext.phys_block + skip_blks, clamped, discard_bdev);
+                    }
+                }
+            }
+
+            // Left surviving piece
+            if range_start > ext_s {
+                let left_len = range_start - ext_s;
+                let left_blks = left_len / BLOCK_SIZE_U64;
+                if left_blks > 0 {
+                    let _ = kvec_insert(
+                        &mut self.items,
+                        idx,
+                        Extent {
+                            logical_offset: ext_s,
+                            logical_len: left_blks * BLOCK_SIZE_U64,
+                            phys_block: ext.phys_block,
+                            phys_blocks: left_blks,
+                        },
+                        GFP_KERNEL,
+                    );
+                    idx += 1;
+                }
+            }
+
+            // Right surviving piece
+            if range_end < ext_e {
+                let skip_blks = (range_end - ext_s) / BLOCK_SIZE_U64;
+                let right_blks = ext.phys_blocks.saturating_sub(skip_blks);
+                if right_blks > 0 {
+                    let _ = kvec_insert(
+                        &mut self.items,
+                        idx,
+                        Extent {
+                            logical_offset: range_end,
+                            logical_len: right_blks * BLOCK_SIZE_U64,
+                            phys_block: ext.phys_block + skip_blks,
+                            phys_blocks: right_blks,
+                        },
+                        GFP_KERNEL,
+                    );
+                    idx += 1;
+                }
+            }
+        }
+
+        if let Some(ext) = new_ext {
+            self.insert_merged(ext)?;
+        }
+        Ok(())
+    }
+
+    pub fn insert_merged(&mut self, ext: Extent) -> Result {
+        let pos = self
+            .items
+            .binary_search_by_key(&ext.logical_offset, |e| e.logical_offset)
+            .unwrap_or_else(|p| p);
+
+        // Merge with left neighbor if logically AND physically contiguous!
+        if pos > 0 {
+            let prev = &mut self.items[pos - 1];
+            if prev.logical_offset + prev.logical_len == ext.logical_offset
+                && prev.phys_block + prev.phys_blocks == ext.phys_block
+            {
+                prev.logical_len += ext.logical_len;
+                prev.phys_blocks += ext.phys_blocks;
+                // Also merge with right neighbor!
+                if pos < self.items.len() {
+                    let next = self.items[pos];
+                    if self.items[pos - 1].logical_offset + self.items[pos - 1].logical_len
+                        == next.logical_offset
+                        && self.items[pos - 1].phys_block + self.items[pos - 1].phys_blocks
+                            == next.phys_block
+                    {
+                        self.items[pos - 1].logical_len += next.logical_len;
+                        self.items[pos - 1].phys_blocks += next.phys_blocks;
+                        let _ = self.items.remove(pos);
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        // Merge with right neighbor if logically AND physically contiguous!
+        if pos < self.items.len() {
+            let next = &mut self.items[pos];
+            if ext.logical_offset + ext.logical_len == next.logical_offset
+                && ext.phys_block + ext.phys_blocks == next.phys_block
+            {
+                next.logical_offset = ext.logical_offset;
+                next.logical_len += ext.logical_len;
+                next.phys_block = ext.phys_block;
+                next.phys_blocks += ext.phys_blocks;
+                return Ok(());
+            }
+        }
+
+        kvec_insert(&mut self.items, pos, ext, GFP_KERNEL)
+    }
+}
+
+#[inline]
+pub fn fnv1a_hash(name: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+pub struct DirSlot {
+    pub hash: u64,
+    pub name: KVec<u8>,
+    pub ino: u64,
+    pub d_type: u8,
+}
+
+const DIR_HASH_EMPTY: u32 = u32::MAX;
+const DIR_HASH_TOMB: u32 = u32::MAX - 1;
+
+/// Fast directory with:
+/// - Contiguous `slots` array for 17M+ entries/s cache-linear `readdir` with stable offsets
+/// - O(1) open-addressed FNV-1a hash index (`index`) for sub-microsecond `lookup`/`insert`/`remove`!
+pub struct FastDir {
+    pub slots: KVec<Option<DirSlot>>,
+    pub free_slots: KVec<usize>,
+    pub count: usize,
+    index: KVec<u32>,
+    index_used: usize,
+}
+
+impl FastDir {
+    pub fn new() -> Self {
+        Self {
+            slots: KVec::new(),
+            free_slots: KVec::new(),
+            count: 0,
+            index: KVec::new(),
+            index_used: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn rebuild_index(&mut self, new_cap: usize) -> Result {
+        let cap = new_cap.next_power_of_two().max(16);
+        let mut tbl = KVec::with_capacity(cap, GFP_KERNEL)?;
+        tbl.resize(cap, DIR_HASH_EMPTY, GFP_KERNEL)?;
+        let mask = cap - 1;
+        let mut used = 0usize;
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            if let Some(ent) = slot {
+                let mut b = (ent.hash as usize) & mask;
+                while tbl[b] != DIR_HASH_EMPTY {
+                    b = (b + 1) & mask;
+                }
+                tbl[b] = slot_idx as u32;
+                used += 1;
+            }
+        }
+        self.index = tbl;
+        self.index_used = used;
+        Ok(())
+    }
+
+    #[inline]
+    fn find_slot_with_hash(&self, name: &[u8], h: u64) -> Option<(usize, usize)> {
+        if self.index.is_empty() {
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if let Some(ent) = slot {
+                    if ent.hash == h && ent.name.as_slice() == name {
+                        return Some((idx, usize::MAX));
+                    }
+                }
+            }
+            return None;
+        }
+        let mask = self.index.len() - 1;
+        let mut b = (h as usize) & mask;
+        loop {
+            let v = self.index[b];
+            if v == DIR_HASH_EMPTY {
+                return None;
+            }
+            if v != DIR_HASH_TOMB {
+                let idx = v as usize;
+                if let Some(ent) = &self.slots[idx] {
+                    if ent.hash == h && ent.name.as_slice() == name {
+                        return Some((idx, b));
+                    }
+                }
+            }
+            b = (b + 1) & mask;
+        }
+    }
+
+    pub fn lookup(&self, name: &[u8]) -> Option<u64> {
+        let h = fnv1a_hash(name);
+        let (idx, _) = self.find_slot_with_hash(name, h)?;
+        self.slots[idx].as_ref().map(|e| e.ino)
+    }
+
+    pub fn insert(&mut self, name: &[u8], ino: u64, d_type: u8) -> Result<Option<u64>> {
+        let h = fnv1a_hash(name);
+        if let Some((idx, _)) = self.find_slot_with_hash(name, h) {
+            if let Some(ent) = &mut self.slots[idx] {
+                let old = ent.ino;
+                ent.ino = ino;
+                ent.d_type = d_type;
+                return Ok(Some(old));
+            }
+        }
+
+        let mut owned = KVec::with_capacity(name.len(), GFP_KERNEL)?;
+        owned.extend_from_slice(name, GFP_KERNEL)?;
+        let entry = DirSlot {
+            hash: h,
+            name: owned,
+            ino,
+            d_type,
+        };
+        let slot_idx = if let Some(idx) = self.free_slots.pop() {
+            self.slots[idx] = Some(entry);
+            idx
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(entry), GFP_KERNEL)?;
+            idx
+        };
+        self.count += 1;
+
+        // Upgrade to O(1) hash index once dir has > 8 entries, and keep load factor <= 60%.
+        if self.index.is_empty() {
+            if self.count > 8 {
+                self.rebuild_index(32)?;
+            }
+        } else {
+            if (self.index_used + 1) * 10 >= self.index.len() * 6 {
+                let target = (self.count * 2).max(self.index.len() * 2);
+                self.rebuild_index(target)?;
+            } else {
+                let mask = self.index.len() - 1;
+                let mut b = (h as usize) & mask;
+                loop {
+                    let v = self.index[b];
+                    if v == DIR_HASH_EMPTY {
+                        self.index[b] = slot_idx as u32;
+                        self.index_used += 1;
+                        break;
+                    }
+                    if v == DIR_HASH_TOMB {
+                        self.index[b] = slot_idx as u32;
+                        break;
+                    }
+                    b = (b + 1) & mask;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn remove(&mut self, name: &[u8]) -> Option<u64> {
+        let h = fnv1a_hash(name);
+        let (idx, bucket) = self.find_slot_with_hash(name, h)?;
+        let ino = self.slots[idx].as_ref()?.ino;
+        self.slots[idx] = None;
+        let _ = self.free_slots.push(idx, GFP_KERNEL);
+        self.count = self.count.saturating_sub(1);
+        if bucket != usize::MAX && bucket < self.index.len() {
+            self.index[bucket] = DIR_HASH_TOMB;
+        }
+        Some(ino)
+    }
+
+    pub fn clone_dir(&self) -> Result<Self> {
+        let mut d = Self::new();
+        for slot in self.slots.iter() {
+            if let Some(ent) = slot {
+                d.insert(ent.name.as_slice(), ent.ino, ent.d_type)?;
+            }
+        }
+        Ok(d)
+    }
+}
+
+pub struct XattrItem {
+    pub name: KVec<u8>,
+    pub value: KVec<u8>,
+}
+
+/// Strictly validate a decoded physical extent against `[data_start, total_blocks)`.
+#[inline]
+pub fn validate_extent(ext: &Extent, data_start: u64, total_blocks: u64) -> Result {
+    if ext.phys_blocks == 0 || ext.logical_len == 0 {
+        return Err(EINVAL);
+    }
+    if (ext.logical_offset & (BLOCK_SIZE_U64 - 1)) != 0 {
+        return Err(EINVAL);
+    }
+    let expected_len = ext.phys_blocks.checked_mul(BLOCK_SIZE_U64).ok_or(EINVAL)?;
+    if ext.logical_len != expected_len {
+        return Err(EINVAL);
+    }
+    if ext.logical_offset.checked_add(ext.logical_len).is_none() {
+        return Err(EINVAL);
+    }
+    if ext.phys_block < data_start {
+        return Err(EINVAL);
+    }
+    let phys_end = ext.phys_block.checked_add(ext.phys_blocks).ok_or(EINVAL)?;
+    if phys_end > total_blocks {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+pub struct InodeMeta {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub rdev: u32,
+    pub fs_flags: u32,
+    pub size: u64,
+    pub atime: Timestamp,
+    pub mtime: Timestamp,
+    pub ctime: Timestamp,
+    pub is_inline: bool,
+    pub inline_data: KVec<u8>,
+    pub extents: ExtentList,
+    /// Per-4 KiB logical block hardware CRC32C table (0 = unset/hole; non-zero = `nonzero_crc(crc)`).
+    pub block_crcs: KVec<u32>,
+    pub dir: FastDir,
+    pub symlink: KVec<u8>,
+    pub xattrs: KVec<XattrItem>,
+}
+
+impl InodeMeta {
+    #[inline]
+    pub fn set_block_crc(&mut self, blk_idx: usize, crc: u32) -> Result {
+        if blk_idx >= self.block_crcs.len() {
+            self.block_crcs.resize(blk_idx + 1, 0, GFP_KERNEL)?;
+        }
+        self.block_crcs[blk_idx] = nonzero_crc(crc);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn get_block_crc(&self, blk_idx: usize) -> Option<u32> {
+        let v = *self.block_crcs.get(blk_idx)?;
+        if v == 0 {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    #[inline]
+    pub fn truncate_block_crcs(&mut self, new_size: u64) {
+        let keep = bytes_to_blocks(new_size) as usize;
+        if keep < self.block_crcs.len() {
+            self.block_crcs.truncate(keep);
+        }
+    }
+
+    #[inline]
+    pub fn clear_block_crc_range(&mut self, start_blk: usize, count: usize) {
+        let end = start_blk.saturating_add(count).min(self.block_crcs.len());
+        if start_blk < end {
+            self.block_crcs.as_mut_slice()[start_blk..end].fill(0);
+        }
+    }
+}
+
+/// Core refcounted in-kernel GRANFS inode payload (`inode->i_private` & `GranfsSb` table).
+pub struct GranfsInode {
+    pub ino: u64,
+    pub refcount: AtomicU32,
+    pub is_inline_atomic: AtomicBool,
+    pub has_shared_extents: AtomicBool,
+    lock: UnsafeCell<bindings::rw_semaphore>,
+    meta: UnsafeCell<InodeMeta>,
+}
+
+unsafe impl Send for GranfsInode {}
+unsafe impl Sync for GranfsInode {}
+
+impl GranfsInode {
+    pub fn new(ino: u64, mode: u32, uid: u32, gid: u32, nlink: u32) -> Result<*mut Self> {
+        Self::new_with_rdev(ino, mode, uid, gid, nlink, 0)
+    }
+
+    pub fn new_with_rdev(
+        ino: u64,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        nlink: u32,
+        rdev: u32,
+    ) -> Result<*mut Self> {
+        let now = Timestamp::now();
+        let is_reg = (mode & (bindings::S_IFMT as u32)) == (bindings::S_IFREG as u32);
+        let node = KBox::new(
+            Self {
+                ino,
+                refcount: AtomicU32::new(1),
+                is_inline_atomic: AtomicBool::new(is_reg),
+                has_shared_extents: AtomicBool::new(false),
+                lock: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+                meta: UnsafeCell::new(InodeMeta {
+                    mode,
+                    uid,
+                    gid,
+                    nlink,
+                    rdev,
+                    fs_flags: 0,
+                    size: 0,
+                    atime: now,
+                    mtime: now,
+                    ctime: now,
+                    is_inline: is_reg,
+                    inline_data: KVec::new(),
+                    extents: ExtentList::new(),
+                    block_crcs: KVec::new(),
+                    dir: FastDir::new(),
+                    symlink: KVec::new(),
+                    xattrs: KVec::new(),
+                }),
+            },
+            GFP_KERNEL,
+        )?;
+        let ptr = KBox::into_raw(node);
+        unsafe {
+            bindings::granfs_rwsem_init((*ptr).lock.get());
+        }
+        Ok(ptr)
+    }
+
+    #[inline]
+    pub fn inc_ref(&self) {
+        self.refcount.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Decrement refcount and free `GranfsInode` when last reference drops.
+    pub unsafe fn dec_ref(ptr: *mut Self) {
+        if ptr.is_null() {
+            return;
+        }
+        if unsafe { (*ptr).refcount.fetch_sub(1, Ordering::AcqRel) } == 1 {
+            drop(unsafe { KBox::from_raw(ptr) });
+        }
+    }
+
+    #[inline]
+    pub fn read<R>(&self, f: impl FnOnce(&InodeMeta) -> R) -> R {
+        unsafe {
+            bindings::granfs_rwsem_down_read(self.lock.get());
+            let r = f(&*self.meta.get());
+            bindings::granfs_rwsem_up_read(self.lock.get());
+            r
+        }
+    }
+
+    #[inline]
+    pub fn write<R>(&self, f: impl FnOnce(&mut InodeMeta) -> R) -> R {
+        unsafe {
+            bindings::granfs_rwsem_down_write(self.lock.get());
+            let r = f(&mut *self.meta.get());
+            bindings::granfs_rwsem_up_write(self.lock.get());
+            r
+        }
+    }
+
+    /// Encode inode into GKC2 (v2) checkpoint format (includes `rdev`, `fs_flags`, `block_crcs`).
+    pub fn encode(&self, w: &mut BinWriter) -> Result {
+        self.read(|m| {
+            w.write_u64(self.ino)?;
+            w.write_u32(m.mode)?;
+            w.write_u32(m.uid)?;
+            w.write_u32(m.gid)?;
+            w.write_u32(m.nlink)?;
+            w.write_u32(m.rdev)?;
+            w.write_u32(m.fs_flags)?;
+            w.write_u64(m.size)?;
+            m.atime.encode(w)?;
+            m.mtime.encode(w)?;
+            m.ctime.encode(w)?;
+            w.write_u8(u8::from(m.is_inline))?;
+            w.write_len_prefixed(m.inline_data.as_slice())?;
+            w.write_u32(m.extents.items.len() as u32)?;
+            for ext in m.extents.items.iter() {
+                ext.encode(w)?;
+            }
+            w.write_u32(m.block_crcs.len() as u32)?;
+            for &crc in m.block_crcs.iter() {
+                w.write_u32(crc)?;
+            }
+            w.write_u32(m.dir.count as u32)?;
+            for slot in m.dir.slots.iter() {
+                if let Some(ent) = slot {
+                    w.write_len_prefixed(ent.name.as_slice())?;
+                    w.write_u64(ent.ino)?;
+                    w.write_u8(ent.d_type)?;
+                }
+            }
+            w.write_len_prefixed(m.symlink.as_slice())?;
+            w.write_u32(m.xattrs.len() as u32)?;
+            for xa in m.xattrs.iter() {
+                w.write_len_prefixed(xa.name.as_slice())?;
+                w.write_len_prefixed(xa.value.as_slice())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Zero-trust validated decode supporting both v2 (`GKC2`) and legacy v1 (`GKCP`) checkpoints.
+    pub fn decode_validated(
+        r: &mut BinReader<'_>,
+        data_start: u64,
+        total_blocks: u64,
+        is_v2: bool,
+    ) -> Result<*mut Self> {
+        let ino = r.read_u64()?;
+        if ino == 0 {
+            return Err(EINVAL);
+        }
+        let mode = r.read_u32()?;
+        let uid = r.read_u32()?;
+        let gid = r.read_u32()?;
+        let nlink = r.read_u32()?;
+        let (rdev, fs_flags) = if is_v2 {
+            (r.read_u32()?, r.read_u32()?)
+        } else {
+            (0, 0)
+        };
+        let size = r.read_u64()?;
+        let atime = Timestamp::decode(r)?;
+        let mtime = Timestamp::decode(r)?;
+        let ctime = Timestamp::decode(r)?;
+        let is_inline = r.read_u8()? != 0;
+        let inline_slice = r.read_len_prefixed_capped(INLINE_MAX_SIZE)?;
+        let ext_cnt = r.read_u32()? as usize;
+        if ext_cnt > MAX_EXTENTS_PER_INODE || ext_cnt.saturating_mul(32) > r.remaining() {
+            return Err(EINVAL);
+        }
+        let mut extents = ExtentList::new();
+        for _ in 0..ext_cnt {
+            let ext = Extent::decode(r)?;
+            validate_extent(&ext, data_start, total_blocks)?;
+            extents.items.push(ext, GFP_KERNEL)?;
+        }
+        let mut block_crcs = KVec::new();
+        if is_v2 {
+            let crc_cnt = r.read_u32()? as usize;
+            if crc_cnt.saturating_mul(4) > r.remaining() {
+                return Err(EINVAL);
+            }
+            block_crcs = KVec::with_capacity(crc_cnt, GFP_KERNEL)?;
+            for _ in 0..crc_cnt {
+                block_crcs.push(r.read_u32()?, GFP_KERNEL)?;
+            }
+        }
+        let dir_cnt = r.read_u32()? as usize;
+        if dir_cnt.saturating_mul(13) > r.remaining() {
+            return Err(EINVAL);
+        }
+        let mut dir = FastDir::new();
+        for _ in 0..dir_cnt {
+            let name = r.read_len_prefixed_capped(MAX_NAME_LEN)?;
+            validate_name(name)?;
+            let cino = r.read_u64()?;
+            if cino == 0 {
+                return Err(EINVAL);
+            }
+            let dt = r.read_u8()?;
+            dir.insert(name, cino, dt)?;
+        }
+        let sym_slice = r.read_len_prefixed_capped(MAX_SYMLINK_LEN)?;
+        let xa_cnt = r.read_u32()? as usize;
+        if xa_cnt > MAX_XATTRS_PER_INODE {
+            return Err(EINVAL);
+        }
+        let mut xattrs = KVec::with_capacity(xa_cnt, GFP_KERNEL)?;
+        for _ in 0..xa_cnt {
+            let n = r.read_len_prefixed_capped(MAX_XATTR_NAME_LEN)?;
+            if n.is_empty() {
+                return Err(EINVAL);
+            }
+            let v = r.read_len_prefixed_capped(MAX_XATTR_VALUE_LEN)?;
+            let mut name = KVec::with_capacity(n.len(), GFP_KERNEL)?;
+            name.extend_from_slice(n, GFP_KERNEL)?;
+            let mut value = KVec::with_capacity(v.len(), GFP_KERNEL)?;
+            value.extend_from_slice(v, GFP_KERNEL)?;
+            xattrs.push(XattrItem { name, value }, GFP_KERNEL)?;
+        }
+
+        let ptr = Self::new_with_rdev(ino, mode, uid, gid, nlink, rdev)?;
+        unsafe {
+            (*ptr).is_inline_atomic.store(is_inline, Ordering::Release);
+            (*ptr).write(|m| -> Result {
+                m.fs_flags = fs_flags;
+                m.size = size;
+                m.atime = atime;
+                m.mtime = mtime;
+                m.ctime = ctime;
+                m.is_inline = is_inline;
+                m.inline_data.extend_from_slice(inline_slice, GFP_KERNEL)?;
+                m.extents = extents;
+                m.block_crcs = block_crcs;
+                m.dir = dir;
+                m.symlink.extend_from_slice(sym_slice, GFP_KERNEL)?;
+                m.xattrs = xattrs;
+                Ok(())
+            })?;
+        }
+        Ok(ptr)
+    }
+
+    #[inline]
+    pub fn mode_to_dtype(mode: u32) -> u8 {
+        match mode & (bindings::S_IFMT as u32) {
+            x if x == bindings::S_IFREG as u32 => bindings::DT_REG as u8,
+            x if x == bindings::S_IFDIR as u32 => bindings::DT_DIR as u8,
+            x if x == bindings::S_IFLNK as u32 => bindings::DT_LNK as u8,
+            x if x == bindings::S_IFIFO as u32 => bindings::DT_FIFO as u8,
+            x if x == bindings::S_IFCHR as u32 => bindings::DT_CHR as u8,
+            x if x == bindings::S_IFBLK as u32 => bindings::DT_BLK as u8,
+            x if x == bindings::S_IFSOCK as u32 => bindings::DT_SOCK as u8,
+            _ => bindings::DT_UNKNOWN as u8,
+        }
+    }
+}
+
+/// Frozen read-only point-in-time CoW snapshot metadata.
+pub struct SnapEntry {
+    pub ino: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u32,
+    pub size: u64,
+    pub is_inline: bool,
+    pub inline_data: KVec<u8>,
+    pub extents: ExtentList,
+    pub dir: FastDir,
+    pub symlink: KVec<u8>,
+}
+
+pub struct Snapshot {
+    pub id: u64,
+    pub name: KVec<u8>,
+    pub entries: KVec<SnapEntry>,
+}
+
+impl Snapshot {
+    pub fn find(&self, ino: u64) -> Option<&SnapEntry> {
+        let idx = self.entries.binary_search_by_key(&ino, |e| e.ino).ok()?;
+        Some(&self.entries[idx])
+    }
+
+    pub fn encode(&self, w: &mut BinWriter) -> Result {
+        w.write_u64(self.id)?;
+        w.write_len_prefixed(self.name.as_slice())?;
+        w.write_u32(self.entries.len() as u32)?;
+        for e in self.entries.iter() {
+            w.write_u64(e.ino)?;
+            w.write_u32(e.mode)?;
+            w.write_u32(e.uid)?;
+            w.write_u32(e.gid)?;
+            w.write_u32(e.rdev)?;
+            w.write_u64(e.size)?;
+            w.write_u8(u8::from(e.is_inline))?;
+            w.write_len_prefixed(e.inline_data.as_slice())?;
+            w.write_u32(e.extents.items.len() as u32)?;
+            for ext in e.extents.items.iter() {
+                ext.encode(w)?;
+            }
+            w.write_u32(e.dir.count as u32)?;
+            for slot in e.dir.slots.iter() {
+                if let Some(ent) = slot {
+                    w.write_len_prefixed(ent.name.as_slice())?;
+                    w.write_u64(ent.ino)?;
+                    w.write_u8(ent.d_type)?;
+                }
+            }
+            w.write_len_prefixed(e.symlink.as_slice())?;
+        }
+        Ok(())
+    }
+
+    pub fn decode_validated(
+        r: &mut BinReader<'_>,
+        data_start: u64,
+        total_blocks: u64,
+        is_v2: bool,
+    ) -> Result<Self> {
+        let id = r.read_u64()?;
+        let name_b = r.read_len_prefixed_capped(MAX_NAME_LEN)?;
+        validate_name(name_b)?;
+        let mut name = KVec::with_capacity(name_b.len(), GFP_KERNEL)?;
+        name.extend_from_slice(name_b, GFP_KERNEL)?;
+        let count = r.read_u32()? as usize;
+        if count.saturating_mul(32) > r.remaining() {
+            return Err(EINVAL);
+        }
+        let mut entries = KVec::with_capacity(count, GFP_KERNEL)?;
+        for _ in 0..count {
+            let ino = r.read_u64()?;
+            if ino == 0 {
+                return Err(EINVAL);
+            }
+            let mode = r.read_u32()?;
+            let uid = r.read_u32()?;
+            let gid = r.read_u32()?;
+            let rdev = if is_v2 { r.read_u32()? } else { 0 };
+            let size = r.read_u64()?;
+            let is_inline = r.read_u8()? != 0;
+            let inl = r.read_len_prefixed_capped(INLINE_MAX_SIZE)?;
+            let mut inline_data = KVec::with_capacity(inl.len(), GFP_KERNEL)?;
+            inline_data.extend_from_slice(inl, GFP_KERNEL)?;
+            let ext_n = r.read_u32()? as usize;
+            if ext_n > MAX_EXTENTS_PER_INODE || ext_n.saturating_mul(32) > r.remaining() {
+                return Err(EINVAL);
+            }
+            let mut extents = ExtentList::new();
+            for _ in 0..ext_n {
+                let ext = Extent::decode(r)?;
+                validate_extent(&ext, data_start, total_blocks)?;
+                extents.items.push(ext, GFP_KERNEL)?;
+            }
+            let dir_n = r.read_u32()? as usize;
+            if dir_n.saturating_mul(13) > r.remaining() {
+                return Err(EINVAL);
+            }
+            let mut dir = FastDir::new();
+            for _ in 0..dir_n {
+                let dname = r.read_len_prefixed_capped(MAX_NAME_LEN)?;
+                validate_name(dname)?;
+                let dino = r.read_u64()?;
+                let dt = r.read_u8()?;
+                dir.insert(dname, dino, dt)?;
+            }
+            let sym_b = r.read_len_prefixed_capped(MAX_SYMLINK_LEN)?;
+            let mut symlink = KVec::with_capacity(sym_b.len(), GFP_KERNEL)?;
+            symlink.extend_from_slice(sym_b, GFP_KERNEL)?;
+            entries.push(
+                SnapEntry {
+                    ino,
+                    mode,
+                    uid,
+                    gid,
+                    rdev,
+                    size,
+                    is_inline,
+                    inline_data,
+                    extents,
+                    dir,
+                    symlink,
+                },
+                GFP_KERNEL,
+            )?;
+        }
+        entries.sort_unstable_by_key(|e| e.ino);
+        Ok(Self { id, name, entries })
+    }
+}
+
+/// Convert byte length to 4 KiB blocks rounding up.
+#[inline]
+pub fn bytes_to_blocks(bytes: u64) -> u64 {
+    (bytes + BLOCK_SIZE_U64 - 1) / BLOCK_SIZE_U64
+}
+
+#[inline]
+pub fn stat_blocks_from_meta(m: &InodeMeta) -> u64 {
+    if m.is_inline {
+        if m.inline_data.is_empty() {
+            0
+        } else {
+            ((m.inline_data.len() + 511) / 512) as u64
+        }
+    } else {
+        m.extents.total_phys_blocks() * ((BLOCK_SIZE_USIZE / 512) as u64)
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "granfs-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GRANFS (Granola Filesystem) core engine: on-disk format, WAL, CoW extents, compression, checksums, snapshots"
+
+[dependencies]
+granfs-io = { path = "../granfs-io" }
+libc.workspace = true
+parking_lot.workspace = true
+crc32c.workspace = true
+lz4_flex.workspace = true
+blake3.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+getrandom.workspace = true

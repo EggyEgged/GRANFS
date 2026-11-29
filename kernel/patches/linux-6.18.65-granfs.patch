@@ -1,0 +1,98 @@
+--- a/fs/Kconfig
++++ b/fs/Kconfig
+@@ -51,6 +51,7 @@
+ source "fs/btrfs/Kconfig"
+ source "fs/nilfs2/Kconfig"
+ source "fs/f2fs/Kconfig"
++source "fs/granfs/Kconfig"
+ source "fs/zonefs/Kconfig"
+ 
+ endif # BLOCK
+--- a/fs/Makefile
++++ b/fs/Makefile
+@@ -121,6 +121,7 @@
+ obj-$(CONFIG_BTRFS_FS)		+= btrfs/
+ obj-$(CONFIG_GFS2_FS)           += gfs2/
+ obj-$(CONFIG_F2FS_FS)		+= f2fs/
++obj-$(CONFIG_GRANFS_FS)		+= granfs/
+ obj-$(CONFIG_CEPH_FS)		+= ceph/
+ obj-$(CONFIG_PSTORE)		+= pstore/
+ obj-$(CONFIG_EFIVAR_FS)		+= efivarfs/
+--- a/rust/helpers/helpers.c
++++ b/rust/helpers/helpers.c
+@@ -29,6 +29,7 @@
+ #include "err.c"
+ #include "irq.c"
+ #include "fs.c"
++#include "granfs.c"
+ #include "io.c"
+ #include "jump_label.c"
+ #include "kunit.c"
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -36,6 +36,7 @@
+ #include <drm/drm_ioctl.h>
+ #include <kunit/test.h>
+ #include <linux/auxiliary_bus.h>
++#include <linux/bio.h>
+ #include <linux/bitmap.h>
+ #include <linux/blk-mq.h>
+ #include <linux/blk_types.h>
+@@ -46,6 +47,7 @@
+ #include <linux/cpu.h>
+ #include <linux/cpufreq.h>
+ #include <linux/cpumask.h>
++#include <linux/crc32.h>
+ #include <linux/cred.h>
+ #include <linux/debugfs.h>
+ #include <linux/device/faux.h>
+@@ -53,24 +55,34 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/errname.h>
+ #include <linux/ethtool.h>
++#include <linux/falloc.h>
+ #include <linux/fdtable.h>
++#include <linux/capability.h>
+ #include <linux/file.h>
++#include <linux/fileattr.h>
+ #include <linux/firmware.h>
++#include <linux/fs_context.h>
++#include <linux/fs_parser.h>
+ #include <linux/interrupt.h>
+ #include <linux/fs.h>
++#include <linux/iomap.h>
+ #include <linux/ioport.h>
+ #include <linux/jiffies.h>
+ #include <linux/jump_label.h>
++#include <linux/lz4.h>
+ #include <linux/mdio.h>
+ #include <linux/mm.h>
+ #include <linux/miscdevice.h>
+ #include <linux/of_device.h>
++#include <linux/pagemap.h>
+ #include <linux/pci.h>
+ #include <linux/phy.h>
+ #include <linux/pid_namespace.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+ #include <linux/poll.h>
++#include <linux/posix_acl.h>
++#include <linux/posix_acl_xattr.h>
+ #include <linux/property.h>
+ #include <linux/random.h>
+ #include <linux/refcount.h>
+@@ -78,11 +90,14 @@
+ #include <linux/sched.h>
+ #include <linux/security.h>
+ #include <linux/slab.h>
++#include <linux/statfs.h>
+ #include <linux/task_work.h>
+ #include <linux/tracepoint.h>
++#include <linux/uio.h>
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
+ #include <linux/xarray.h>
++#include <linux/xattr.h>
+ #include <trace/events/rust_sample.h>
+ 
+ #if defined(CONFIG_DRM_PANIC_SCREEN_QR_CODE)
