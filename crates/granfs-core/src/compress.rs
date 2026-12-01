@@ -45,7 +45,45 @@ pub fn maybe_compress_extent(mode: CompressionMode, raw: &[u8]) -> Option<Vec<u8
 }
 
 /// Decompress an LZ4-compressed extent payload into exact `expected_len` uncompressed bytes.
+///
+/// `expected_len` is the extent's logical length (callers validate it against `MAX_RAW_EXTENT`
+/// first), so the output allocation is bounded and a "decompression bomb" cannot exceed it; a
+/// payload that decodes to any other length is corrupt.
 pub fn decompress_extent(compressed: &[u8], expected_len: usize) -> FsResult<Vec<u8>> {
-    lz4_flex::block::decompress(compressed, expected_len)
-        .map_err(|e| FsError::Corrupt(format!("LZ4 decompression failed: {e}")))
+    let out = lz4_flex::block::decompress(compressed, expected_len)
+        .map_err(|e| FsError::Corrupt(format!("LZ4 decompression failed: {e}")))?;
+    if out.len() != expected_len {
+        return Err(FsError::Corrupt(format!(
+            "LZ4 extent decoded to {} bytes, expected {expected_len}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+thread_local! {
+    static TL_DECOMP_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Decompress an LZ4-compressed extent payload into a reusable thread-local buffer and pass the
+/// exact `expected_len` slice to `f`, eliminating per-read heap allocations on compressed extents.
+pub fn with_decompressed_extent<R>(
+    compressed: &[u8],
+    expected_len: usize,
+    f: impl FnOnce(&[u8]) -> FsResult<R>,
+) -> FsResult<R> {
+    TL_DECOMP_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < expected_len {
+            buf.resize(expected_len, 0);
+        }
+        let n = lz4_flex::block::decompress_into(compressed, &mut buf[..expected_len])
+            .map_err(|e| FsError::Corrupt(format!("LZ4 decompression failed: {e}")))?;
+        if n != expected_len {
+            return Err(FsError::Corrupt(format!(
+                "LZ4 extent decoded to {n} bytes, expected {expected_len}"
+            )));
+        }
+        f(&buf[..expected_len])
+    })
 }

@@ -1,7 +1,15 @@
 use crate::error::{FsError, FsResult};
 
 pub const GRANFS_MAGIC: [u8; 8] = *b"GRANFS01";
-pub const GRANFS_VERSION: u32 = 1;
+/// On-disk format version written by this code.
+///
+/// * v1: original format (32-byte WAL frame header, no `wal_epoch`). Also what the in-kernel module
+///   currently writes. Still *decodable* so `fsck-granfs` can inspect kernel volumes.
+/// * v2: authenticated/chained WAL frames (`volume_uuid`, `ring_epoch`, `prev_seq` in a 64-byte
+///   header) and `Superblock::wal_epoch`. Userspace `mount` requires v2.
+pub const GRANFS_VERSION: u32 = 2;
+/// Oldest superblock version `Superblock::decode` accepts.
+pub const GRANFS_MIN_DECODE_VERSION: u32 = 1;
 pub const BLOCK_SIZE: u32 = 4096;
 pub const BLOCK_SIZE_U64: u64 = 4096;
 pub const BLOCK_SIZE_USIZE: usize = 4096;
@@ -14,6 +22,15 @@ pub const MAX_COMPRESSED_CHUNK: usize = 128 * 1024;
 
 /// Maximum uncompressed extent size (1 MiB) for contiguous high-throughput sequential I/O.
 pub const MAX_RAW_EXTENT: usize = 1024 * 1024;
+
+/// Hard upper bound for the WAL ring (1 GiB). Recovery scans the whole ring in memory.
+pub const MAX_WAL_BLOCKS: u64 = 262_144;
+/// Hard upper bound for one checkpoint slot (128 MiB; what `mkfs` never exceeds).
+pub const MAX_CHECKPOINT_BLOCKS: u64 = 32_768;
+/// Hard cap on a checkpoint's uncompressed size (1 GiB).
+pub const MAX_CHECKPOINT_RAW_BYTES: u64 = 1 << 30;
+/// Smallest possible encoding of one `Inode` (used to bound allocations from on-disk counts).
+pub const MIN_ENCODED_INODE_BYTES: usize = 90;
 
 pub const ROOT_INO: u64 = 1;
 pub const VIRTUAL_CONTROL_INO_BASE: u64 = 1u64 << 60;
@@ -91,6 +108,9 @@ pub struct Superblock {
     pub next_ino: u64,
     pub uuid: [u8; 16],
     pub label: [u8; 64],
+    /// Ring epoch in force when the active checkpoint was written (v2+; 0 for v1 images).
+    /// WAL frames with a smaller epoch are never replayed.
+    pub wal_epoch: u64,
 }
 
 impl Superblock {
@@ -120,6 +140,9 @@ impl Superblock {
         w.write_u64(self.next_ino);
         w.write_bytes(&self.uuid);
         w.write_bytes(&self.label);
+        if self.version >= 2 {
+            w.write_u64(self.wal_epoch);
+        }
 
         let body = w.into_vec();
         let csum = crc32c::crc32c(&body);
@@ -138,7 +161,7 @@ impl Superblock {
             return Err(FsError::Corrupt("invalid GRANFS superblock magic".into()));
         }
         let version = r.read_u32()?;
-        if version != GRANFS_VERSION {
+        if !(GRANFS_MIN_DECODE_VERSION..=GRANFS_VERSION).contains(&version) {
             return Err(FsError::Corrupt(format!("unsupported GRANFS version {version}")));
         }
         let block_size = r.read_u32()?;
@@ -165,6 +188,7 @@ impl Superblock {
         let next_ino = r.read_u64()?;
         let uuid = r.read_fixed::<16>()?;
         let label = r.read_fixed::<64>()?;
+        let wal_epoch = if version >= 2 { r.read_u64()? } else { 0 };
 
         let body_len = r.pos();
         let expected_csum = u32::from_le_bytes(
@@ -203,7 +227,58 @@ impl Superblock {
             next_ino,
             uuid,
             label,
+            wal_epoch,
         })
+    }
+
+    /// Validate the region layout against the real device before anything is allocated or read
+    /// based on it. Every region must lie inside the device, regions must be ordered and
+    /// non-overlapping, and every size must be within its hard upper bound.
+    ///
+    /// Layout (all in 4 KiB blocks): `[0,2)` superblocks, then WAL ring, checkpoint slot A,
+    /// checkpoint slot B (in any order but disjoint), then the data area up to `total_blocks`.
+    pub fn validate_geometry(&self, device_blocks: u64) -> FsResult<()> {
+        let bad = |what: &str| Err(FsError::Corrupt(format!("invalid superblock geometry: {what}")));
+        if self.total_blocks < 16 || self.total_blocks > device_blocks {
+            return bad("total_blocks does not fit the device");
+        }
+        if self.wal_block_count == 0 || self.wal_block_count > MAX_WAL_BLOCKS {
+            return bad("wal_block_count out of range");
+        }
+        if self.checkpoint_max_blocks == 0 || self.checkpoint_max_blocks > MAX_CHECKPOINT_BLOCKS {
+            return bad("checkpoint_max_blocks out of range");
+        }
+        if self.active_checkpoint > 1 {
+            return bad("active_checkpoint must be 0 or 1");
+        }
+        if !(1..=64).contains(&self.num_alloc_groups) {
+            return bad("num_alloc_groups out of range");
+        }
+        let slot_bytes = self.checkpoint_max_blocks * BLOCK_SIZE_U64;
+        if self.checkpoint_a_bytes > slot_bytes || self.checkpoint_b_bytes > slot_bytes {
+            return bad("checkpoint byte length exceeds its slot");
+        }
+        let regions = [
+            (self.wal_start_block, self.wal_block_count),
+            (self.checkpoint_a_block, self.checkpoint_max_blocks),
+            (self.checkpoint_b_block, self.checkpoint_max_blocks),
+        ];
+        let mut sorted = regions;
+        sorted.sort_unstable();
+        let mut next_free = 2u64; // blocks 0 and 1 are the superblocks
+        for (start, len) in sorted {
+            if start < next_free {
+                return bad("regions overlap or intrude on the superblocks");
+            }
+            next_free = match start.checked_add(len) {
+                Some(end) => end,
+                None => return bad("region end overflows"),
+            };
+        }
+        if self.data_start_block < next_free || self.data_start_block >= self.total_blocks {
+            return bad("data area overlaps metadata or is empty");
+        }
+        Ok(())
     }
 
     pub fn label_str(&self) -> String {
@@ -307,6 +382,13 @@ impl<'a> BinReader<'a> {
     #[inline]
     pub fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
+    }
+
+    /// Capacity that is safe to pre-allocate for `count` untrusted on-disk items that each occupy
+    /// at least `min_item_bytes` encoded bytes: never more than the buffer could possibly hold.
+    #[inline]
+    pub fn bounded_capacity(&self, count: usize, min_item_bytes: usize) -> usize {
+        count.min(self.remaining() / min_item_bytes.max(1))
     }
 
     #[inline]

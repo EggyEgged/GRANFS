@@ -200,11 +200,9 @@ pub fn handle_init(
 ) -> NegotiatedCaps {
     let init_in = read_struct::<FuseInitIn>(in_arg).unwrap_or_default();
     let kernel_caps: u64 = (init_in.flags as u64) | ((init_in.flags2 as u64) << 32);
+    let kernel_no_open = (kernel_caps & FUSE_NO_OPEN_SUPPORT) != 0;
 
     let mut desired: u64 = FUSE_ASYNC_READ
-        | FUSE_POSIX_LOCKS
-        | FUSE_FLOCK_LOCKS
-        | FUSE_ATOMIC_O_TRUNC
         | FUSE_BIG_WRITES
         | FUSE_DO_READDIRPLUS
         | FUSE_READDIRPLUS_AUTO
@@ -214,7 +212,20 @@ pub fn handle_init(
         | FUSE_MAX_PAGES
         | FUSE_CACHE_SYMLINKS
         | FUSE_EXPLICIT_INVAL_DATA
+        | FUSE_NO_OPEN_SUPPORT
+        | FUSE_NO_OPENDIR_SUPPORT
         | FUSE_INIT_EXT;
+
+    // CRITICAL (H8) & POSIX/flock lock safety:
+    // 1. Linux `fuse_setattr()` skips `FUSE_SETATTR(size=0)` whenever `fc->atomic_o_trunc` is
+    //    set, even if `fc->no_open` bypasses `FUSE_OPEN`.
+    // 2. With `FUSE_NO_OPEN_SUPPORT` (`FUSE_RELEASE` suppressed) and `FUSE_FLUSH -> -ENOSYS`
+    //    (`fc->no_flush`), delegating locks to userspace via `FUSE_POSIX_LOCKS` / `FUSE_FLOCK_LOCKS`
+    //    would prevent close-time unlock notifications; letting Linux VFS handle POSIX/flock locks
+    //    natively in-kernel (`fc->no_lock=1, fc->no_flock=1`) is faster and 100% close-safe.
+    if !kernel_no_open {
+        desired |= FUSE_ATOMIC_O_TRUNC | FUSE_POSIX_LOCKS | FUSE_FLOCK_LOCKS;
+    }
 
     if allow_uring {
         desired |= FUSE_OVER_IO_URING;
@@ -293,7 +304,11 @@ pub fn dispatch_request(
         FUSE_LOOKUP => {
             let name = cstr_slice(name_buf());
             match fs.lookup(hdr.nodeid, name) {
-                Ok(attr) => reply.ok_struct(&to_entry_out(&attr)),
+                Ok(attr) => {
+                    // The kernel now holds a reference to this inode until it sends FORGET.
+                    fs.pin_lookup(attr.ino, 1);
+                    reply.ok_struct(&to_entry_out(&attr));
+                }
                 Err(granfs_core::FsError::NotFound) => {
                     // Negative dentry caching! Saves repeated kernel->user lookups for missing files!
                     let neg = FuseEntryOut {
@@ -311,7 +326,23 @@ pub fn dispatch_request(
             }
         }
 
-        FUSE_FORGET | FUSE_BATCH_FORGET => {
+        FUSE_FORGET => {
+            if let Some(arg) = read_struct::<FuseForgetIn>(op_in) {
+                let _ = fs.forget(hdr.nodeid, arg.nlookup);
+            }
+            reply.no_reply = true;
+        }
+
+        FUSE_BATCH_FORGET => {
+            if let Some(arg) = read_struct::<FuseBatchForgetIn>(op_in) {
+                let body = trailing(std::mem::size_of::<FuseBatchForgetIn>());
+                let rec = std::mem::size_of::<FuseForgetOne>();
+                for chunk in body.chunks_exact(rec).take(arg.count as usize) {
+                    if let Some(one) = read_struct::<FuseForgetOne>(chunk) {
+                        let _ = fs.forget(one.nodeid, one.nlookup);
+                    }
+                }
+            }
             reply.no_reply = true;
         }
 
@@ -394,6 +425,23 @@ pub fn dispatch_request(
                 return;
             }
             let open_in = read_struct::<FuseOpenIn>(op_in).unwrap_or_default();
+            // FUSE_ATOMIC_O_TRUNC is negotiated: the kernel no longer sends a separate
+            // SETATTR(size=0) for `open(O_TRUNC)`, so the truncation must happen here, before the
+            // open is acknowledged.
+            if (open_in.flags & libc::O_TRUNC as u32) != 0 {
+                let req = SetAttrReq {
+                    size: Some(0),
+                    ..Default::default()
+                };
+                if let Err(e) = fs.setattr(hdr.nodeid, req) {
+                    reply.err(e.to_errno());
+                    return;
+                }
+            }
+            if let Err(e) = fs.open_inode(hdr.nodeid) {
+                reply.err(e.to_errno());
+                return;
+            }
             let mut open_flags = FOPEN_KEEP_CACHE | FOPEN_NOFLUSH | FOPEN_PARALLEL_DIRECT_WRITES;
             if (open_in.flags & libc::O_DIRECT as u32) != 0 {
                 open_flags = FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES;
@@ -428,6 +476,12 @@ pub fn dispatch_request(
             let mode = arg.mode & !arg.umask;
             match fs.create_file(hdr.nodeid, name, mode, hdr.uid, hdr.gid) {
                 Ok(attr) => {
+                    fs.pin_lookup(attr.ino, 1);
+                    if !caps.no_open {
+                        // With FUSE_NO_OPEN_SUPPORT, kernel fuse_file_put() skips FUSE_RELEASE
+                        // even for CREATE/TMPFILE once fc->no_open=1; lookup pins keep it alive.
+                        let _ = fs.open_inode(attr.ino);
+                    }
                     let entry = to_entry_out(&attr);
                     let mut open_flags =
                         FOPEN_KEEP_CACHE | FOPEN_NOFLUSH | FOPEN_PARALLEL_DIRECT_WRITES;
@@ -453,6 +507,10 @@ pub fn dispatch_request(
             let mode = arg.mode & !arg.umask;
             match fs.tmpfile(mode, hdr.uid, hdr.gid) {
                 Ok(attr) => {
+                    fs.pin_lookup(attr.ino, 1);
+                    if !caps.no_open {
+                        let _ = fs.open_inode(attr.ino);
+                    }
                     let entry = to_entry_out(&attr);
                     let open = FuseOpenOut {
                         fh: attr.ino,
@@ -473,7 +531,10 @@ pub fn dispatch_request(
             let name = cstr_slice(trailing(std::mem::size_of::<FuseMknodIn>()));
             let mode = (arg.mode & libc::S_IFMT) | ((arg.mode & 0o7777) & !arg.umask);
             match fs.mknod(hdr.nodeid, name, mode, arg.rdev, hdr.uid, hdr.gid) {
-                Ok(attr) => reply.ok_struct(&to_entry_out(&attr)),
+                Ok(attr) => {
+                    fs.pin_lookup(attr.ino, 1);
+                    reply.ok_struct(&to_entry_out(&attr));
+                }
                 Err(e) => reply.err(e.to_errno()),
             }
         }
@@ -486,7 +547,10 @@ pub fn dispatch_request(
             let name = cstr_slice(trailing(std::mem::size_of::<FuseMkdirIn>()));
             let mode = arg.mode & !arg.umask;
             match fs.mkdir(hdr.nodeid, name, mode, hdr.uid, hdr.gid) {
-                Ok(attr) => reply.ok_struct(&to_entry_out(&attr)),
+                Ok(attr) => {
+                    fs.pin_lookup(attr.ino, 1);
+                    reply.ok_struct(&to_entry_out(&attr));
+                }
                 Err(e) => reply.err(e.to_errno()),
             }
         }
@@ -497,7 +561,10 @@ pub fn dispatch_request(
                 return;
             };
             match fs.symlink(hdr.nodeid, name, target, hdr.uid, hdr.gid) {
-                Ok(attr) => reply.ok_struct(&to_entry_out(&attr)),
+                Ok(attr) => {
+                    fs.pin_lookup(attr.ino, 1);
+                    reply.ok_struct(&to_entry_out(&attr));
+                }
                 Err(e) => reply.err(e.to_errno()),
             }
         }
@@ -514,7 +581,10 @@ pub fn dispatch_request(
             };
             let newname = cstr_slice(trailing(std::mem::size_of::<FuseLinkIn>()));
             match fs.link(arg.oldnodeid, hdr.nodeid, newname) {
-                Ok(attr) => reply.ok_struct(&to_entry_out(&attr)),
+                Ok(attr) => {
+                    fs.pin_lookup(attr.ino, 1);
+                    reply.ok_struct(&to_entry_out(&attr));
+                }
                 Err(e) => reply.err(e.to_errno()),
             }
         }
@@ -625,6 +695,10 @@ pub fn dispatch_request(
                                 .as_ref()
                                 .map(to_entry_out)
                                 .unwrap_or_default();
+                            if ent.attr.is_some() {
+                                // Every entry the kernel instantiates from READDIRPLUS counts as a lookup.
+                                fs.pin_lookup(ent.ino, 1);
+                            }
                             let dp = FuseDirentPlus {
                                 entry_out,
                                 dirent: FuseDirent {
@@ -669,7 +743,21 @@ pub fn dispatch_request(
             }
         }
 
-        FUSE_FLUSH | FUSE_RELEASE | FUSE_RELEASEDIR | FUSE_ACCESS => {
+        FUSE_RELEASE => {
+            // Matches the open count taken by OPEN/CREATE/TMPFILE when `no_open` is off;
+            // reclaims an unlinked file when this was the last reference.
+            if !caps.no_open {
+                let _ = fs.release_inode(hdr.nodeid);
+            }
+            reply.ok_empty();
+        }
+
+        FUSE_FLUSH => {
+            // Signals Linux kernel to set `fc->no_flush = 1`, eliminating per-close FLUSH round trips.
+            reply.err(libc::ENOSYS);
+        }
+
+        FUSE_RELEASEDIR | FUSE_ACCESS => {
             reply.ok_empty();
         }
 

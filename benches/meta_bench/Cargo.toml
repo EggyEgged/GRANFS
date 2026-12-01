@@ -6,5 +6,8 @@ license.workspace = true
 description = "GRANFS pure-Rust metadata, small-file, compressible I/O, and reflink benchmark suite"
 
 [dependencies]
+granfs-core = { path = "../../crates/granfs-core" }
+granfs-io = { path = "../../crates/granfs-io" }
+granfs-fuse = { path = "../../crates/granfs-fuse" }
 clap.workspace = true
 libc.workspace = true

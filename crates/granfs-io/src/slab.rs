@@ -36,12 +36,17 @@ struct RawSlab {
 unsafe impl Send for RawSlab {}
 
 impl RawSlab {
-    fn alloc(cap: usize) -> Self {
-        let cap = align_up(cap.max(ALIGNMENT), ALIGNMENT);
-        let layout = Layout::from_size_align(cap, ALIGNMENT).expect("valid aligned layout");
+    /// Fallible allocation: `None` on size overflow or out-of-memory (never panics/aborts).
+    fn try_alloc(cap: usize) -> Option<Self> {
+        let cap = cap.max(ALIGNMENT).checked_add(ALIGNMENT - 1)? & !(ALIGNMENT - 1);
+        let layout = Layout::from_size_align(cap, ALIGNMENT).ok()?;
         let raw = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(raw).expect("OOM allocating aligned slab");
-        Self { ptr, cap }
+        let ptr = NonNull::new(raw)?;
+        Some(Self { ptr, cap })
+    }
+
+    fn alloc(cap: usize) -> Self {
+        Self::try_alloc(cap).expect("OOM allocating aligned slab")
     }
 
     unsafe fn free(self) {
@@ -68,28 +73,38 @@ impl AlignedSlabPool {
     }
 
     /// Acquire a 4 KiB-aligned buffer of at least `len` bytes (usable slice length is `len`).
+    ///
+    /// Panics on out-of-memory; use `try_acquire` for any size that derives from untrusted data.
     pub fn acquire(self: &Arc<Self>, len: usize) -> AlignedBuf {
-        let needed = align_up(len.max(ALIGNMENT), ALIGNMENT);
+        self.try_acquire(len).expect("OOM allocating aligned slab")
+    }
+
+    /// Fallible `acquire`: `None` if `len` overflows or the allocation fails.
+    pub fn try_acquire(self: &Arc<Self>, len: usize) -> Option<AlignedBuf> {
+        let needed = len.max(ALIGNMENT).checked_add(ALIGNMENT - 1)? & !(ALIGNMENT - 1);
         if let Some(idx) = Self::class_index(needed) {
-            let slab = {
+            let pooled = {
                 let mut bucket = self.buckets[idx].lock();
                 bucket.pop()
-            }
-            .unwrap_or_else(|| RawSlab::alloc(SIZE_CLASSES[idx]));
-            AlignedBuf {
+            };
+            let slab = match pooled {
+                Some(s) => s,
+                None => RawSlab::try_alloc(SIZE_CLASSES[idx])?,
+            };
+            Some(AlignedBuf {
                 ptr: slab.ptr,
                 cap: slab.cap,
                 len,
                 pool: Some(Arc::clone(self)),
-            }
+            })
         } else {
-            let slab = RawSlab::alloc(needed);
-            AlignedBuf {
+            let slab = RawSlab::try_alloc(needed)?;
+            Some(AlignedBuf {
                 ptr: slab.ptr,
                 cap: slab.cap,
                 len,
                 pool: None,
-            }
+            })
         }
     }
 

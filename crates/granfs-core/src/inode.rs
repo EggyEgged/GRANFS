@@ -77,7 +77,7 @@ impl Extent {
         let compressed = r.read_u8()? != 0;
         let extent_checksum = r.read_u64()?;
         let crc_count = r.read_u32()? as usize;
-        let mut block_crcs = Vec::with_capacity(crc_count);
+        let mut block_crcs = Vec::with_capacity(r.bounded_capacity(crc_count, 4));
         for _ in 0..crc_count {
             block_crcs.push(r.read_u32()?);
         }
@@ -182,9 +182,10 @@ impl FastDir {
 
     pub fn decode(r: &mut BinReader<'_>) -> FsResult<Self> {
         let count = r.read_u32()? as usize;
+        let cap = r.bounded_capacity(count, 12); // >= 4 (name len) + 8 (ino) bytes per entry
         let mut dir = Self {
-            slots: Vec::with_capacity(count),
-            index: FxHashMap::with_capacity_and_hasher(count, Default::default()),
+            slots: Vec::with_capacity(cap),
+            index: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
             free_slots: Vec::new(),
         };
         for _ in 0..count {
@@ -238,6 +239,13 @@ pub struct Inode {
     pub ctime: Timestamp,
     pub btime: Timestamp,
     pub xattrs: Option<Box<FxHashMap<Box<[u8]>, Box<[u8]>>>>,
+    /// In-memory only (never serialized): set under the inode lock when the inode has been
+    /// destroyed and its extents handed back. Any operation that would attach new extents to it
+    /// must notice this under the same lock and roll back instead of leaking them.
+    pub reclaimed: bool,
+    /// In-memory only (never serialized): bumped whenever `kind`'s `FileContent` changes,
+    /// allowing `read_into` to detect concurrent CoW overwrites/truncates without cloning `Extent`s.
+    pub extent_gen: u64,
     pub kind: InodeKind,
 }
 
@@ -259,6 +267,8 @@ impl Inode {
             ctime: now,
             btime: now,
             xattrs: None,
+            reclaimed: false,
+            extent_gen: 0,
             kind: InodeKind::Directory(FastDir::new()),
         }
     }
@@ -279,6 +289,8 @@ impl Inode {
             ctime: now,
             btime: now,
             xattrs: None,
+            reclaimed: false,
+            extent_gen: 0,
             kind: InodeKind::Regular(FileContent::Inline(Vec::new())),
         }
     }
@@ -300,6 +312,8 @@ impl Inode {
             ctime: now,
             btime: now,
             xattrs: None,
+            reclaimed: false,
+            extent_gen: 0,
             kind: InodeKind::Symlink(target),
         }
     }
@@ -320,6 +334,8 @@ impl Inode {
             ctime: now,
             btime: now,
             xattrs: None,
+            reclaimed: false,
+            extent_gen: 0,
             kind: InodeKind::Special,
         }
     }
@@ -436,7 +452,10 @@ impl Inode {
 
         let xattr_count = r.read_u32()? as usize;
         let xattrs = if xattr_count > 0 {
-            let mut map = FxHashMap::with_capacity_and_hasher(xattr_count, Default::default());
+            let mut map = FxHashMap::with_capacity_and_hasher(
+                r.bounded_capacity(xattr_count, 8),
+                Default::default(),
+            );
             for _ in 0..xattr_count {
                 let k: Box<[u8]> = r.read_len_prefixed()?.into();
                 let v: Box<[u8]> = r.read_len_prefixed()?.into();
@@ -483,6 +502,8 @@ impl Inode {
             ctime,
             btime,
             xattrs,
+            reclaimed: false,
+            extent_gen: 0,
             kind,
         })
     }
@@ -516,7 +537,10 @@ impl Snapshot {
         let created_at = Timestamp::decode(r)?;
         let root_ino = r.read_u64()?;
         let count = r.read_u32()? as usize;
-        let mut inodes = FxHashMap::with_capacity_and_hasher(count, Default::default());
+        let mut inodes = FxHashMap::with_capacity_and_hasher(
+            r.bounded_capacity(count, crate::format::MIN_ENCODED_INODE_BYTES),
+            Default::default(),
+        );
         for _ in 0..count {
             let inode = Inode::decode(r)?;
             inodes.insert(inode.ino, inode);

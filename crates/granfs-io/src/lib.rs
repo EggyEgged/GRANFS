@@ -1,7 +1,7 @@
 pub mod device;
 pub mod slab;
 
-pub use device::{BlockDevice, IoError, IoResult};
+pub use device::{BlockDevice, IoError, IoResult, IoTraceEvent, OrderedWriteError, ReadSliceOp, WriteSliceOp};
 pub use slab::{ALIGNMENT, AlignedBuf, AlignedSlabPool, align_down, align_up};
 
 #[cfg(test)]
@@ -40,6 +40,43 @@ mod tests {
         dev.read_batch_aligned(&mut ops).expect("batch read");
         assert_eq!(&b1[..], &wbuf[..4096]);
         assert_eq!(&b2[..], &wbuf[4096..8192]);
+
+        // Batched slice write & read + ordered barrier test
+        let mut s1 = dev.alloc_buf(4096);
+        let mut s2 = dev.alloc_buf(4096);
+        s1.fill(0x11);
+        s2.fill(0x22);
+        dev.write_batch_slices(&[
+            WriteSliceOp { offset: 32768, src: &s1 },
+            WriteSliceOp { offset: 40960, src: &s2 },
+        ])
+        .expect("batch slice write");
+        dev.note_data_write();
+
+        let mut r1 = dev.alloc_buf(4096);
+        let mut r2 = dev.alloc_buf(4096);
+        dev.read_batch_slices(&mut [
+            ReadSliceOp { offset: 32768, dst: &mut r1 },
+            ReadSliceOp { offset: 40960, dst: &mut r2 },
+        ])
+        .expect("batch slice read");
+        assert_eq!(&r1[..], &s1[..]);
+        assert_eq!(&r2[..], &s2[..]);
+
+        dev.start_trace();
+        let mut wal_buf = dev.alloc_buf(4096);
+        wal_buf.fill(0x99);
+        dev.write_ordered_with_barriers(65536, &wal_buf, dev.data_dirty(), true)
+            .expect("ordered write with barriers");
+        let trace = dev.take_trace();
+        assert_eq!(
+            trace,
+            vec![
+                IoTraceEvent::Fdatasync,
+                IoTraceEvent::Write { offset: 65536, len: 4096 },
+                IoTraceEvent::Fdatasync,
+            ]
+        );
 
         drop(dev);
         let _ = std::fs::remove_file(&path);

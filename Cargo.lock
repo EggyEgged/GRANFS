@@ -287,6 +287,9 @@ name = "meta-bench"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "granfs-core",
+ "granfs-fuse",
+ "granfs-io",
  "libc",
 ]
 

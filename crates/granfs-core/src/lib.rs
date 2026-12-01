@@ -15,8 +15,8 @@ pub use format::{
     INLINE_MAX_SIZE, ROOT_INO, Superblock, SyncMode,
 };
 pub use fs::{
-    DirEntryInfo, FsStats, FsckReport, GranFs, MkfsOptions, MountOptions, PosixLock, SetAttrReq,
-    StatFsInfo,
+    DirEntryInfo, FsStats, FsckReport, GranFs, MAX_REAL_INO, MAX_SNAPSHOT_ID, MkfsOptions,
+    MountOptions, PosixLock, SetAttrReq, StatFsInfo,
 };
 pub use inode::{FileAttr, Timestamp};
 
@@ -167,6 +167,110 @@ mod tests {
         );
 
         drop(fs2);
+        drop(dev);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_bitrot_detection_blake3_compressed() {
+        let path = temp_img("bitrot_b3");
+        let dev = BlockDevice::create_image(&path, 32 * 1024 * 1024, true).expect("create img");
+        GranFs::mkfs(
+            dev.clone(),
+            MkfsOptions {
+                compression: CompressionMode::AlwaysLz4,
+                checksum: ChecksumMode::Blake3,
+                wal_mb: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let fs = GranFs::mount(dev.clone(), MountOptions::default()).unwrap();
+        let f = fs.create_file(ROOT_INO, b"comp_b3.bin", 0o644, 0, 0).unwrap();
+        let data = vec![0x3Cu8; 32768];
+        fs.write(f.ino, 0, &data).unwrap();
+        assert_eq!(fs.read(f.ino, 0, 32768).unwrap(), data);
+        fs.unmount().unwrap();
+        drop(fs);
+
+        let sb = GranFs::read_superblock(&dev).unwrap();
+        let mut phys = None;
+        let fs_chk = GranFs::mount(dev.clone(), MountOptions::default()).unwrap();
+        let report = GranFs::fsck(dev.clone(), true).unwrap();
+        assert!(report.errors.is_empty());
+        assert!(report.extents_scrubbed > 0);
+        // Locate first non-zero block in data area (the compressed extent)
+        for blk in sb.data_start_block..sb.total_blocks {
+            let buf = dev.read_blocks(blk, 1).unwrap();
+            if buf.iter().any(|&b| b != 0) {
+                phys = Some(blk);
+                break;
+            }
+        }
+        drop(fs_chk);
+        let blk = phys.expect("failed to locate compressed data block");
+        let mut byte = [0u8; 1];
+        dev.read_exact_at(blk * BLOCK_SIZE_U64 + 8, &mut byte).unwrap();
+        dev.write_all_at(blk * BLOCK_SIZE_U64 + 8, &[byte[0] ^ 0xFF]).unwrap();
+
+        let fs2 = GranFs::mount(dev.clone(), MountOptions::default()).unwrap();
+        let f2 = fs2.lookup(ROOT_INO, b"comp_b3.bin").unwrap();
+        let res = fs2.read(f2.ino, 0, 32768);
+        assert!(
+            matches!(res, Err(FsError::Corrupt(_))),
+            "expected BLAKE3 bit-rot detection error, got: {res:?}"
+        );
+
+        drop(fs2);
+        drop(dev);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_read_into_plan_spill_and_sparse_gaps() {
+        let path = temp_img("read_spill");
+        let dev = BlockDevice::create_image(&path, 32 * 1024 * 1024, true).expect("create img");
+        GranFs::mkfs(
+            dev.clone(),
+            MkfsOptions {
+                compression: CompressionMode::Off,
+                wal_mb: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let fs = GranFs::mount(dev.clone(), MountOptions::default()).unwrap();
+        let f = fs.create_file(ROOT_INO, b"spill.bin", 0o644, 0, 0).unwrap();
+
+        // Create > 8 disjoint 4K extents separated by 4K sparse holes (total > 64 KiB)
+        // AND a > 258-block (1.05 MiB) contiguous extent to test CRC spill too!
+        for i in 0..12u64 {
+            let blk = vec![(i + 1) as u8; 4096];
+            fs.write(f.ino, i * 8192, &blk).unwrap();
+        }
+        let mut big = vec![0u8; 12 * 8192];
+        let n = fs.read_into(f.ino, 0, &mut big).unwrap();
+        assert_eq!(n, 11 * 8192 + 4096);
+        for i in 0..12usize {
+            assert!(big[i * 8192..i * 8192 + 4096].iter().all(|&b| b == (i + 1) as u8));
+            if i < 11 {
+                assert!(big[i * 8192 + 4096..(i + 1) * 8192].iter().all(|&b| b == 0));
+            }
+        }
+
+        // Write > 1 MiB (260 blocks = 1,064,960 bytes) at offset 2 MiB and read in one read_into
+        let huge_off = 2 * 1024 * 1024u64;
+        let huge_len = 260 * 4096usize;
+        let huge_data: Vec<u8> = (0..huge_len).map(|i| (i * 13 + 7) as u8).collect();
+        fs.write(f.ino, huge_off, &huge_data).unwrap();
+        let mut huge_out = granfs_io::AlignedBuf::new_unpooled(huge_len);
+        assert_eq!(fs.read_into(f.ino, huge_off, &mut huge_out).unwrap(), huge_len);
+        assert_eq!(&huge_out[..], &huge_data[..]);
+
+        fs.unmount().unwrap();
+        drop(fs);
         drop(dev);
         let _ = std::fs::remove_file(&path);
     }

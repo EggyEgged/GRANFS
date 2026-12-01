@@ -144,6 +144,7 @@ fn main() -> Result<()> {
             sync_mode,
             relatime: true,
             enable_discard,
+            reap_orphans: true,
         },
     )
     .context("mounting GRANFS core")?;

@@ -276,6 +276,28 @@ pub struct FuseInitOut {
     pub unused: [u16; 11],
 }
 
+/// Body of `FUSE_FORGET`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FuseForgetIn {
+    pub nlookup: u64,
+}
+
+/// Fixed part of `FUSE_BATCH_FORGET`; followed by `count` `FuseForgetOne` records.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FuseBatchForgetIn {
+    pub count: u32,
+    pub dummy: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FuseForgetOne {
+    pub nodeid: u64,
+    pub nlookup: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct FuseOpenIn {
