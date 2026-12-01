@@ -1,16 +1,88 @@
 // SPDX-License-Identifier: GPL-2.0
-//! In-kernel Sequential Group-Commit Write-Ahead Log (WAL) using direct REQ_FUA bios.
+//! In-kernel v2 Sequential Group-Commit Write-Ahead Log (WAL) with 64-byte authenticated
+//! chained frames, C1 non-destructive error recovery, C2 ring-wrap backpressure,
+//! M4/M5 strict prefix replay, and M6 data=ordered barriers.
 
 use crate::format::{
-    align_up, hw_crc32c, BinReader, Timestamp, VmallocBuf, BLOCK_SIZE_U64, BLOCK_SIZE_USIZE,
+    align_up, hw_crc32c, BinReader, NofsGuard, Timestamp, VmallocBuf, BLOCK_SIZE_U64,
+    BLOCK_SIZE_USIZE, MAX_WAL_BLOCKS,
 };
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
+use kernel::alloc::{KVVec, KVec};
 use kernel::bindings;
 use kernel::prelude::*;
 
-const WAL_FRAME_MAGIC: u32 = 0x4C41_5747; // "GWAL"
-const WAL_FRAME_HEADER_LEN: usize = 32;
+pub const WAL_FRAME_MAGIC: u32 = 0x4C41_5747; // "GWAL" LE
+pub const WAL_FRAME_HEADER_LEN: usize = 64;
+const WAL_MAX_FRAME_BLOCKS: u64 = 256; // 1 MiB max per frame
+
+pub const CKPT_NONE: u8 = 0;
+pub const CKPT_PENDING: u8 = 1;
+pub const CKPT_PERSISTING: u8 = 2;
+
+/// Decoded v2 WAL frame header (64 bytes, little-endian).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub frame_blocks: u32,
+    pub batch_seq: u64,
+    pub prev_seq: u64,
+    pub epoch: u64,
+    pub uuid: [u8; 16],
+    pub payload_len: u32,
+    pub payload_crc: u32,
+}
+
+impl FrameHeader {
+    pub fn parse(block: &[u8]) -> Option<Self> {
+        if block.len() < WAL_FRAME_HEADER_LEN {
+            return None;
+        }
+        let magic = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+        if magic != WAL_FRAME_MAGIC {
+            return None;
+        }
+        let hdr_crc = u32::from_le_bytes([block[56], block[57], block[58], block[59]]);
+        if hw_crc32c(&block[0..56]) != hdr_crc {
+            return None;
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&block[32..48]);
+        Some(Self {
+            frame_blocks: u32::from_le_bytes([block[4], block[5], block[6], block[7]]),
+            batch_seq: u64::from_le_bytes([
+                block[8], block[9], block[10], block[11], block[12], block[13], block[14],
+                block[15],
+            ]),
+            prev_seq: u64::from_le_bytes([
+                block[16], block[17], block[18], block[19], block[20], block[21], block[22],
+                block[23],
+            ]),
+            epoch: u64::from_le_bytes([
+                block[24], block[25], block[26], block[27], block[28], block[29], block[30],
+                block[31],
+            ]),
+            uuid,
+            payload_len: u32::from_le_bytes([block[48], block[49], block[50], block[51]]),
+            payload_crc: u32::from_le_bytes([block[52], block[53], block[54], block[55]]),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameInfo {
+    pub batch_seq: u64,
+    pub start: u64,
+    pub blocks: u64,
+}
+
+pub struct WalRecovery {
+    pub max_seq: u64,
+    pub frames: KVec<FrameInfo>,
+    pub next_cursor: u64,
+    pub max_epoch: u64,
+    pub replayed: u64,
+}
 
 /// Compact binary WAL records for crash-consistent metadata & inline-data durability.
 pub enum WalOp<'a> {
@@ -98,6 +170,17 @@ pub enum WalOp<'a> {
         start_blk: u64,
         crcs: &'a [u32],
     },
+    PunchOrZero {
+        ino: u64,
+        start: u64,
+        end: u64,
+        new_size: u64,
+        mtime: Timestamp,
+    },
+    CreateSnapshot {
+        id: u64,
+        name: &'a [u8],
+    },
 }
 
 struct SliceWriter<'a> {
@@ -112,66 +195,87 @@ impl<'a> SliceWriter<'a> {
     }
 
     #[inline]
-    fn write_u8(&mut self, v: u8) {
+    fn write_u8(&mut self, v: u8) -> Result {
+        if self.pos >= self.dst.len() {
+            return Err(ENOSPC);
+        }
         self.dst[self.pos] = v;
         self.pos += 1;
+        Ok(())
     }
 
     #[inline]
-    fn write_u32(&mut self, v: u32) {
-        self.dst[self.pos..self.pos + 4].copy_from_slice(&v.to_le_bytes());
-        self.pos += 4;
-    }
-
-    #[inline]
-    fn write_u64(&mut self, v: u64) {
-        self.dst[self.pos..self.pos + 8].copy_from_slice(&v.to_le_bytes());
-        self.pos += 8;
-    }
-
-    #[inline]
-    fn write_i64(&mut self, v: i64) {
-        self.dst[self.pos..self.pos + 8].copy_from_slice(&v.to_le_bytes());
-        self.pos += 8;
-    }
-
-    #[inline]
-    fn write_ts(&mut self, ts: Timestamp) {
-        self.write_i64(ts.sec);
-        self.write_u32(ts.nsec);
-    }
-
-    #[inline]
-    fn write_len_prefixed(&mut self, data: &[u8]) {
-        self.write_u32(data.len() as u32);
-        let end = self.pos + data.len();
-        self.dst[self.pos..end].copy_from_slice(data);
+    fn write_bytes(&mut self, b: &[u8]) -> Result {
+        let end = self.pos.checked_add(b.len()).ok_or(ENOSPC)?;
+        if end > self.dst.len() {
+            return Err(ENOSPC);
+        }
+        self.dst[self.pos..end].copy_from_slice(b);
         self.pos = end;
+        Ok(())
+    }
+
+    #[inline]
+    fn write_u32(&mut self, v: u32) -> Result {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) -> Result {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn write_i64(&mut self, v: i64) -> Result {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn write_ts(&mut self, ts: Timestamp) -> Result {
+        self.write_i64(ts.sec)?;
+        self.write_u32(ts.nsec)
+    }
+
+    #[inline]
+    fn write_len_prefixed(&mut self, data: &[u8]) -> Result {
+        let len_u32 = u32::try_from(data.len()).map_err(|_| EINVAL)?;
+        self.write_u32(len_u32)?;
+        self.write_bytes(data)
     }
 }
 
 impl WalOp<'_> {
     #[inline]
-    fn encoded_len(&self) -> usize {
-        match *self {
+    fn encoded_len(&self) -> Result<usize> {
+        let len = match *self {
             WalOp::CreateInode { .. } | WalOp::UpdateAttr { .. } => 1 + 8 + 4 * 4 + 8 + 12,
             WalOp::DeleteInode { .. } => 1 + 8,
-            WalOp::DirInsert { name, .. } => 1 + 8 + 4 + name.len() + 8 + 12,
-            WalOp::DirRemove { name, .. } => 1 + 8 + 4 + name.len() + 12,
-            WalOp::SetInlineData { data, .. } => 1 + 8 + 4 + data.len() + 8 + 12,
+            WalOp::DirInsert { name, .. } => 1 + 8 + 4 + 8 + 12 + name.len(),
+            WalOp::DirRemove { name, .. } => 1 + 8 + 4 + 12 + name.len(),
+            WalOp::SetInlineData { data, .. } => 1 + 8 + 4 + 8 + 12 + data.len(),
             WalOp::AddExtent { .. } => 1 + 8 * 6 + 12,
             WalOp::Truncate { .. } => 1 + 8 + 8 + 12,
             WalOp::SetSymlink { target, .. } => 1 + 8 + 4 + target.len(),
-            WalOp::SetXattr { name, value, .. } => 1 + 8 + 4 + name.len() + 4 + value.len(),
+            WalOp::SetXattr { name, value, .. } => 1usize
+                .checked_add(8 + 4 + 4)
+                .and_then(|v| v.checked_add(name.len()))
+                .and_then(|v| v.checked_add(value.len()))
+                .ok_or(EINVAL)?,
             WalOp::RemoveXattr { name, .. } => 1 + 8 + 4 + name.len(),
             WalOp::CreateSpecial { .. } => 1 + 8 + 4 * 5 + 12,
             WalOp::SetFlags { .. } => 1 + 8 + 4 + 12,
-            WalOp::SetBlockCrcs { crcs, .. } => 1 + 8 + 8 + 4 + crcs.len() * 4,
-        }
+            WalOp::SetBlockCrcs { crcs, .. } => crcs
+                .len()
+                .checked_mul(4)
+                .and_then(|v| v.checked_add(1 + 8 + 8 + 4))
+                .ok_or(EINVAL)?,
+            WalOp::PunchOrZero { .. } => 1 + 8 * 4 + 12,
+            WalOp::CreateSnapshot { name, .. } => 1 + 8 + 4 + name.len(),
+        };
+        Ok(len)
     }
 
-    #[inline]
-    fn encode_into(&self, dst: &mut [u8]) -> usize {
+    fn encode_into(&self, dst: &mut [u8]) -> Result<usize> {
         let mut w = SliceWriter::new(dst);
         match *self {
             WalOp::CreateInode {
@@ -183,18 +287,18 @@ impl WalOp<'_> {
                 size,
                 mtime,
             } => {
-                w.write_u8(1);
-                w.write_u64(ino);
-                w.write_u32(mode);
-                w.write_u32(uid);
-                w.write_u32(gid);
-                w.write_u32(nlink);
-                w.write_u64(size);
-                w.write_ts(mtime);
+                w.write_u8(1)?;
+                w.write_u64(ino)?;
+                w.write_u32(mode)?;
+                w.write_u32(uid)?;
+                w.write_u32(gid)?;
+                w.write_u32(nlink)?;
+                w.write_u64(size)?;
+                w.write_ts(mtime)?;
             }
             WalOp::DeleteInode { ino } => {
-                w.write_u8(2);
-                w.write_u64(ino);
+                w.write_u8(2)?;
+                w.write_u64(ino)?;
             }
             WalOp::UpdateAttr {
                 ino,
@@ -205,14 +309,14 @@ impl WalOp<'_> {
                 size,
                 mtime,
             } => {
-                w.write_u8(3);
-                w.write_u64(ino);
-                w.write_u32(mode);
-                w.write_u32(uid);
-                w.write_u32(gid);
-                w.write_u32(nlink);
-                w.write_u64(size);
-                w.write_ts(mtime);
+                w.write_u8(3)?;
+                w.write_u64(ino)?;
+                w.write_u32(mode)?;
+                w.write_u32(uid)?;
+                w.write_u32(gid)?;
+                w.write_u32(nlink)?;
+                w.write_u64(size)?;
+                w.write_ts(mtime)?;
             }
             WalOp::DirInsert {
                 dir_ino,
@@ -220,21 +324,21 @@ impl WalOp<'_> {
                 child_ino,
                 mtime,
             } => {
-                w.write_u8(4);
-                w.write_u64(dir_ino);
-                w.write_len_prefixed(name);
-                w.write_u64(child_ino);
-                w.write_ts(mtime);
+                w.write_u8(4)?;
+                w.write_u64(dir_ino)?;
+                w.write_len_prefixed(name)?;
+                w.write_u64(child_ino)?;
+                w.write_ts(mtime)?;
             }
             WalOp::DirRemove {
                 dir_ino,
                 name,
                 mtime,
             } => {
-                w.write_u8(5);
-                w.write_u64(dir_ino);
-                w.write_len_prefixed(name);
-                w.write_ts(mtime);
+                w.write_u8(5)?;
+                w.write_u64(dir_ino)?;
+                w.write_len_prefixed(name)?;
+                w.write_ts(mtime)?;
             }
             WalOp::SetInlineData {
                 ino,
@@ -242,11 +346,11 @@ impl WalOp<'_> {
                 size,
                 mtime,
             } => {
-                w.write_u8(6);
-                w.write_u64(ino);
-                w.write_len_prefixed(data);
-                w.write_u64(size);
-                w.write_ts(mtime);
+                w.write_u8(6)?;
+                w.write_u64(ino)?;
+                w.write_len_prefixed(data)?;
+                w.write_u64(size)?;
+                w.write_ts(mtime)?;
             }
             WalOp::AddExtent {
                 ino,
@@ -257,40 +361,40 @@ impl WalOp<'_> {
                 size,
                 mtime,
             } => {
-                w.write_u8(7);
-                w.write_u64(ino);
-                w.write_u64(logical_offset);
-                w.write_u64(logical_len);
-                w.write_u64(phys_block);
-                w.write_u64(phys_blocks);
-                w.write_u64(size);
-                w.write_ts(mtime);
+                w.write_u8(7)?;
+                w.write_u64(ino)?;
+                w.write_u64(logical_offset)?;
+                w.write_u64(logical_len)?;
+                w.write_u64(phys_block)?;
+                w.write_u64(phys_blocks)?;
+                w.write_u64(size)?;
+                w.write_ts(mtime)?;
             }
             WalOp::Truncate {
                 ino,
                 new_size,
                 mtime,
             } => {
-                w.write_u8(8);
-                w.write_u64(ino);
-                w.write_u64(new_size);
-                w.write_ts(mtime);
+                w.write_u8(8)?;
+                w.write_u64(ino)?;
+                w.write_u64(new_size)?;
+                w.write_ts(mtime)?;
             }
             WalOp::SetSymlink { ino, target } => {
-                w.write_u8(9);
-                w.write_u64(ino);
-                w.write_len_prefixed(target);
+                w.write_u8(9)?;
+                w.write_u64(ino)?;
+                w.write_len_prefixed(target)?;
             }
             WalOp::SetXattr { ino, name, value } => {
-                w.write_u8(10);
-                w.write_u64(ino);
-                w.write_len_prefixed(name);
-                w.write_len_prefixed(value);
+                w.write_u8(10)?;
+                w.write_u64(ino)?;
+                w.write_len_prefixed(name)?;
+                w.write_len_prefixed(value)?;
             }
             WalOp::RemoveXattr { ino, name } => {
-                w.write_u8(11);
-                w.write_u64(ino);
-                w.write_len_prefixed(name);
+                w.write_u8(11)?;
+                w.write_u64(ino)?;
+                w.write_len_prefixed(name)?;
             }
             WalOp::CreateSpecial {
                 ino,
@@ -301,68 +405,159 @@ impl WalOp<'_> {
                 rdev,
                 mtime,
             } => {
-                w.write_u8(12);
-                w.write_u64(ino);
-                w.write_u32(mode);
-                w.write_u32(uid);
-                w.write_u32(gid);
-                w.write_u32(nlink);
-                w.write_u32(rdev);
-                w.write_ts(mtime);
+                w.write_u8(12)?;
+                w.write_u64(ino)?;
+                w.write_u32(mode)?;
+                w.write_u32(uid)?;
+                w.write_u32(gid)?;
+                w.write_u32(nlink)?;
+                w.write_u32(rdev)?;
+                w.write_ts(mtime)?;
             }
             WalOp::SetFlags {
                 ino,
                 fs_flags,
                 mtime,
             } => {
-                w.write_u8(13);
-                w.write_u64(ino);
-                w.write_u32(fs_flags);
-                w.write_ts(mtime);
+                w.write_u8(13)?;
+                w.write_u64(ino)?;
+                w.write_u32(fs_flags)?;
+                w.write_ts(mtime)?;
             }
             WalOp::SetBlockCrcs {
                 ino,
                 start_blk,
                 crcs,
             } => {
-                w.write_u8(14);
-                w.write_u64(ino);
-                w.write_u64(start_blk);
-                w.write_u32(crcs.len() as u32);
+                w.write_u8(14)?;
+                w.write_u64(ino)?;
+                w.write_u64(start_blk)?;
+                w.write_u32(u32::try_from(crcs.len()).map_err(|_| EINVAL)?)?;
                 for &c in crcs {
-                    w.write_u32(c);
+                    w.write_u32(c)?;
                 }
             }
+            WalOp::PunchOrZero {
+                ino,
+                start,
+                end,
+                new_size,
+                mtime,
+            } => {
+                w.write_u8(15)?;
+                w.write_u64(ino)?;
+                w.write_u64(start)?;
+                w.write_u64(end)?;
+                w.write_u64(new_size)?;
+                w.write_ts(mtime)?;
+            }
+            WalOp::CreateSnapshot { id, name } => {
+                w.write_u8(16)?;
+                w.write_u64(id)?;
+                w.write_len_prefixed(name)?;
+            }
         }
-        w.pos
+        Ok(w.pos)
     }
 }
 
-struct WalStaging {
-    /// Pre-allocated DMA-ready frame buffer: `[0..32]` reserved for WAL frame header,
-    /// `[32..active_len]` holds packed `(u32 len, record)` entries with ZERO heap allocations!
-    active_buf: VmallocBuf,
-    active_len: usize,
-    next_seq: u64,
-    cursor_block: u64,
-    used_blocks: u64,
+/// Decide where a `blocks`-long frame may be written without touching live frames.
+/// Returns the start block, or `None` if the ring has no room (backpressure).
+fn place_frame(count: u64, cursor: u64, front_start: Option<u64>, blocks: u64) -> Option<u64> {
+    if blocks == 0 || blocks > count {
+        return None;
+    }
+    match front_start {
+        None => Some(if cursor + blocks <= count { cursor } else { 0 }),
+        Some(s) => {
+            if cursor > s {
+                // Live data occupies [s, cursor): free space is [cursor, count) then [0, s).
+                if cursor + blocks <= count {
+                    Some(cursor)
+                } else if blocks <= s {
+                    Some(0)
+                } else {
+                    None
+                }
+            } else if cursor < s && cursor + blocks <= s {
+                // Wrapped: live data occupies [s, count) + [0, cursor); free space is [cursor, s).
+                Some(cursor)
+            } else {
+                // cursor == s with live frames present means the ring is completely full.
+                None
+            }
+        }
+    }
 }
 
-/// Zero-alloc Double-Buffered Group-Commit WAL manager:
-/// - `append_lock` (spinlock): encodes WAL records directly into `active_buf` with ZERO kmalloc!
-/// - `flush_mutex` (kernel mutex): O(1) swaps `active_buf` <-> `flush_buf` (ZERO vzalloc, ZERO memcpy!)
-///   and coalesces concurrent `fsync` callers into ONE single `REQ_OP_WRITE | REQ_SYNC | REQ_FUA` bio!
+fn fill_frame(
+    out: &mut [u8],
+    uuid: &[u8; 16],
+    epoch: u64,
+    prev_seq: u64,
+    batch_seq: u64,
+    payload_len: usize,
+) {
+    let frame_blocks = (out.len() / BLOCK_SIZE_USIZE) as u32;
+    let payload_end = WAL_FRAME_HEADER_LEN + payload_len;
+    if out.len() > payload_end {
+        out[payload_end..].fill(0);
+    }
+    let payload_csum = hw_crc32c(&out[WAL_FRAME_HEADER_LEN..payload_end]);
+    out[0..4].copy_from_slice(&WAL_FRAME_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&frame_blocks.to_le_bytes());
+    out[8..16].copy_from_slice(&batch_seq.to_le_bytes());
+    out[16..24].copy_from_slice(&prev_seq.to_le_bytes());
+    out[24..32].copy_from_slice(&epoch.to_le_bytes());
+    out[32..48].copy_from_slice(uuid);
+    out[48..52].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    out[52..56].copy_from_slice(&payload_csum.to_le_bytes());
+    let hdr_csum = hw_crc32c(&out[0..56]);
+    out[56..60].copy_from_slice(&hdr_csum.to_le_bytes());
+    out[60..64].copy_from_slice(b"KRNL");
+}
+
+struct WalState {
+    /// Pre-allocated frame-sized staging buffer: `[64..active_len]` holds packed `[u32 len][record]`.
+    active_buf: VmallocBuf,
+    active_len: usize,
+    active_count: u64,
+    active_base_seq: u64,
+    /// Overflow staging when > 1 frame is buffered before `finish_mutation` flushes.
+    overflow: KVVec<u8>,
+    overflow_count: u64,
+    overflow_base_seq: u64,
+    /// In-flight / failed-retry frame buffer: when `failed_len > 0`, `[64..64+failed_len]` holds
+    /// an unwritten frame that MUST be written before any newer records (C1).
+    flush_buf: VmallocBuf,
+    failed_len: usize,
+    failed_base_seq: u64,
+    failed_count: u64,
+    next_seq: u64,
+    flushed_seq: u64,
+    synced_seq: u64,
+    cursor_block: u64,
+    last_frame_seq: u64,
+    live: KVec<FrameInfo>,
+    flushing: bool,
+    ckpt_phase: u8,
+    sync_failed: Option<i32>,
+}
+
+/// Sequential Group-Commit v2 WAL manager.
 pub struct KernelWal {
     bdev: *mut bindings::block_device,
+    uuid: [u8; 16],
+    epoch: u64,
     wal_start_block: u64,
     wal_block_count: u64,
     buf_cap: usize,
-    append_lock: UnsafeCell<bindings::spinlock_t>,
-    staging: UnsafeCell<WalStaging>,
-    flush_mutex: UnsafeCell<bindings::mutex>,
-    flush_buf: UnsafeCell<VmallocBuf>,
-    zero_blk: VmallocBuf,
-    synced_seq: AtomicU64,
+    state_lock: UnsafeCell<bindings::mutex>,
+    state: UnsafeCell<WalState>,
+    commit_wq: UnsafeCell<bindings::wait_queue_head_t>,
+    space_wq: UnsafeCell<bindings::wait_queue_head_t>,
+    data_write_gen: AtomicU64,
+    data_synced_gen: AtomicU64,
     flush_gen: AtomicU64,
     flush_done: AtomicU64,
     pub commits: AtomicU64,
@@ -374,289 +569,657 @@ unsafe impl Sync for KernelWal {}
 impl KernelWal {
     pub fn new(
         bdev: *mut bindings::block_device,
+        uuid: [u8; 16],
+        epoch: u64,
         wal_start_block: u64,
         wal_block_count: u64,
         initial_seq: u64,
         initial_cursor: u64,
+        live_frames: KVec<FrameInfo>,
     ) -> Result<Self> {
         let wal_blocks = wal_block_count.max(16);
-        // Double-buffer capacity: up to 16 MiB (half of 64 MiB WAL ring, 4K-aligned)
-        let buf_blocks = (wal_blocks / 2).clamp(8, 4096) as usize;
-        let buf_cap = buf_blocks * BLOCK_SIZE_USIZE;
+        let frame_blocks = (wal_blocks / 4)
+            .clamp(18, WAL_MAX_FRAME_BLOCKS)
+            .min(wal_blocks) as usize;
+        let buf_cap = frame_blocks * BLOCK_SIZE_USIZE;
         let active_buf = VmallocBuf::new_zeroed(buf_cap)?;
         let flush_buf = VmallocBuf::new_zeroed(buf_cap)?;
-        let zero_blk = VmallocBuf::new_zeroed(BLOCK_SIZE_USIZE)?;
 
-        let append_lock = UnsafeCell::new(unsafe { core::mem::zeroed() });
-        let flush_mutex = UnsafeCell::new(unsafe { core::mem::zeroed() });
         Ok(Self {
             bdev,
+            uuid,
+            epoch,
             wal_start_block,
             wal_block_count: wal_blocks,
             buf_cap,
-            append_lock,
-            staging: UnsafeCell::new(WalStaging {
+            state_lock: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+            state: UnsafeCell::new(WalState {
                 active_buf,
                 active_len: WAL_FRAME_HEADER_LEN,
+                active_count: 0,
+                active_base_seq: initial_seq + 1,
+                overflow: KVVec::new(),
+                overflow_count: 0,
+                overflow_base_seq: initial_seq + 1,
+                flush_buf,
+                failed_len: 0,
+                failed_base_seq: 0,
+                failed_count: 0,
                 next_seq: initial_seq,
+                flushed_seq: initial_seq,
+                synced_seq: initial_seq,
                 cursor_block: initial_cursor % wal_blocks,
-                used_blocks: 0,
+                last_frame_seq: initial_seq,
+                live: live_frames,
+                flushing: false,
+                ckpt_phase: CKPT_NONE,
+                sync_failed: None,
             }),
-            flush_mutex,
-            flush_buf: UnsafeCell::new(flush_buf),
-            zero_blk,
-            synced_seq: AtomicU64::new(initial_seq),
+            commit_wq: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+            space_wq: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+            data_write_gen: AtomicU64::new(0),
+            data_synced_gen: AtomicU64::new(0),
             flush_gen: AtomicU64::new(0),
             flush_done: AtomicU64::new(0),
             commits: AtomicU64::new(0),
         })
     }
 
-    /// Initialize kernel synchronization primitives in-place AFTER `KernelWal` is
-    /// pinned at its final heap address (Linux `struct mutex` has self-referential `wait_list`).
+    /// Initialize kernel synchronization primitives in-place AFTER `KernelWal` is pinned.
     pub unsafe fn init_locks(&self) {
         unsafe {
-            bindings::granfs_spin_init(self.append_lock.get());
-            bindings::granfs_mutex_init(self.flush_mutex.get());
+            bindings::granfs_mutex_init(self.state_lock.get());
+            bindings::granfs_wq_init(self.commit_wq.get());
+            bindings::granfs_wq_init(self.space_wq.get());
+        }
+    }
+
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[inline]
+    pub fn note_data_write(&self) {
+        self.data_write_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn with_state<R>(&self, f: impl FnOnce(&mut WalState) -> R) -> R {
+        unsafe {
+            bindings::granfs_mutex_lock(self.state_lock.get());
+            let r = f(&mut *self.state.get());
+            bindings::granfs_mutex_unlock(self.state_lock.get());
+            r
         }
     }
 
     #[inline]
     pub fn current_seq(&self) -> u64 {
-        unsafe {
-            bindings::granfs_spin_lock(self.append_lock.get());
-            let seq = (*self.staging.get()).next_seq;
-            bindings::granfs_spin_unlock(self.append_lock.get());
-            seq
+        self.with_state(|st| st.next_seq)
+    }
+
+    #[inline]
+    pub fn durable_seq(&self) -> u64 {
+        self.with_state(|st| st.synced_seq)
+    }
+
+    fn live_span_locked(&self, st: &WalState) -> u64 {
+        match st.live.first() {
+            None => 0,
+            Some(f) => {
+                let d = (st.cursor_block + self.wal_block_count - f.start) % self.wal_block_count;
+                if d == 0 {
+                    self.wal_block_count
+                } else {
+                    d
+                }
+            }
         }
     }
 
     #[inline]
     pub fn should_checkpoint(&self) -> bool {
-        unsafe {
-            bindings::granfs_spin_lock(self.append_lock.get());
-            let used = (*self.staging.get()).used_blocks;
-            bindings::granfs_spin_unlock(self.append_lock.get());
-            used >= (self.wal_block_count * 60 / 100).max(32)
-        }
+        self.with_state(|st| {
+            self.live_span_locked(st)
+                >= (self.wal_block_count * 60 / 100)
+                    .max(64)
+                    .min(self.wal_block_count)
+        })
     }
 
     #[inline]
     pub fn needs_urgent_checkpoint(&self) -> bool {
-        unsafe {
-            bindings::granfs_spin_lock(self.append_lock.get());
-            let used = (*self.staging.get()).used_blocks;
-            bindings::granfs_spin_unlock(self.append_lock.get());
-            used >= (self.wal_block_count * 80 / 100).max(48)
-        }
+        self.with_state(|st| {
+            self.live_span_locked(st)
+                >= (self.wal_block_count * 80 / 100)
+                    .max(96)
+                    .min(self.wal_block_count)
+        })
     }
 
     #[inline]
     pub fn has_dirty_wal(&self) -> bool {
-        unsafe {
-            bindings::granfs_spin_lock(self.append_lock.get());
-            let st = &*self.staging.get();
-            let dirty = st.used_blocks > 0 || st.active_len > WAL_FRAME_HEADER_LEN;
-            bindings::granfs_spin_unlock(self.append_lock.get());
-            dirty
-        }
+        self.with_state(|st| {
+            !st.live.is_empty()
+                || st.failed_len > 0
+                || st.active_len > WAL_FRAME_HEADER_LEN
+                || !st.overflow.is_empty()
+        })
     }
 
-    /// Append a WAL operation directly into the pre-allocated DMA-ready staging buffer
-    /// with ZERO kmalloc, ZERO stack bounce buffer, and ZERO disk I/O until 16 MiB or fsync!
+    #[inline]
+    pub fn needs_auto_flush(&self) -> bool {
+        let limit = (self.buf_cap - WAL_FRAME_HEADER_LEN) * 3 / 4;
+        self.with_state(|st| {
+            !st.flushing
+                && (st.failed_len > 0
+                    || !st.overflow.is_empty()
+                    || (st.active_len - WAL_FRAME_HEADER_LEN) >= limit)
+        })
+    }
+
+    /// Stage a single WAL record in memory with ZERO disk I/O and ZERO checkpoint wait.
+    /// Call `finish_mutation` outside inode/quiesce locks afterwards to apply backpressure.
     pub fn append(&self, op: WalOp<'_>) -> Result<u64> {
-        let op_len = op.encoded_len();
-        let need = 4 + op_len;
+        let op_len = op.encoded_len()?;
+        let need = 4usize.checked_add(op_len).ok_or(EINVAL)?;
         if WAL_FRAME_HEADER_LEN + need > self.buf_cap {
             return Err(ENOSPC);
         }
 
-        loop {
-            unsafe {
-                bindings::granfs_spin_lock(self.append_lock.get());
-                let st = &mut *self.staging.get();
-                if st.active_len + need <= self.buf_cap {
-                    let off = st.active_len;
-                    let slice = st.active_buf.as_mut_slice();
-                    slice[off..off + 4].copy_from_slice(&(op_len as u32).to_le_bytes());
-                    let written = op.encode_into(&mut slice[off + 4..off + need]);
-                    st.active_len = off + 4 + written;
-                    st.next_seq += 1;
-                    let seq = st.next_seq;
-                    bindings::granfs_spin_unlock(self.append_lock.get());
-                    return Ok(seq);
+        let _nofs = NofsGuard::new();
+        self.with_state(|st| -> Result<u64> {
+            let len_u32 = u32::try_from(op_len).map_err(|_| EINVAL)?;
+            if st.overflow.is_empty() && st.active_len + need <= self.buf_cap {
+                let off = st.active_len;
+                let slice = st.active_buf.as_mut_slice();
+                slice[off..off + 4].copy_from_slice(&len_u32.to_le_bytes());
+                let written = op.encode_into(&mut slice[off + 4..off + need])?;
+                if st.active_count == 0 {
+                    st.active_base_seq = st.next_seq + 1;
                 }
-                bindings::granfs_spin_unlock(self.append_lock.get());
+                st.active_len = off + 4 + written;
+                st.active_count += 1;
+                st.next_seq += 1;
+                return Ok(st.next_seq);
             }
-            // Active 16 MiB buffer full -> swap & flush to WAL ring, then retry!
-            self.flush_internal(false)?;
-        }
+
+            let cur_len = st.overflow.len();
+            let new_len = cur_len.checked_add(need).ok_or(ENOMEM)?;
+            st.overflow.resize(new_len, 0, GFP_KERNEL)?;
+            let slice = st.overflow.as_mut_slice();
+            slice[cur_len..cur_len + 4].copy_from_slice(&len_u32.to_le_bytes());
+            let _ = op.encode_into(&mut slice[cur_len + 4..new_len])?;
+            if st.overflow_count == 0 {
+                st.overflow_base_seq = st.next_seq + 1;
+            }
+            st.overflow_count += 1;
+            st.next_seq += 1;
+            Ok(st.next_seq)
+        })
     }
 
-    /// Group-commit `fsync` up to `target_seq`:
-    /// Coalesces all concurrent `fsync` callers into ONE single `REQ_OP_WRITE | REQ_SYNC | REQ_FUA` bio!
-    pub fn sync_to(&self, target_seq: u64) -> Result {
-        if self.synced_seq.load(Ordering::Acquire) >= target_seq {
-            return Ok(());
+    pub fn append_batch(&self, ops: &[WalOp<'_>]) -> Result<u64> {
+        if ops.is_empty() {
+            return Ok(self.current_seq());
         }
-        unsafe { bindings::granfs_mutex_lock(self.flush_mutex.get()) };
-        let res = if self.synced_seq.load(Ordering::Acquire) >= target_seq {
-            Ok(())
+        let mut total_need = 0usize;
+        for op in ops {
+            let l = op.encoded_len()?;
+            let entry_need = 4usize.checked_add(l).ok_or(EINVAL)?;
+            if WAL_FRAME_HEADER_LEN + entry_need > self.buf_cap {
+                return Err(ENOSPC);
+            }
+            total_need = total_need.checked_add(entry_need).ok_or(EINVAL)?;
+        }
+
+        let _nofs = NofsGuard::new();
+        self.with_state(|st| -> Result<u64> {
+            if st.overflow.is_empty() && st.active_len + total_need <= self.buf_cap {
+                let start_off = st.active_len;
+                let mut off = start_off;
+                let slice = st.active_buf.as_mut_slice();
+                for op in ops {
+                    let l = op.encoded_len()?;
+                    let len_u32 = u32::try_from(l).map_err(|_| EINVAL)?;
+                    slice[off..off + 4].copy_from_slice(&len_u32.to_le_bytes());
+                    let written = op.encode_into(&mut slice[off + 4..off + 4 + l])?;
+                    off += 4 + written;
+                }
+                if st.active_count == 0 {
+                    st.active_base_seq = st.next_seq + 1;
+                }
+                st.active_len = off;
+                st.active_count += ops.len() as u64;
+                st.next_seq += ops.len() as u64;
+                return Ok(st.next_seq);
+            }
+
+            let start_off = st.overflow.len();
+            let new_len = start_off.checked_add(total_need).ok_or(ENOMEM)?;
+            st.overflow.resize(new_len, 0, GFP_KERNEL)?;
+            let mut off = start_off;
+            {
+                let slice = st.overflow.as_mut_slice();
+                for op in ops {
+                    let l = op.encoded_len()?;
+                    let len_u32 = u32::try_from(l).map_err(|_| EINVAL)?;
+                    slice[off..off + 4].copy_from_slice(&len_u32.to_le_bytes());
+                    let written = op.encode_into(&mut slice[off + 4..off + 4 + l])?;
+                    off += 4 + written;
+                }
+            }
+            if st.overflow_count == 0 {
+                st.overflow_base_seq = st.next_seq + 1;
+            }
+            st.overflow_count += ops.len() as u64;
+            st.next_seq += ops.len() as u64;
+            Ok(st.next_seq)
+        })
+    }
+
+    pub fn auto_flush(&self) -> Result {
+        if self.needs_auto_flush() {
+            self.flush_batch_with(false, true)
         } else {
-            self.flush_locked(true)
-        };
-        unsafe { bindings::granfs_mutex_unlock(self.flush_mutex.get()) };
-        res
-    }
-
-    /// Coalesced durable `fsync` for extent-backed files:
-    /// Ensures both WAL metadata up to `target_seq` AND a real `blkdev_issue_flush`
-    /// complete *after* the caller's dirty data pages were written to the block device.
-    pub fn sync_extent_fsync(&self, target_seq: u64) -> Result {
-        let my_gen = self.flush_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        unsafe { bindings::granfs_mutex_lock(self.flush_mutex.get()) };
-        let res = (|| -> Result {
-            if self.synced_seq.load(Ordering::Acquire) < target_seq {
-                self.flush_locked(true)?;
-            }
-            if self.flush_done.load(Ordering::Acquire) < my_gen {
-                let batch_gen = self.flush_gen.load(Ordering::Acquire);
-                let rc = unsafe { bindings::granfs_bdev_flush(self.bdev) };
-                if rc < 0 {
-                    return Err(Error::from_errno(rc));
-                }
-                self.flush_done.store(batch_gen, Ordering::Release);
-            }
             Ok(())
-        })();
-        unsafe { bindings::granfs_mutex_unlock(self.flush_mutex.get()) };
-        res
+        }
     }
 
     pub fn flush_all(&self, sync_fua: bool) -> Result {
-        self.flush_internal(sync_fua)
+        self.flush_batch_with(sync_fua, true)
     }
 
-    fn flush_internal(&self, sync_fua: bool) -> Result {
-        unsafe { bindings::granfs_mutex_lock(self.flush_mutex.get()) };
-        let res = self.flush_locked(sync_fua);
-        unsafe { bindings::granfs_mutex_unlock(self.flush_mutex.get()) };
-        res
+    pub fn sync_to(&self, target_seq: u64) -> Result {
+        self.sync_to_with(target_seq, true)
     }
 
-    /// Must be called with `flush_mutex` held. O(1) pointer swap — ZERO vzalloc, ZERO memcpy!
-    fn flush_locked(&self, sync_fua: bool) -> Result {
-        let fbuf = unsafe { &mut *self.flush_buf.get() };
-        let (payload_len, batch_seq, mut cursor) = unsafe {
-            bindings::granfs_spin_lock(self.append_lock.get());
-            let st = &mut *self.staging.get();
-            if st.active_len <= WAL_FRAME_HEADER_LEN {
-                let seq = st.next_seq;
-                bindings::granfs_spin_unlock(self.append_lock.get());
-                if sync_fua && self.synced_seq.load(Ordering::Acquire) < seq {
-                    let rc = bindings::granfs_bdev_flush(self.bdev);
-                    if rc < 0 {
-                        return Err(Error::from_errno(rc));
+    /// Group-commit `fsync` up to `target_seq`: coalesces concurrent callers and never
+    /// reports success unless `target_seq` is genuinely durable on storage (C1).
+    pub fn sync_to_with(&self, target_seq: u64, may_wait_for_capture: bool) -> Result {
+        for _ in 0..8 {
+            unsafe {
+                bindings::granfs_mutex_lock(self.state_lock.get());
+                loop {
+                    let st = &*self.state.get();
+                    if let Some(e) = st.sync_failed {
+                        bindings::granfs_mutex_unlock(self.state_lock.get());
+                        return Err(Error::from_errno(-e.abs()));
                     }
-                    self.synced_seq.store(seq, Ordering::Release);
+                    if st.synced_seq >= target_seq {
+                        bindings::granfs_mutex_unlock(self.state_lock.get());
+                        return Ok(());
+                    }
+                    if !st.flushing {
+                        break;
+                    }
+                    bindings::granfs_wq_wait_timeout(
+                        self.commit_wq.get(),
+                        self.state_lock.get(),
+                        5000,
+                    );
                 }
-                return Ok(());
+                bindings::granfs_mutex_unlock(self.state_lock.get());
             }
-            let plen = st.active_len - WAL_FRAME_HEADER_LEN;
-            core::mem::swap(&mut st.active_buf, fbuf);
-            st.active_len = WAL_FRAME_HEADER_LEN;
-            let seq = st.next_seq;
-            let cur = st.cursor_block;
-            bindings::granfs_spin_unlock(self.append_lock.get());
-            (plen, seq, cur)
-        };
-
-        let total_len = WAL_FRAME_HEADER_LEN + payload_len;
-        let aligned_len = align_up(total_len, BLOCK_SIZE_USIZE);
-        let frame_blocks = (aligned_len / BLOCK_SIZE_USIZE) as u64;
-        if frame_blocks > self.wal_block_count {
-            return Err(ENOSPC);
+            self.flush_batch_with(true, may_wait_for_capture)?;
         }
+        self.with_state(|st| {
+            if let Some(e) = st.sync_failed {
+                Err(Error::from_errno(-e.abs()))
+            } else if st.synced_seq >= target_seq {
+                Ok(())
+            } else {
+                Err(EIO)
+            }
+        })
+    }
 
-        if cursor + frame_blocks > self.wal_block_count {
-            let rc = unsafe {
-                bindings::granfs_bdev_write(
-                    self.bdev,
-                    (self.wal_start_block + cursor) * BLOCK_SIZE_U64,
-                    self.zero_blk.as_ptr().cast(),
-                    BLOCK_SIZE_USIZE,
-                    false,
-                )
-            };
+    /// Coalesced durable `fsync` for extent-backed files (M6):
+    /// ensures data barriers precede WAL `REQ_FUA`, and coalesces `blkdev_issue_flush`.
+    pub fn sync_extent_fsync(&self, target_seq: u64) -> Result {
+        let my_gen = self.flush_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.sync_to(target_seq)?;
+        self.ensure_data_barrier()?;
+        if self.flush_done.load(Ordering::Acquire) < my_gen {
+            let batch_gen = self.flush_gen.load(Ordering::Acquire);
+            let rc = unsafe { bindings::granfs_bdev_flush(self.bdev) };
             if rc < 0 {
+                self.with_state(|st| {
+                    if st.sync_failed.is_none() {
+                        st.sync_failed = Some(-rc);
+                    }
+                });
                 return Err(Error::from_errno(rc));
             }
-            cursor = 0;
+            self.flush_done.store(batch_gen, Ordering::Release);
         }
-
-        let f = fbuf.as_mut_slice();
-        if aligned_len > total_len {
-            f[total_len..aligned_len].fill(0);
-        }
-        let payload_csum = hw_crc32c(&f[WAL_FRAME_HEADER_LEN..total_len]);
-        f[0..4].copy_from_slice(&WAL_FRAME_MAGIC.to_le_bytes());
-        f[4..8].copy_from_slice(&(frame_blocks as u32).to_le_bytes());
-        f[8..16].copy_from_slice(&batch_seq.to_le_bytes());
-        f[16..20].copy_from_slice(&(payload_len as u32).to_le_bytes());
-        f[20..24].copy_from_slice(&payload_csum.to_le_bytes());
-        let hdr_csum = hw_crc32c(&f[0..24]);
-        f[24..28].copy_from_slice(&hdr_csum.to_le_bytes());
-        f[28..32].copy_from_slice(b"KRNL");
-
-        let disk_off = (self.wal_start_block + cursor) * BLOCK_SIZE_U64;
-        let rc = unsafe {
-            bindings::granfs_bdev_write(
-                self.bdev,
-                disk_off,
-                fbuf.as_ptr().cast(),
-                aligned_len,
-                sync_fua,
-            )
-        };
-        if rc < 0 {
-            return Err(Error::from_errno(rc));
-        }
-
-        let new_cursor = (cursor + frame_blocks) % self.wal_block_count;
-        unsafe {
-            bindings::granfs_spin_lock(self.append_lock.get());
-            let st = &mut *self.staging.get();
-            st.cursor_block = new_cursor;
-            st.used_blocks += frame_blocks;
-            bindings::granfs_spin_unlock(self.append_lock.get());
-        }
-        if sync_fua {
-            self.synced_seq.store(batch_seq, Ordering::Release);
-        }
-        self.commits.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    pub fn mark_checkpointed(&self) {
-        unsafe {
-            bindings::granfs_spin_lock(self.append_lock.get());
-            (*self.staging.get()).used_blocks = 0;
-            bindings::granfs_spin_unlock(self.append_lock.get());
+    fn ensure_data_barrier(&self) -> Result {
+        let wg = self.data_write_gen.load(Ordering::Acquire);
+        if self.data_synced_gen.load(Ordering::Acquire) >= wg {
+            return Ok(());
+        }
+        let rc = unsafe { bindings::granfs_bdev_flush(self.bdev) };
+        if rc < 0 {
+            return Err(Error::from_errno(rc));
+        }
+        // Advance monotonic watermarks safely without losing concurrent writes.
+        let mut cur = self.data_synced_gen.load(Ordering::Acquire);
+        while cur < wg {
+            match self.data_synced_gen.compare_exchange_weak(
+                cur,
+                wg,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_overflow_into_active(&self, st: &mut WalState) {
+        if st.overflow.is_empty() || st.active_len > WAL_FRAME_HEADER_LEN {
+            return;
+        }
+        let max_payload = self.buf_cap - WAL_FRAME_HEADER_LEN;
+        let ov = st.overflow.as_slice();
+        let mut end = 0usize;
+        let mut cnt = 0u64;
+        while end + 4 <= ov.len() {
+            let rl = u32::from_le_bytes([ov[end], ov[end + 1], ov[end + 2], ov[end + 3]]) as usize;
+            let next = end.saturating_add(4).saturating_add(rl);
+            if next > ov.len() {
+                break;
+            }
+            if cnt > 0 && next > max_payload {
+                break;
+            }
+            end = next;
+            cnt += 1;
+        }
+        if end == 0 {
+            return;
+        }
+        st.active_buf.as_mut_slice()[WAL_FRAME_HEADER_LEN..WAL_FRAME_HEADER_LEN + end]
+            .copy_from_slice(&ov[..end]);
+        st.active_len = WAL_FRAME_HEADER_LEN + end;
+        st.active_base_seq = st.overflow_base_seq;
+        st.active_count = cnt;
+
+        let rem = ov.len() - end;
+        if rem == 0 {
+            st.overflow.clear();
+            st.overflow_count = 0;
+            st.overflow_base_seq = st.next_seq + 1;
+        } else {
+            st.overflow.as_mut_slice().copy_within(end.., 0);
+            st.overflow.truncate(rem);
+            st.overflow_count -= cnt;
+            st.overflow_base_seq += cnt;
         }
     }
 
-    /// Scan valid WAL frames newer than `wal_head_seq` and invoke `apply` for each decoded record.
+    fn flush_batch_with(&self, do_sync: bool, may_wait_for_capture: bool) -> Result {
+        let _nofs = NofsGuard::new();
+        loop {
+            let job: Option<(usize, u64, u64)> = unsafe {
+                bindings::granfs_mutex_lock(self.state_lock.get());
+                let st = &mut *self.state.get();
+                while st.flushing {
+                    bindings::granfs_wq_wait_timeout(
+                        self.commit_wq.get(),
+                        self.state_lock.get(),
+                        5000,
+                    );
+                }
+                if do_sync {
+                    if let Some(e) = st.sync_failed {
+                        bindings::granfs_mutex_unlock(self.state_lock.get());
+                        return Err(Error::from_errno(-e.abs()));
+                    }
+                }
+                if st.failed_len > 0 {
+                    st.flushing = true;
+                    let res = Some((st.failed_len, st.failed_base_seq, st.failed_count));
+                    bindings::granfs_mutex_unlock(self.state_lock.get());
+                    res
+                } else {
+                    self.drain_overflow_into_active(st);
+                    if st.active_len > WAL_FRAME_HEADER_LEN {
+                        let plen = st.active_len - WAL_FRAME_HEADER_LEN;
+                        let base_seq = st.active_base_seq;
+                        let cnt = st.active_count;
+                        core::mem::swap(&mut st.active_buf, &mut st.flush_buf);
+                        st.active_len = WAL_FRAME_HEADER_LEN;
+                        st.active_count = 0;
+                        st.active_base_seq = st.next_seq + 1;
+                        self.drain_overflow_into_active(st);
+                        st.flushing = true;
+                        let res = Some((plen, base_seq, cnt));
+                        bindings::granfs_mutex_unlock(self.state_lock.get());
+                        res
+                    } else if do_sync && st.synced_seq < st.flushed_seq {
+                        st.flushing = true;
+                        bindings::granfs_mutex_unlock(self.state_lock.get());
+                        None
+                    } else {
+                        bindings::granfs_mutex_unlock(self.state_lock.get());
+                        return Ok(());
+                    }
+                }
+            };
+
+            let Some((payload_len, base_seq, count)) = job else {
+                // Nothing to write, only flush device write cache for already-written frames.
+                let rc = unsafe { bindings::granfs_bdev_flush(self.bdev) };
+                unsafe {
+                    bindings::granfs_mutex_lock(self.state_lock.get());
+                    let st = &mut *self.state.get();
+                    st.flushing = false;
+                    if rc < 0 {
+                        st.sync_failed = Some(-rc);
+                    } else {
+                        st.synced_seq = st.synced_seq.max(st.flushed_seq);
+                    }
+                    bindings::granfs_wq_wake_all(self.commit_wq.get());
+                    bindings::granfs_mutex_unlock(self.state_lock.get());
+                }
+                return if rc < 0 {
+                    Err(Error::from_errno(rc))
+                } else {
+                    Ok(())
+                };
+            };
+
+            let batch_seq = base_seq + count - 1;
+            let total_len = WAL_FRAME_HEADER_LEN + payload_len;
+            let aligned_len = align_up(total_len, BLOCK_SIZE_USIZE);
+            let frame_blocks = (aligned_len / BLOCK_SIZE_USIZE) as u64;
+
+            // M6: ensure data blocks are flushed before WAL frame hits disk.
+            if let Err(e) = self.ensure_data_barrier() {
+                unsafe {
+                    bindings::granfs_mutex_lock(self.state_lock.get());
+                    let st = &mut *self.state.get();
+                    st.failed_len = payload_len;
+                    st.failed_base_seq = base_seq;
+                    st.failed_count = count;
+                    st.flushing = false;
+                    bindings::granfs_wq_wake_all(self.commit_wq.get());
+                    bindings::granfs_mutex_unlock(self.state_lock.get());
+                }
+                return Err(e);
+            }
+
+            // C2: reserve ring slot without overwriting live un-checkpointed frames.
+            let slot = self.reserve_frame_slot(frame_blocks, may_wait_for_capture);
+            let (start_blk, prev_seq) = match slot {
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe {
+                        bindings::granfs_mutex_lock(self.state_lock.get());
+                        let st = &mut *self.state.get();
+                        st.failed_len = payload_len;
+                        st.failed_base_seq = base_seq;
+                        st.failed_count = count;
+                        st.flushing = false;
+                        bindings::granfs_wq_wake_all(self.commit_wq.get());
+                        bindings::granfs_mutex_unlock(self.state_lock.get());
+                    }
+                    return Err(e);
+                }
+            };
+
+            let fbuf = unsafe { &mut (*self.state.get()).flush_buf };
+            fill_frame(
+                &mut fbuf.as_mut_slice()[..aligned_len],
+                &self.uuid,
+                self.epoch,
+                prev_seq,
+                batch_seq,
+                payload_len,
+            );
+
+            let disk_off = (self.wal_start_block + start_blk) * BLOCK_SIZE_U64;
+            let rc = unsafe {
+                bindings::granfs_bdev_write(
+                    self.bdev,
+                    disk_off,
+                    fbuf.as_ptr().cast(),
+                    aligned_len,
+                    do_sync,
+                )
+            };
+
+            let mut more_to_drain = false;
+            unsafe {
+                bindings::granfs_mutex_lock(self.state_lock.get());
+                let st = &mut *self.state.get();
+                st.flushing = false;
+                if rc < 0 {
+                    // C1: keep unwritten frame intact in flush_buf so next flush/sync retries it!
+                    st.failed_len = payload_len;
+                    st.failed_base_seq = base_seq;
+                    st.failed_count = count;
+                    if do_sync {
+                        st.sync_failed = Some(-rc);
+                    }
+                } else {
+                    st.failed_len = 0;
+                    st.failed_base_seq = 0;
+                    st.failed_count = 0;
+                    st.cursor_block = (start_blk + frame_blocks) % self.wal_block_count;
+                    st.last_frame_seq = batch_seq;
+                    st.flushed_seq = st.flushed_seq.max(batch_seq);
+                    let _ = st.live.push(
+                        FrameInfo {
+                            batch_seq,
+                            start: start_blk,
+                            blocks: frame_blocks,
+                        },
+                        GFP_KERNEL,
+                    );
+                    if do_sync {
+                        st.synced_seq = st.synced_seq.max(batch_seq);
+                    }
+                    self.commits.fetch_add(1, Ordering::Relaxed);
+                    more_to_drain = !st.overflow.is_empty()
+                        || (do_sync && st.active_len > WAL_FRAME_HEADER_LEN);
+                }
+                bindings::granfs_wq_wake_all(self.commit_wq.get());
+                bindings::granfs_mutex_unlock(self.state_lock.get());
+            }
+
+            if rc < 0 {
+                return Err(Error::from_errno(rc));
+            }
+            if !more_to_drain {
+                return Ok(());
+            }
+        }
+    }
+
+    fn reserve_frame_slot(&self, frame_blocks: u64, may_wait_for_capture: bool) -> Result<(u64, u64)> {
+        unsafe {
+            bindings::granfs_mutex_lock(self.state_lock.get());
+            let mut waited_ms = 0u64;
+            loop {
+                let st = &*self.state.get();
+                let front = st.live.first().map(|f| f.start);
+                if let Some(start) =
+                    place_frame(self.wal_block_count, st.cursor_block, front, frame_blocks)
+                {
+                    let prev = st.last_frame_seq;
+                    bindings::granfs_mutex_unlock(self.state_lock.get());
+                    return Ok((start, prev));
+                }
+                let can_wait = st.ckpt_phase == CKPT_PERSISTING
+                    || (st.ckpt_phase == CKPT_PENDING && may_wait_for_capture);
+                if !can_wait || waited_ms >= 30_000 {
+                    bindings::granfs_mutex_unlock(self.state_lock.get());
+                    return Err(ENOSPC);
+                }
+                bindings::granfs_wq_wait_timeout(self.space_wq.get(), self.state_lock.get(), 1000);
+                waited_ms += 1000;
+            }
+        }
+    }
+
+    pub fn set_checkpoint_phase(&self, phase: u8) {
+        unsafe {
+            bindings::granfs_mutex_lock(self.state_lock.get());
+            (*self.state.get()).ckpt_phase = phase;
+            if phase == CKPT_NONE {
+                bindings::granfs_wq_wake_all(self.space_wq.get());
+            }
+            bindings::granfs_mutex_unlock(self.state_lock.get());
+        }
+    }
+
+    pub fn mark_checkpointed(&self, head_seq: u64) {
+        unsafe {
+            bindings::granfs_mutex_lock(self.state_lock.get());
+            let st = &mut *self.state.get();
+            let mut drop_n = 0usize;
+            while drop_n < st.live.len() && st.live[drop_n].batch_seq <= head_seq {
+                drop_n += 1;
+            }
+            if drop_n > 0 {
+                let rem = st.live.len() - drop_n;
+                for i in 0..rem {
+                    st.live[i] = st.live[i + drop_n];
+                }
+                st.live.truncate(rem);
+            }
+            bindings::granfs_wq_wake_all(self.space_wq.get());
+            bindings::granfs_mutex_unlock(self.state_lock.get());
+        }
+    }
+
+    /// M4/M5: Scan the WAL ring and replay only the longest strict `prev_seq` chain
+    /// matching `uuid` and `epoch >= min_epoch`, stopping immediately at any gap or fork.
     pub fn replay<F>(
         bdev: *mut bindings::block_device,
+        uuid: &[u8; 16],
         wal_start_block: u64,
         wal_block_count: u64,
         wal_head_seq: u64,
+        min_epoch: u64,
         mut apply: F,
-    ) -> Result<(u64, u64, u64)>
+    ) -> Result<WalRecovery>
     where
         F: FnMut(u8, &mut BinReader<'_>) -> Result,
     {
-        let total_bytes = (wal_block_count as usize) * BLOCK_SIZE_USIZE;
+        if wal_block_count == 0 || wal_block_count > MAX_WAL_BLOCKS {
+            return Err(EINVAL);
+        }
+        let total_blocks = usize::try_from(wal_block_count).map_err(|_| EINVAL)?;
+        let total_bytes = total_blocks.checked_mul(BLOCK_SIZE_USIZE).ok_or(EINVAL)?;
         let mut raw = VmallocBuf::new_zeroed(total_bytes)?;
         let rc = unsafe {
             bindings::granfs_bdev_read(
@@ -671,54 +1234,124 @@ impl KernelWal {
         }
 
         let data = raw.as_slice();
-        let mut frames: KVec<(u64, u64, usize, usize)> = KVec::new();
+        #[derive(Clone, Copy)]
+        struct Candidate {
+            hdr: FrameHeader,
+            start: usize,
+        }
+        let mut all: KVec<Candidate> = KVec::new();
         let mut idx = 0usize;
-        while idx < wal_block_count as usize {
+        while idx < total_blocks {
             let off = idx * BLOCK_SIZE_USIZE;
-            let hdr = &data[off..off + WAL_FRAME_HEADER_LEN];
-            let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-            if magic != WAL_FRAME_MAGIC {
+            let Some(hdr) = FrameHeader::parse(&data[off..off + WAL_FRAME_HEADER_LEN]) else {
                 idx += 1;
                 continue;
-            }
-            let hdr_csum = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
-            if hw_crc32c(&hdr[0..24]) != hdr_csum {
-                idx += 1;
-                continue;
-            }
-            let frame_blocks = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-            let batch_seq = u64::from_le_bytes([
-                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
-            ]);
-            let payload_len = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
-            let payload_csum = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
-
-            if frame_blocks == 0
-                || idx + frame_blocks > wal_block_count as usize
-                || WAL_FRAME_HEADER_LEN + payload_len > frame_blocks * BLOCK_SIZE_USIZE
+            };
+            let fb = hdr.frame_blocks as usize;
+            let plen = hdr.payload_len as usize;
+            let fb_bytes = fb.checked_mul(BLOCK_SIZE_USIZE).unwrap_or(0);
+            if hdr.uuid != *uuid
+                || fb == 0
+                || idx.checked_add(fb).is_none_or(|e| e > total_blocks)
+                || WAL_FRAME_HEADER_LEN.checked_add(plen).is_none_or(|e| e > fb_bytes)
             {
                 idx += 1;
                 continue;
             }
             let p_start = off + WAL_FRAME_HEADER_LEN;
-            if hw_crc32c(&data[p_start..p_start + payload_len]) != payload_csum {
+            if hw_crc32c(&data[p_start..p_start + plen]) != hdr.payload_crc {
                 idx += 1;
                 continue;
             }
-            if batch_seq > wal_head_seq {
-                let end_cur = ((idx + frame_blocks) as u64) % wal_block_count;
-                let _ = frames.push((batch_seq, end_cur, p_start, payload_len), GFP_KERNEL);
-            }
-            idx += frame_blocks;
+            all.push(Candidate { hdr, start: idx }, GFP_KERNEL)?;
+            idx += fb;
         }
 
-        frames.sort_unstable_by_key(|f| f.0);
+        let mut max_epoch = 0u64;
+        let mut newest_seq = 0u64;
+        let mut newest_end: Option<u64> = None;
+        for c in all.iter() {
+            if c.hdr.epoch > max_epoch {
+                max_epoch = c.hdr.epoch;
+            }
+            if newest_end.is_none() || c.hdr.batch_seq > newest_seq {
+                newest_seq = c.hdr.batch_seq;
+                newest_end = Some(((c.start + c.hdr.frame_blocks as usize) as u64) % wal_block_count);
+            }
+        }
+
+        let mut cands: KVec<Candidate> = KVec::new();
+        for c in all.iter().copied() {
+            if c.hdr.batch_seq > wal_head_seq && c.hdr.epoch >= min_epoch {
+                cands.push(c, GFP_KERNEL)?;
+            }
+        }
+        // Sort by `(prev_seq, epoch, batch_seq)` for O(log N) binary-search chain lookup.
+        cands.sort_unstable_by(|a, b| {
+            a.hdr
+                .prev_seq
+                .cmp(&b.hdr.prev_seq)
+                .then(a.hdr.epoch.cmp(&b.hdr.epoch))
+                .then(a.hdr.batch_seq.cmp(&b.hdr.batch_seq))
+        });
+
+        let mut first_idx: Option<usize> = None;
+        for (i, c) in cands.iter().enumerate() {
+            if c.hdr.prev_seq <= wal_head_seq {
+                first_idx = match first_idx {
+                    None => Some(i),
+                    Some(prev_i) => {
+                        let p = &cands[prev_i].hdr;
+                        let better = (c.hdr.epoch > p.epoch)
+                            || (c.hdr.epoch == p.epoch && c.hdr.batch_seq < p.batch_seq);
+                        if better {
+                            Some(i)
+                        } else {
+                            Some(prev_i)
+                        }
+                    }
+                };
+            }
+        }
+
+        let mut chain: KVec<usize> = KVec::new();
+        if let Some(mut cur) = first_idx {
+            chain.push(cur, GFP_KERNEL)?;
+            loop {
+                let cur_hdr = cands[cur].hdr;
+                // Find range of candidates with `prev_seq == cur_hdr.batch_seq`.
+                let lo = cands.partition_point(|c| c.hdr.prev_seq < cur_hdr.batch_seq);
+                let mut next_match: Option<usize> = None;
+                let mut count_matches = 0usize;
+                let mut j = lo;
+                while j < cands.len() && cands[j].hdr.prev_seq == cur_hdr.batch_seq {
+                    if cands[j].hdr.batch_seq > cur_hdr.batch_seq
+                        && cands[j].hdr.epoch >= cur_hdr.epoch
+                    {
+                        next_match = Some(j);
+                        count_matches += 1;
+                    }
+                    j += 1;
+                }
+                if count_matches != 1 {
+                    break;
+                }
+                if let Some(nxt) = next_match {
+                    cur = nxt;
+                    chain.push(cur, GFP_KERNEL)?;
+                } else {
+                    break;
+                }
+            }
+        }
 
         let mut max_seq = wal_head_seq;
-        let mut last_cursor = 0u64;
+        let mut frames: KVec<FrameInfo> = KVec::with_capacity(chain.len(), GFP_KERNEL)?;
         let mut replayed = 0u64;
-
-        for (seq, end_cur, p_start, p_len) in frames.iter().copied() {
+        for &ci in chain.iter() {
+            let c = cands[ci];
+            let p_start = c.start * BLOCK_SIZE_USIZE + WAL_FRAME_HEADER_LEN;
+            let p_len = c.hdr.payload_len as usize;
             let mut r = BinReader::new(&data[p_start..p_start + p_len]);
             while r.remaining() > 0 {
                 let rec_len = r.read_u32()? as usize;
@@ -728,10 +1361,31 @@ impl KernelWal {
                 apply(tag, &mut rr)?;
                 replayed += 1;
             }
-            max_seq = max_seq.max(seq);
-            last_cursor = end_cur;
+            max_seq = max_seq.max(c.hdr.batch_seq);
+            frames.push(
+                FrameInfo {
+                    batch_seq: c.hdr.batch_seq,
+                    start: c.start as u64,
+                    blocks: c.hdr.frame_blocks as u64,
+                },
+                GFP_KERNEL,
+            )?;
         }
 
-        Ok((max_seq, last_cursor, replayed))
+        let next_cursor = match chain.last() {
+            Some(&ci) => {
+                let c = cands[ci];
+                ((c.start + c.hdr.frame_blocks as usize) as u64) % wal_block_count
+            }
+            None => newest_end.unwrap_or(0),
+        };
+
+        Ok(WalRecovery {
+            max_seq,
+            frames,
+            next_cursor,
+            max_epoch,
+            replayed,
+        })
     }
 }

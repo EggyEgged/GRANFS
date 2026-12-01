@@ -24,6 +24,7 @@
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/rwsem.h>
+#include <linux/sched/mm.h>
 #include <linux/security.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -386,6 +387,58 @@ void rust_helper_granfs_mutex_lock(struct mutex *lock)
 void rust_helper_granfs_mutex_unlock(struct mutex *lock)
 {
 	mutex_unlock(lock);
+}
+
+bool rust_helper_granfs_mutex_trylock(struct mutex *lock)
+{
+	return mutex_trylock(lock) != 0;
+}
+
+void rust_helper_granfs_wq_init(wait_queue_head_t *wq)
+{
+	init_waitqueue_head(wq);
+}
+
+void rust_helper_granfs_wq_wake_all(wait_queue_head_t *wq)
+{
+	wake_up_all(wq);
+}
+
+void rust_helper_granfs_wq_wait_timeout(wait_queue_head_t *wq, struct mutex *lock,
+					unsigned long timeout_ms)
+{
+	DEFINE_WAIT(wait);
+
+	prepare_to_wait(wq, &wait, TASK_UNINTERRUPTIBLE);
+	mutex_unlock(lock);
+	schedule_timeout(msecs_to_jiffies(timeout_ms));
+	finish_wait(wq, &wait);
+	mutex_lock(lock);
+}
+
+unsigned int rust_helper_granfs_nofs_save(void)
+{
+	return memalloc_nofs_save();
+}
+
+void rust_helper_granfs_nofs_restore(unsigned int flags)
+{
+	memalloc_nofs_restore(flags);
+}
+
+unsigned long rust_helper_granfs_jiffies(void)
+{
+	return jiffies;
+}
+
+unsigned long rust_helper_granfs_msecs_to_jiffies(unsigned long ms)
+{
+	return msecs_to_jiffies(ms);
+}
+
+bool rust_helper_granfs_time_after_eq(unsigned long a, unsigned long b)
+{
+	return time_after_eq(a, b);
 }
 
 /* ---- Hardware CRC32C & LZ4 & Memory helpers ---- */
@@ -808,4 +861,93 @@ bool rust_helper_granfs_schedule_delayed_work(struct delayed_work *dwork, unsign
 bool rust_helper_granfs_cancel_delayed_work_sync(struct delayed_work *dwork)
 {
 	return cancel_delayed_work_sync(dwork);
+}
+
+struct workqueue_struct *rust_helper_granfs_alloc_ioend_wq(void)
+{
+	return alloc_workqueue("granfs-ioend", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+}
+
+void rust_helper_granfs_destroy_wq(struct workqueue_struct *wq)
+{
+	if (wq)
+		destroy_workqueue(wq);
+}
+
+void rust_helper_granfs_flush_wq(struct workqueue_struct *wq)
+{
+	if (wq)
+		flush_workqueue(wq);
+}
+
+void rust_helper_granfs_init_work(struct work_struct *work, work_func_t func)
+{
+	INIT_WORK(work, func);
+}
+
+bool rust_helper_granfs_queue_work(struct workqueue_struct *wq, struct work_struct *work)
+{
+	return queue_work(wq, work);
+}
+
+void rust_helper_granfs_iomap_finish_ioends(struct iomap_ioend *ioend, int error)
+{
+	iomap_finish_ioends(ioend, error);
+}
+
+void rust_helper_granfs_iomap_dio_bio_end_io(struct bio *bio)
+{
+	iomap_dio_bio_end_io(bio);
+}
+
+struct iomap_ioend *rust_helper_granfs_iomap_ioend_from_bio(struct bio *bio)
+{
+	return iomap_ioend_from_bio(bio);
+}
+
+int rust_helper_granfs_blk_status_to_errno(const struct bio *bio)
+{
+	return blk_status_to_errno(bio->bi_status);
+}
+
+void rust_helper_granfs_bio_crc32c_blocks(struct bio *bio, u32 *out_crcs,
+					  size_t max_blocks, size_t *out_count)
+{
+	struct bio_vec bv;
+	struct bvec_iter iter;
+	u32 crc = ~0U;
+	size_t blk_bytes = 0;
+	size_t idx = 0;
+
+	bio_for_each_segment(bv, bio, iter) {
+		size_t done = 0;
+		while (done < bv.bv_len && idx < max_blocks) {
+			size_t take = min_t(size_t, bv.bv_len - done, 4096 - blk_bytes);
+			void *kaddr = kmap_local_page(bv.bv_page);
+
+			crc = crc32c(crc, (const u8 *)kaddr + bv.bv_offset + done, take);
+			kunmap_local(kaddr);
+			done += take;
+			blk_bytes += take;
+			if (blk_bytes == 4096) {
+				u32 val = crc ^ ~0U;
+				out_crcs[idx++] = val ? val : 1;
+				crc = ~0U;
+				blk_bytes = 0;
+			}
+		}
+		if (idx >= max_blocks)
+			break;
+	}
+	*out_count = idx;
+}
+
+void rust_helper_granfs_submit_bio(struct bio *bio)
+{
+	submit_bio(bio);
+}
+
+void rust_helper_granfs_truncate_pagecache_range(struct inode *inode, loff_t lstart, loff_t lend)
+{
+	truncate_pagecache_range(inode, lstart, lend);
 }

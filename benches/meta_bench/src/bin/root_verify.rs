@@ -47,6 +47,16 @@ fn main() {
         let err = f.read(&mut buf).expect_err("expected EIO on bit-rot block");
         assert_eq!(err.raw_os_error(), Some(libc::EIO), "expected EIO, got {err}");
         println!("[OK] bit-rot detected on read -> EIO (hw CRC32C)");
+
+        // M8 post-reboot durability verification: snapshot & CoW target files persisted cleanly!
+        let snap_data = std::fs::read("/.granfs/snapshots/m8_snap/var/tmp/granfs_verify/snap_orig.bin")
+            .expect("read M8 snapshot after reboot");
+        assert_eq!(snap_data.len(), 16384);
+        assert!(snap_data.iter().all(|&b| b == 0x88), "M8 snapshot data corrupted after reboot");
+        let live_data = std::fs::read(base.join("snap_orig.bin")).expect("read live snap_orig.bin");
+        assert_eq!(live_data.len(), 16384);
+        assert!(live_data.iter().all(|&b| b == 0x99), "M8 live file corrupted after reboot");
+        println!("[OK] M8 WAL-durable snapshot persisted cleanly across reboot");
         return;
     }
 
@@ -330,6 +340,220 @@ fn main() {
         assert_eq!(std::fs::read(storm_dir.join("w_23999")).unwrap(), blob);
         std::fs::remove_dir_all(&storm_dir).unwrap();
         println!("[OK] 24/7 WAL >72 MiB wrap/auto-checkpoint storm with 0 data loss");
+    }
+
+    // 10. H2 Strict CoW + O_DIRECT (aligned & sub-4K unaligned RMW fallback) with CRC32C
+    {
+        let p = base.join("h2_dio_cow.bin");
+        {
+            let mut f = File::create(&p).unwrap();
+            f.write_all(&vec![0x11u8; 65536]).unwrap();
+            f.sync_all().unwrap();
+        }
+        // Aligned 8 KiB O_DIRECT overwrite at offset 4096 with pattern 0x22
+        let dio_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&p)
+            .unwrap();
+        let backing = vec![0x22u8; 16384];
+        let mis = (backing.as_ptr() as usize) & 4095;
+        let off = if mis == 0 { 0 } else { 4096 - mis };
+        let w1 = unsafe {
+            libc::pwrite(
+                dio_f.as_raw_fd(),
+                backing[off..off + 8192].as_ptr().cast(),
+                8192,
+                4096,
+            )
+        };
+        assert_eq!(w1, 8192, "aligned DIO pwrite failed: {}", std::io::Error::last_os_error());
+
+        // Sub-4K (512-byte) O_DIRECT overwrite at offset 4096 -> must preserve sibling bytes [4608..8192)!
+        let sub_back = vec![0x66u8; 8192];
+        let smis = (sub_back.as_ptr() as usize) & 4095;
+        let soff = if smis == 0 { 0 } else { 4096 - smis };
+        let w2 = unsafe {
+            libc::pwrite(
+                dio_f.as_raw_fd(),
+                sub_back[soff..soff + 512].as_ptr().cast(),
+                512,
+                4096,
+            )
+        };
+        assert_eq!(w2, 512, "sub-4K DIO pwrite failed: {}", std::io::Error::last_os_error());
+        dio_f.sync_all().unwrap();
+        drop(dio_f);
+
+        let verify = std::fs::read(&p).unwrap();
+        assert_eq!(verify.len(), 65536);
+        assert!(verify[..4096].iter().all(|&b| b == 0x11));
+        assert!(verify[4096..4608].iter().all(|&b| b == 0x66));
+        assert!(verify[4608..12288].iter().all(|&b| b == 0x22));
+        assert!(verify[12288..].iter().all(|&b| b == 0x11));
+        println!("[OK] H2 CoW + O_DIRECT (aligned + sub-4K sibling preservation)");
+    }
+
+    // 11. H3 ENOSPC / failure atomicity + H1 unaligned truncate tail CoW-zero
+    {
+        let p = base.join("h3_trunc.bin");
+        let f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&p)
+            .unwrap();
+        (&f).write_all(&vec![0xABu8; 16384]).unwrap();
+        f.sync_all().unwrap();
+
+        // Impossibly huge fallocate -> must fail with ENOSPC & keep i_size == 16384
+        let rc = unsafe { libc::fallocate(f.as_raw_fd(), 0, 16384, 64 * 1024 * 1024 * 1024) };
+        assert!(rc < 0, "huge fallocate unexpectedly succeeded");
+        assert_eq!(f.metadata().unwrap().len(), 16384, "i_size mutated on failed fallocate");
+
+        // Unaligned truncate down -> extend back -> tail past 5000 must be zero!
+        f.set_len(5000).unwrap();
+        f.sync_all().unwrap();
+        f.set_len(12288).unwrap();
+        f.sync_all().unwrap();
+        let data = std::fs::read(&p).unwrap();
+        assert_eq!(data.len(), 12288);
+        assert!(data[..5000].iter().all(|&b| b == 0xAB));
+        assert!(data[5000..].iter().all(|&b| b == 0), "stale bytes exposed after truncate down+up");
+        std::fs::remove_file(&p).unwrap();
+        println!("[OK] H3 ENOSPC size atomicity + H1 unaligned truncate tail zeroing");
+    }
+
+    // 12. H4 / M2 copy_file_range partial-block non-clobbering + CoW isolation
+    {
+        let src_p = base.join("h4_src.bin");
+        let dst_p = base.join("h4_dst.bin");
+        {
+            let mut s = File::create(&src_p).unwrap();
+            s.write_all(&vec![0x33u8; 16384]).unwrap();
+            s.sync_all().unwrap();
+            let mut d = File::create(&dst_p).unwrap();
+            d.write_all(&vec![0x44u8; 16384]).unwrap();
+            d.sync_all().unwrap();
+        }
+        let s_f = File::open(&src_p).unwrap();
+        let d_f = OpenOptions::new().read(true).write(true).open(&dst_p).unwrap();
+        let mut off_in: libc::loff_t = 0;
+        let mut off_out: libc::loff_t = 0;
+        let mut rem = 5000usize;
+        while rem > 0 {
+            let copied = unsafe {
+                libc::copy_file_range(s_f.as_raw_fd(), &mut off_in, d_f.as_raw_fd(), &mut off_out, rem, 0)
+            };
+            assert!(copied > 0, "copy_file_range failed: {}", std::io::Error::last_os_error());
+            rem -= copied as usize;
+        }
+        d_f.sync_all().unwrap();
+        drop(s_f);
+        drop(d_f);
+
+        // Mutate src [0..8192) -> dst must remain isolated!
+        let mut s_mut = OpenOptions::new().write(true).open(&src_p).unwrap();
+        s_mut.write_all(&vec![0x55u8; 8192]).unwrap();
+        s_mut.sync_all().unwrap();
+
+        let d_bytes = std::fs::read(&dst_p).unwrap();
+        assert!(d_bytes[..5000].iter().all(|&b| b == 0x33));
+        assert!(d_bytes[5000..].iter().all(|&b| b == 0x44), "H4: tail block was clobbered!");
+        std::fs::remove_file(&src_p).unwrap();
+        std::fs::remove_file(&dst_p).unwrap();
+        println!("[OK] H4/M2 partial-block copy_file_range non-clobbering & CoW isolation");
+    }
+
+    // 13. M3 fallocate(PUNCH_HOLE | KEEP_SIZE) unaligned & past-EOF
+    {
+        let p = base.join("m3_punch.bin");
+        let f = OpenOptions::new().create(true).read(true).write(true).open(&p).unwrap();
+        (&f).write_all(&vec![0x77u8; 32768]).unwrap();
+        f.sync_all().unwrap();
+
+        check(
+            unsafe { libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 2000, 12000) },
+            "punch unaligned middle",
+        );
+        check(
+            unsafe { libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 30000, 65536) },
+            "punch past EOF",
+        );
+        f.sync_all().unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 32768);
+        let d = std::fs::read(&p).unwrap();
+        assert!(d[..2000].iter().all(|&b| b == 0x77));
+        assert!(d[2000..14000].iter().all(|&b| b == 0), "punched middle not zeroed");
+        assert!(d[14000..30000].iter().all(|&b| b == 0x77));
+        assert!(d[30000..32768].iter().all(|&b| b == 0), "punched tail not zeroed");
+        std::fs::remove_file(&p).unwrap();
+        println!("[OK] M3 fallocate PUNCH_HOLE|KEEP_SIZE unaligned & past-EOF");
+    }
+
+    // 14. M8 WAL-durable snapshot create + CoW overwrite isolation
+    {
+        let p = base.join("snap_orig.bin");
+        {
+            let mut f = File::create(&p).unwrap();
+            f.write_all(&vec![0x88u8; 16384]).unwrap();
+            f.sync_all().unwrap();
+        }
+        {
+            let mut ctl = OpenOptions::new().write(true).open("/.granfs/ctl").unwrap();
+            ctl.write_all(b"snapshot create m8_snap\n").unwrap();
+        }
+        {
+            let mut f = OpenOptions::new().write(true).open(&p).unwrap();
+            f.write_all(&vec![0x99u8; 16384]).unwrap();
+            f.sync_all().unwrap();
+        }
+        let snap_read = std::fs::read("/.granfs/snapshots/m8_snap/var/tmp/granfs_verify/snap_orig.bin").unwrap();
+        assert!(snap_read.iter().all(|&b| b == 0x88), "M8 live CoW leaked into snapshot!");
+        println!("[OK] M8 snapshot create + live CoW isolation (persisted for reboot check)");
+    }
+
+    // 15. H7 open-unlinked file + unlinked O_TMPFILE lifetime & deferred block reclaim
+    {
+        let free_blks = || -> u64 {
+            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            let root = cstr("/");
+            check(unsafe { libc::statvfs(root.as_ptr(), &mut st) }, "statvfs");
+            st.f_bfree as u64
+        };
+        let p = base.join("h7_orphan.bin");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&p)
+            .unwrap();
+        f.write_all(&vec![0xC1u8; 1024 * 1024]).unwrap();
+        f.sync_all().unwrap();
+        std::fs::remove_file(&p).unwrap();
+
+        // While fd stays open after unlink, data remains readable & writable and blocks stay held
+        let free_while_open = free_blks();
+        f.write_all(&vec![0xC2u8; 65536]).unwrap();
+        f.sync_all().unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        let mut r = Vec::new();
+        f.read_to_end(&mut r).unwrap();
+        assert_eq!(r.len(), 1024 * 1024 + 65536);
+        assert!(r[..1024 * 1024].iter().all(|&b| b == 0xC1));
+        assert!(r[1024 * 1024..].iter().all(|&b| b == 0xC2));
+        drop(f);
+
+        // Once closed & synced, evict_inode frees blocks and fsync reaps deferred queue
+        let root_f = File::open("/").unwrap();
+        root_f.sync_all().unwrap();
+        let free_after_close = free_blks();
+        assert!(
+            free_after_close > free_while_open,
+            "H7: expected blocks freed after open-unlinked close (before={free_while_open}, after={free_after_close})"
+        );
+        println!("[OK] H7 open-unlinked file I/O + evict_inode reclaim verified ({free_while_open} -> {free_after_close} free blocks)");
     }
 
     println!("ALL ROOT_VERIFY SECURITY & POSIX CHECKS PASSED!");

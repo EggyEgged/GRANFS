@@ -2,15 +2,14 @@
 //! In-kernel GRANFS inode metadata: inline small files (<= 3.5 KiB), L1-cache contiguous
 //! extent list, FastDir, xattrs, and CoW snapshots.
 
-use crate::allocator::ExtentAllocator;
 use crate::format::{
-    kvec_insert, nonzero_crc, validate_name, BinReader, BinWriter, Timestamp, BLOCK_SIZE_U64,
-    BLOCK_SIZE_USIZE, INLINE_MAX_SIZE, MAX_EXTENTS_PER_INODE, MAX_NAME_LEN, MAX_SYMLINK_LEN,
-    MAX_XATTRS_PER_INODE, MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN,
+    kvec_insert, nonzero_crc, validate_name, BinReader, BinWriter, NofsGuard, Timestamp,
+    BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, INLINE_MAX_SIZE, MAX_EXTENTS_PER_INODE, MAX_NAME_LEN,
+    MAX_SYMLINK_LEN, MAX_XATTRS_PER_INODE, MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN,
 };
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use kernel::alloc::KVec;
+use kernel::alloc::{KVVec, KVec};
 use kernel::bindings;
 use kernel::prelude::*;
 
@@ -99,33 +98,19 @@ impl ExtentList {
         sum
     }
 
-    /// Splice `[range_start .. range_end)` out of the list (decrementing refcounts of overwritten
-    /// physical blocks in `allocator`) and optionally insert `new_ext`, auto-merging adjacent contiguous runs!
-    pub fn splice_range(
+    /// Splice `[range_start .. range_end)` out of the list (collecting overwritten `(phys_block, count)`
+    /// runs into `freed_out` for H1 deferred reclamation) and optionally insert `new_ext`.
+    pub fn splice_range_collect(
         &mut self,
         range_start: u64,
         range_end: u64,
         new_ext: Option<Extent>,
-        alloc: Option<&ExtentAllocator>,
+        mut freed_out: Option<&mut KVec<(u64, u64)>>,
     ) -> Result {
-        self.splice_range_discard(
-            range_start,
-            range_end,
-            new_ext,
-            alloc,
-            core::ptr::null_mut(),
-        )
-    }
+        let _nofs = NofsGuard::new();
+        // Pre-reserve up to 3 extra slots (left/right splits + new_ext) so ENOMEM cannot happen mid-splice.
+        self.items.reserve(3, GFP_KERNEL)?;
 
-    pub fn splice_range_discard(
-        &mut self,
-        range_start: u64,
-        range_end: u64,
-        new_ext: Option<Extent>,
-        alloc: Option<&ExtentAllocator>,
-        discard_bdev: *mut bindings::block_device,
-    ) -> Result {
-        // Walk overlapping extents
         let mut idx = match self
             .items
             .binary_search_by_key(&range_start, |e| e.logical_offset)
@@ -146,29 +131,26 @@ impl ExtentList {
                 continue;
             }
 
-            // Overlaps `[range_start .. range_end)`!
-            let _ = self.items.remove(idx);
-
-            // Compute exact overwritten physical blocks -> dec_ref (+ optional discard)
             let ov_s = range_start.max(ext_s);
             let ov_e = range_end.min(ext_e);
-            if let Some(a) = alloc {
+            if let Some(ref mut out) = freed_out {
                 if ov_e > ov_s {
                     let skip_blks = (ov_s - ext_s) / BLOCK_SIZE_U64;
                     let ov_blks = (ov_e - ov_s + BLOCK_SIZE_U64 - 1) / BLOCK_SIZE_U64;
                     let clamped = ov_blks.min(ext.phys_blocks.saturating_sub(skip_blks));
                     if clamped > 0 {
-                        a.dec_ref_maybe_discard(ext.phys_block + skip_blks, clamped, discard_bdev);
+                        out.push((ext.phys_block + skip_blks, clamped), GFP_KERNEL)?;
                     }
                 }
             }
 
-            // Left surviving piece
+            let _ = self.items.remove(idx);
+
             if range_start > ext_s {
                 let left_len = range_start - ext_s;
                 let left_blks = left_len / BLOCK_SIZE_U64;
                 if left_blks > 0 {
-                    let _ = kvec_insert(
+                    kvec_insert(
                         &mut self.items,
                         idx,
                         Extent {
@@ -178,17 +160,16 @@ impl ExtentList {
                             phys_blocks: left_blks,
                         },
                         GFP_KERNEL,
-                    );
+                    )?;
                     idx += 1;
                 }
             }
 
-            // Right surviving piece
             if range_end < ext_e {
                 let skip_blks = (range_end - ext_s) / BLOCK_SIZE_U64;
                 let right_blks = ext.phys_blocks.saturating_sub(skip_blks);
                 if right_blks > 0 {
-                    let _ = kvec_insert(
+                    kvec_insert(
                         &mut self.items,
                         idx,
                         Extent {
@@ -198,7 +179,7 @@ impl ExtentList {
                             phys_blocks: right_blks,
                         },
                         GFP_KERNEL,
-                    );
+                    )?;
                     idx += 1;
                 }
             }
@@ -208,6 +189,16 @@ impl ExtentList {
             self.insert_merged(ext)?;
         }
         Ok(())
+    }
+
+    #[inline]
+    pub fn splice_range(
+        &mut self,
+        range_start: u64,
+        range_end: u64,
+        new_ext: Option<Extent>,
+    ) -> Result {
+        self.splice_range_collect(range_start, range_end, new_ext, None)
     }
 
     pub fn insert_merged(&mut self, ext: Extent) -> Result {
@@ -510,6 +501,20 @@ impl InodeMeta {
     }
 
     #[inline]
+    pub fn set_block_crc_range(&mut self, start_blk: usize, crcs: &[u32]) -> Result {
+        if crcs.is_empty() {
+            return Ok(());
+        }
+        let _nofs = NofsGuard::new();
+        let need = start_blk.checked_add(crcs.len()).ok_or(EINVAL)?;
+        if self.block_crcs.len() < need {
+            self.block_crcs.resize(need, 0, GFP_KERNEL)?;
+        }
+        self.block_crcs.as_mut_slice()[start_blk..need].copy_from_slice(crcs);
+        Ok(())
+    }
+
+    #[inline]
     pub fn get_block_crc(&self, blk_idx: usize) -> Option<u32> {
         let v = *self.block_crcs.get(blk_idx)?;
         if v == 0 {
@@ -536,6 +541,15 @@ impl InodeMeta {
     }
 }
 
+/// Pending CoW extent allocated for a synchronous `O_DIRECT` write (committed on `dio_end_io`).
+#[derive(Clone, Copy)]
+pub struct PendingDioExtent {
+    pub logical_offset: u64,
+    pub logical_len: u64,
+    pub phys_block: u64,
+    pub phys_blocks: u64,
+}
+
 /// Core refcounted in-kernel GRANFS inode payload (`inode->i_private` & `GranfsSb` table).
 pub struct GranfsInode {
     pub ino: u64,
@@ -544,6 +558,9 @@ pub struct GranfsInode {
     pub has_shared_extents: AtomicBool,
     lock: UnsafeCell<bindings::rw_semaphore>,
     meta: UnsafeCell<InodeMeta>,
+    /// Protected by VFS exclusive `inode_lock` during synchronous CoW `O_DIRECT` writes.
+    pub pending_dio_exts: UnsafeCell<KVec<PendingDioExtent>>,
+    pub pending_dio_crcs: UnsafeCell<KVec<(u64, u32)>>,
 }
 
 unsafe impl Send for GranfsInode {}
@@ -590,6 +607,8 @@ impl GranfsInode {
                     symlink: KVec::new(),
                     xattrs: KVec::new(),
                 }),
+                pending_dio_exts: UnsafeCell::new(KVec::new()),
+                pending_dio_crcs: UnsafeCell::new(KVec::new()),
             },
             GFP_KERNEL,
         )?;
@@ -685,7 +704,7 @@ impl GranfsInode {
         is_v2: bool,
     ) -> Result<*mut Self> {
         let ino = r.read_u64()?;
-        if ino == 0 {
+        if ino == 0 || ino > crate::format::MAX_REAL_INO {
             return Err(EINVAL);
         }
         let mode = r.read_u32()?;
@@ -708,9 +727,14 @@ impl GranfsInode {
             return Err(EINVAL);
         }
         let mut extents = ExtentList::new();
+        let mut prev_end = 0u64;
         for _ in 0..ext_cnt {
             let ext = Extent::decode(r)?;
             validate_extent(&ext, data_start, total_blocks)?;
+            if ext.logical_offset < prev_end {
+                return Err(EINVAL);
+            }
+            prev_end = ext.logical_offset + ext.logical_len;
             extents.items.push(ext, GFP_KERNEL)?;
         }
         let mut block_crcs = KVec::new();
@@ -813,7 +837,7 @@ pub struct SnapEntry {
 pub struct Snapshot {
     pub id: u64,
     pub name: KVec<u8>,
-    pub entries: KVec<SnapEntry>,
+    pub entries: KVVec<SnapEntry>,
 }
 
 impl Snapshot {
@@ -859,6 +883,9 @@ impl Snapshot {
         is_v2: bool,
     ) -> Result<Self> {
         let id = r.read_u64()?;
+        if id == 0 || id > crate::format::MAX_SNAPSHOT_ID {
+            return Err(EINVAL);
+        }
         let name_b = r.read_len_prefixed_capped(MAX_NAME_LEN)?;
         validate_name(name_b)?;
         let mut name = KVec::with_capacity(name_b.len(), GFP_KERNEL)?;
@@ -867,10 +894,10 @@ impl Snapshot {
         if count.saturating_mul(32) > r.remaining() {
             return Err(EINVAL);
         }
-        let mut entries = KVec::with_capacity(count, GFP_KERNEL)?;
+        let mut entries = KVVec::with_capacity(count, GFP_KERNEL)?;
         for _ in 0..count {
             let ino = r.read_u64()?;
-            if ino == 0 {
+            if ino == 0 || ino > crate::format::MAX_REAL_INO {
                 return Err(EINVAL);
             }
             let mode = r.read_u32()?;
@@ -887,9 +914,14 @@ impl Snapshot {
                 return Err(EINVAL);
             }
             let mut extents = ExtentList::new();
+            let mut prev_end = 0u64;
             for _ in 0..ext_n {
                 let ext = Extent::decode(r)?;
                 validate_extent(&ext, data_start, total_blocks)?;
+                if ext.logical_offset < prev_end {
+                    return Err(EINVAL);
+                }
+                prev_end = ext.logical_offset + ext.logical_len;
                 extents.items.push(ext, GFP_KERNEL)?;
             }
             let dir_n = r.read_u32()? as usize;
@@ -901,6 +933,9 @@ impl Snapshot {
                 let dname = r.read_len_prefixed_capped(MAX_NAME_LEN)?;
                 validate_name(dname)?;
                 let dino = r.read_u64()?;
+                if dino == 0 || dino > crate::format::MAX_REAL_INO {
+                    return Err(EINVAL);
+                }
                 let dt = r.read_u8()?;
                 dir.insert(dname, dino, dt)?;
             }

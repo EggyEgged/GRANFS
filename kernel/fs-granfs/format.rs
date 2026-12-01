@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 //! GRANFS01 on-disk binary format, Superblock Primary/Mirror, and compact little-endian codec.
 
-use kernel::alloc::KVec;
+use kernel::alloc::{KVVec, KVec};
 use kernel::bindings;
 use kernel::prelude::*;
 
 pub const GRANFS_MAGIC: [u8; 8] = *b"GRANFS01";
 pub const GRANFS_SUPER_MAGIC: i64 = 0x4752_414E; // "GRAN"
-pub const GRANFS_VERSION: u32 = 1;
+pub const GRANFS_VERSION: u32 = 2;
 pub const BLOCK_SIZE: u32 = 4096;
 pub const BLOCK_SIZE_U64: u64 = 4096;
 pub const BLOCK_SIZE_USIZE: usize = 4096;
@@ -16,7 +16,10 @@ pub const BLOCK_SIZE_USIZE: usize = 4096;
 pub const INLINE_MAX_SIZE: usize = 3584;
 
 /// Hard security & DoS-defense limits for untrusted disk images and multi-user root volumes.
+pub const MAX_WAL_BLOCKS: u64 = 262_144; // 1 GiB
+pub const MAX_CHECKPOINT_BLOCKS: u64 = 32_768; // 128 MiB
 pub const MAX_CHECKPOINT_RAW_BYTES: usize = 256 * 1024 * 1024;
+pub const MIN_ENCODED_INODE_BYTES: usize = 90;
 pub const MAX_NAME_LEN: usize = 255;
 pub const MAX_SYMLINK_LEN: usize = 4096;
 pub const MAX_XATTR_NAME_LEN: usize = 255;
@@ -25,6 +28,26 @@ pub const MAX_XATTRS_PER_INODE: usize = 128;
 pub const MAX_SNAPSHOTS: usize = 256;
 pub const MAX_EXTENTS_PER_INODE: usize = 1_048_576;
 pub const MAX_INLINE_RAM_BUDGET: u64 = 128 * 1024 * 1024;
+pub const MAX_REAL_INO: u64 = (1u64 << 40) - 1;
+pub const MAX_SNAPSHOT_ID: u64 = (1u64 << 21) - 1;
+
+/// RAII guard for `memalloc_nofs_save()` / `memalloc_nofs_restore()` so all kernel allocations
+/// inside writeback/reclaim/allocator paths honor `GFP_NOFS` without filesystem recursion deadlocks.
+pub struct NofsGuard(u32);
+
+impl NofsGuard {
+    #[inline]
+    pub fn new() -> Self {
+        Self(unsafe { bindings::granfs_nofs_save() })
+    }
+}
+
+impl Drop for NofsGuard {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe { bindings::granfs_nofs_restore(self.0) };
+    }
+}
 
 /// Map any CRC32C value into non-zero space (0 means "unset/hole" in `block_crcs`).
 #[inline]
@@ -140,6 +163,7 @@ pub struct Superblock {
     pub next_ino: u64,
     pub uuid: [u8; 16],
     pub label: [u8; 64],
+    pub wal_epoch: u64,
 }
 
 impl Superblock {
@@ -169,8 +193,12 @@ impl Superblock {
         w.write_u64(self.next_ino)?;
         w.write_bytes(&self.uuid)?;
         w.write_bytes(&self.label)?;
+        w.write_u64(self.wal_epoch)?;
 
         let body = w.as_slice();
+        if body.len() > BLOCK_SIZE_USIZE - 4 {
+            return Err(EINVAL);
+        }
         let csum = hw_crc32c(body);
         out[..body.len()].copy_from_slice(body);
         out[BLOCK_SIZE_USIZE - 4..].copy_from_slice(&csum.to_le_bytes());
@@ -214,8 +242,12 @@ impl Superblock {
         let next_ino = r.read_u64()?;
         let uuid = r.read_fixed::<16>()?;
         let label = r.read_fixed::<64>()?;
+        let wal_epoch = r.read_u64()?;
 
         let body_len = r.pos();
+        if body_len > BLOCK_SIZE_USIZE - 4 {
+            return Err(EINVAL);
+        }
         let expected_csum = u32::from_le_bytes([
             raw[BLOCK_SIZE_USIZE - 4],
             raw[BLOCK_SIZE_USIZE - 3],
@@ -251,6 +283,7 @@ impl Superblock {
             next_ino,
             uuid,
             label,
+            wal_epoch,
         })
     }
 
@@ -281,61 +314,21 @@ impl Superblock {
         if self.total_blocks < 64 || self.total_blocks > bdev_blocks {
             return Err(EINVAL);
         }
-        if self.root_ino != ROOT_INO || self.active_checkpoint > 1 {
+        if self.root_ino != ROOT_INO || self.next_ino <= ROOT_INO || self.active_checkpoint > 1 {
+            return Err(EINVAL);
+        }
+        if self.compression_mode > 2 || self.checksum_mode > 1 {
             return Err(EINVAL);
         }
         if self.num_alloc_groups == 0 || self.num_alloc_groups > 64 {
             return Err(EINVAL);
         }
-
-        // Validate WAL region [wal_start_block, wal_end) >= 2 and within total_blocks
-        if self.wal_start_block < 2 || self.wal_block_count < 16 {
+        if self.wal_block_count < 16 || self.wal_block_count > MAX_WAL_BLOCKS {
             return Err(EINVAL);
         }
-        let wal_end = self
-            .wal_start_block
-            .checked_add(self.wal_block_count)
-            .ok_or(EINVAL)?;
-        if wal_end > self.total_blocks {
+        if self.checkpoint_max_blocks == 0 || self.checkpoint_max_blocks > MAX_CHECKPOINT_BLOCKS {
             return Err(EINVAL);
         }
-
-        // Validate Checkpoint A & B regions (non-overlapping, within disk, before data region)
-        if self.checkpoint_max_blocks == 0
-            || self.checkpoint_a_block < 2
-            || self.checkpoint_b_block < 2
-        {
-            return Err(EINVAL);
-        }
-        let cp_a_end = self
-            .checkpoint_a_block
-            .checked_add(self.checkpoint_max_blocks)
-            .ok_or(EINVAL)?;
-        let cp_b_end = self
-            .checkpoint_b_block
-            .checked_add(self.checkpoint_max_blocks)
-            .ok_or(EINVAL)?;
-        if cp_a_end > self.total_blocks || cp_b_end > self.total_blocks {
-            return Err(EINVAL);
-        }
-
-        // Check non-overlapping between WAL, CP A, CP B, and Data Region
-        let overlaps = |s1: u64, e1: u64, s2: u64, e2: u64| s1 < e2 && s2 < e1;
-        if overlaps(self.wal_start_block, wal_end, self.checkpoint_a_block, cp_a_end)
-            || overlaps(self.wal_start_block, wal_end, self.checkpoint_b_block, cp_b_end)
-            || overlaps(self.checkpoint_a_block, cp_a_end, self.checkpoint_b_block, cp_b_end)
-        {
-            return Err(EINVAL);
-        }
-
-        if self.data_start_block < wal_end
-            || self.data_start_block < cp_a_end
-            || self.data_start_block < cp_b_end
-            || self.data_start_block >= self.total_blocks
-        {
-            return Err(EINVAL);
-        }
-
         let max_cp_bytes = self
             .checkpoint_max_blocks
             .checked_mul(BLOCK_SIZE_U64)
@@ -344,17 +337,39 @@ impl Superblock {
             return Err(EINVAL);
         }
 
+        // Validate [wal, cp_a, cp_b] are >= block 2, non-overlapping, and precede data_start_block.
+        let mut regions = [
+            (self.wal_start_block, self.wal_block_count),
+            (self.checkpoint_a_block, self.checkpoint_max_blocks),
+            (self.checkpoint_b_block, self.checkpoint_max_blocks),
+        ];
+        regions.sort_unstable();
+        let mut next_free = 2u64;
+        for (start, len) in regions {
+            if start < next_free {
+                return Err(EINVAL);
+            }
+            let end = start.checked_add(len).ok_or(EINVAL)?;
+            if end > self.total_blocks {
+                return Err(EINVAL);
+            }
+            next_free = end;
+        }
+        if self.data_start_block < next_free || self.data_start_block >= self.total_blocks {
+            return Err(EINVAL);
+        }
+
         Ok(())
     }
 }
 
 pub struct BinWriter {
-    buf: KVec<u8>,
+    buf: KVVec<u8>,
 }
 
 impl BinWriter {
     pub fn with_capacity(cap: usize) -> Result<Self> {
-        let buf = KVec::with_capacity(cap, GFP_KERNEL)?;
+        let buf = KVVec::with_capacity(cap, GFP_KERNEL)?;
         Ok(Self { buf })
     }
 
@@ -385,7 +400,8 @@ impl BinWriter {
 
     #[inline]
     pub fn write_len_prefixed(&mut self, b: &[u8]) -> Result {
-        self.write_u32(b.len() as u32)?;
+        let len_u32 = u32::try_from(b.len()).map_err(|_| EINVAL)?;
+        self.write_u32(len_u32)?;
         self.write_bytes(b)
     }
 
@@ -395,7 +411,7 @@ impl BinWriter {
     }
 
     #[inline]
-    pub fn into_vec(self) -> KVec<u8> {
+    pub fn into_vec(self) -> KVVec<u8> {
         self.buf
     }
 }
@@ -419,6 +435,11 @@ impl<'a> BinReader<'a> {
     #[inline]
     pub fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
+    pub fn bounded_capacity(&self, count: usize, min_item_bytes: usize) -> usize {
+        count.min(self.remaining() / min_item_bytes.max(1))
     }
 
     #[inline]

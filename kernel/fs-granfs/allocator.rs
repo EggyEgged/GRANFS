@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
-//! Sharded per-AG contiguous extent allocator with split-capable CoW refcounts.
+//! Sharded per-AG contiguous extent allocator with split-capable CoW refcounts
+//! and H1 crash-safe deferred block reclamation keyed by WAL sequence number.
 
-use crate::format::{kvec_insert, BLOCK_SIZE_U64};
+use crate::format::{kvec_insert, NofsGuard, BLOCK_SIZE_U64};
+use crate::wal::KernelWal;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::alloc::KVec;
@@ -29,6 +31,8 @@ struct AllocGroupInner {
     free_runs: KVec<FreeRun>,
     /// Sorted by `start` for O(log N) CoW refcount lookup/split/merge!
     ref_runs: KVec<RefRun>,
+    /// Binary min-heap of quarantined runs `(wal_seq, start_block, count)` (H1).
+    deferred: KVec<(u64, u64, u64)>,
 }
 
 impl AllocGroupInner {
@@ -44,21 +48,70 @@ impl AllocGroupInner {
             )?;
         }
         let ref_runs = KVec::with_capacity(64, GFP_KERNEL)?;
+        let deferred = KVec::with_capacity(64, GFP_KERNEL)?;
         Ok(Self {
             start_block,
             total_blocks,
             free_blocks: total_blocks,
             free_runs,
             ref_runs,
+            deferred,
         })
     }
 
-    /// Allocate `count` contiguous 4 KiB blocks (first/best fit) with refcount = 1.
-    fn alloc_contiguous(&mut self, count: u64) -> Option<u64> {
-        if count == 0 || self.free_blocks < count {
+    #[inline]
+    fn heap_peek(&self) -> Option<(u64, u64, u64)> {
+        self.deferred.first().copied()
+    }
+
+    fn heap_push(&mut self, item: (u64, u64, u64)) -> Result {
+        self.deferred.push(item, GFP_KERNEL)?;
+        let mut i = self.deferred.len() - 1;
+        while i > 0 {
+            let p = (i - 1) / 2;
+            if self.deferred[i].0 < self.deferred[p].0 {
+                self.deferred.swap(i, p);
+                i = p;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn heap_pop(&mut self) -> Option<(u64, u64, u64)> {
+        if self.deferred.is_empty() {
             return None;
         }
-        // Pick smallest run >= count (or first exact fit for O(1) fast path!).
+        let n = self.deferred.len();
+        self.deferred.swap(0, n - 1);
+        let top = self.deferred.pop();
+        let len = self.deferred.len();
+        let mut i = 0usize;
+        loop {
+            let l = 2 * i + 1;
+            let r = 2 * i + 2;
+            let mut smallest = i;
+            if l < len && self.deferred[l].0 < self.deferred[smallest].0 {
+                smallest = l;
+            }
+            if r < len && self.deferred[r].0 < self.deferred[smallest].0 {
+                smallest = r;
+            }
+            if smallest == i {
+                break;
+            }
+            self.deferred.swap(i, smallest);
+            i = smallest;
+        }
+        top
+    }
+
+    /// Allocate `count` contiguous 4 KiB blocks (first/best fit) with refcount = 1.
+    fn alloc_contiguous(&mut self, count: u64) -> Result<Option<u64>> {
+        if count == 0 || self.free_blocks < count {
+            return Ok(None);
+        }
         let mut best_idx: Option<usize> = None;
         let mut best_len: u64 = u64::MAX;
         for (i, r) in self.free_runs.iter().enumerate() {
@@ -70,30 +123,34 @@ impl AllocGroupInner {
                 }
             }
         }
-        let idx = best_idx?;
-        let start = self.free_runs[idx].start;
-        if self.free_runs[idx].len == count {
+        let Some(idx) = best_idx else {
+            return Ok(None);
+        };
+        let saved = self.free_runs[idx];
+        let start = saved.start;
+        // Reserve ref_run slot BEFORE mutating free_runs so ENOMEM cannot leave partial state.
+        self.ref_runs.reserve(1, GFP_KERNEL)?;
+
+        if saved.len == count {
             let _ = self.free_runs.remove(idx);
         } else {
             self.free_runs[idx].start += count;
             self.free_runs[idx].len -= count;
         }
         self.free_blocks -= count;
-        self.insert_ref_run(start, count, 1);
-        Some(start)
+        self.insert_ref_run(start, count, 1)?;
+        Ok(Some(start))
     }
 
-    fn insert_ref_run(&mut self, start: u64, len: u64, refcount: u32) {
+    fn insert_ref_run(&mut self, start: u64, len: u64, refcount: u32) -> Result {
         let pos = self
             .ref_runs
             .binary_search_by_key(&start, |r| r.start)
             .unwrap_or_else(|p| p);
-        // Try coalescing with left neighbor if adjacent & identical refcount!
         if pos > 0 {
             let prev = &mut self.ref_runs[pos - 1];
             if prev.start + prev.len == start && prev.refcount == refcount {
                 prev.len += len;
-                // Also coalesce with right neighbor if adjacent & identical refcount!
                 if pos < self.ref_runs.len() {
                     let next = self.ref_runs[pos];
                     if self.ref_runs[pos - 1].start + self.ref_runs[pos - 1].len == next.start
@@ -103,7 +160,7 @@ impl AllocGroupInner {
                         let _ = self.ref_runs.remove(pos);
                     }
                 }
-                return;
+                return Ok(());
             }
         }
         if pos < self.ref_runs.len() {
@@ -111,23 +168,23 @@ impl AllocGroupInner {
             if start + len == next.start && next.refcount == refcount {
                 next.start = start;
                 next.len += len;
-                return;
+                return Ok(());
             }
         }
-        let _ = kvec_insert(&mut self.ref_runs, pos, RefRun { start, len, refcount }, GFP_ATOMIC);
+        kvec_insert(&mut self.ref_runs, pos, RefRun { start, len, refcount }, GFP_KERNEL)
     }
 
-    fn free_range_raw(&mut self, start: u64, len: u64) {
+    fn free_range_raw(&mut self, start: u64, len: u64) -> Result {
         if len == 0 {
-            return;
+            return Ok(());
         }
-        self.free_blocks += len;
         let pos = self
             .free_runs
             .binary_search_by_key(&start, |r| r.start)
             .unwrap_or_else(|p| p);
 
-        let merge_left = pos > 0 && self.free_runs[pos - 1].start + self.free_runs[pos - 1].len == start;
+        let merge_left =
+            pos > 0 && self.free_runs[pos - 1].start + self.free_runs[pos - 1].len == start;
         let merge_right = pos < self.free_runs.len() && start + len == self.free_runs[pos].start;
 
         match (merge_left, merge_right) {
@@ -144,13 +201,15 @@ impl AllocGroupInner {
                 self.free_runs[pos].len += len;
             }
             (false, false) => {
-                let _ = kvec_insert(&mut self.free_runs, pos, FreeRun { start, len }, GFP_ATOMIC);
+                kvec_insert(&mut self.free_runs, pos, FreeRun { start, len }, GFP_KERNEL)?;
             }
         }
+        self.free_blocks += len;
+        Ok(())
     }
 
-    fn mark_allocated_from_free(&mut self, start: u64, count: u64) {
-        let end = start + count;
+    fn mark_allocated_from_free(&mut self, start: u64, count: u64) -> Result {
+        let end = start.checked_add(count).ok_or(EINVAL)?;
         let mut i = self
             .free_runs
             .binary_search_by_key(&start, |r| r.start)
@@ -168,19 +227,18 @@ impl AllocGroupInner {
             }
             let ov_s = start.max(r.start);
             let ov_e = end.min(r_end);
-            self.free_blocks -= ov_e - ov_s;
 
             if ov_s > r.start && ov_e < r_end {
-                self.free_runs[i].len = ov_s - r.start;
-                let _ = kvec_insert(
+                kvec_insert(
                     &mut self.free_runs,
                     i + 1,
                     FreeRun {
                         start: ov_e,
                         len: r_end - ov_e,
                     },
-                    GFP_ATOMIC,
-                );
+                    GFP_KERNEL,
+                )?;
+                self.free_runs[i].len = ov_s - r.start;
                 i += 2;
             } else if ov_s > r.start {
                 self.free_runs[i].len = ov_s - r.start;
@@ -192,22 +250,23 @@ impl AllocGroupInner {
             } else {
                 let _ = self.free_runs.remove(i);
             }
+            self.free_blocks -= ov_e - ov_s;
         }
+        Ok(())
     }
 
-    fn split_ref_at(&mut self, split_at: u64) {
+    fn split_ref_at(&mut self, split_at: u64) -> Result {
         let pos = match self.ref_runs.binary_search_by_key(&split_at, |r| r.start) {
-            Ok(_) => return,
+            Ok(_) => return Ok(()),
             Err(p) => p,
         };
         if pos == 0 {
-            return;
+            return Ok(());
         }
         let r = self.ref_runs[pos - 1];
         let r_end = r.start + r.len;
         if r_end > split_at {
-            self.ref_runs[pos - 1].len = split_at - r.start;
-            let _ = kvec_insert(
+            kvec_insert(
                 &mut self.ref_runs,
                 pos,
                 RefRun {
@@ -215,16 +274,20 @@ impl AllocGroupInner {
                     len: r_end - split_at,
                     refcount: r.refcount,
                 },
-                GFP_ATOMIC,
-            );
+                GFP_KERNEL,
+            )?;
+            self.ref_runs[pos - 1].len = split_at - r.start;
         }
+        Ok(())
     }
 
     fn is_exclusive_range(&self, start: u64, count: u64) -> bool {
         if count == 0 {
             return true;
         }
-        let end = start + count;
+        let Some(end) = start.checked_add(count) else {
+            return false;
+        };
         let mut cur = start;
         let mut idx = match self.ref_runs.binary_search_by_key(&cur, |r| r.start) {
             Ok(i) => i,
@@ -245,16 +308,16 @@ impl AllocGroupInner {
         true
     }
 
-    fn inc_ref_range(&mut self, start: u64, count: u64, mark_from_free: bool) {
+    fn inc_ref_range(&mut self, start: u64, count: u64, mark_from_free: bool) -> Result {
         if count == 0 {
-            return;
+            return Ok(());
         }
+        let end = start.checked_add(count).ok_or(EINVAL)?;
         if mark_from_free {
-            self.mark_allocated_from_free(start, count);
+            self.mark_allocated_from_free(start, count)?;
         }
-        let end = start + count;
-        self.split_ref_at(start);
-        self.split_ref_at(end);
+        self.split_ref_at(start)?;
+        self.split_ref_at(end)?;
 
         let mut cur = start;
         while cur < end {
@@ -270,7 +333,7 @@ impl AllocGroupInner {
                         end
                     };
                     let seg_len = next_s - cur;
-                    let _ = kvec_insert(
+                    kvec_insert(
                         &mut self.ref_runs,
                         idx,
                         RefRun {
@@ -278,42 +341,75 @@ impl AllocGroupInner {
                             len: seg_len,
                             refcount: 1,
                         },
-                        GFP_ATOMIC,
-                    );
+                        GFP_KERNEL,
+                    )?;
                     cur = next_s;
                 }
             }
         }
+        Ok(())
     }
 
-    fn dec_ref_range(&mut self, start: u64, count: u64) {
+    /// Decrement refcount across `[start .. start + count)`.
+    /// Returns quarantined blocks added when `defer_seq` is `Some(seq)`.
+    fn dec_ref_range_internal(
+        &mut self,
+        start: u64,
+        count: u64,
+        defer_seq: Option<u64>,
+    ) -> Result<u64> {
         if count == 0 {
-            return;
+            return Ok(0);
         }
-        let end = start + count;
-        self.split_ref_at(start);
-        self.split_ref_at(end);
+        let end = start.checked_add(count).ok_or(EINVAL)?;
+        self.split_ref_at(start)?;
+        self.split_ref_at(end)?;
 
-        let mut idx = self
+        let start_idx = self
             .ref_runs
             .binary_search_by_key(&start, |r| r.start)
             .unwrap_or_else(|p| p);
 
+        // Count zero-ref segments and pre-reserve capacity so we cannot fail mid-mutation.
+        let mut zero_runs = 0usize;
+        let mut scan = start_idx;
+        while scan < self.ref_runs.len() && self.ref_runs[scan].start < end {
+            if self.ref_runs[scan].refcount <= 1 {
+                zero_runs += 1;
+            }
+            scan += 1;
+        }
+        if zero_runs > 0 {
+            if defer_seq.is_some() {
+                self.deferred.reserve(zero_runs, GFP_KERNEL)?;
+            } else {
+                self.free_runs.reserve(zero_runs, GFP_KERNEL)?;
+            }
+        }
+
+        let mut idx = start_idx;
+        let mut deferred_added = 0u64;
         while idx < self.ref_runs.len() && self.ref_runs[idx].start < end {
             if self.ref_runs[idx].refcount <= 1 {
                 if let Ok(r) = self.ref_runs.remove(idx) {
-                    self.free_range_raw(r.start, r.len);
+                    if let Some(seq) = defer_seq {
+                        self.heap_push((seq, r.start, r.len))?;
+                        deferred_added += r.len;
+                    } else {
+                        self.free_range_raw(r.start, r.len)?;
+                    }
                 }
             } else {
                 self.ref_runs[idx].refcount -= 1;
                 idx += 1;
             }
         }
+        Ok(deferred_added)
     }
 }
 
 struct AllocGroup {
-    lock: UnsafeCell<bindings::spinlock_t>,
+    lock: UnsafeCell<bindings::mutex>,
     inner: UnsafeCell<AllocGroupInner>,
 }
 
@@ -331,23 +427,32 @@ impl AllocGroup {
 
     #[inline]
     fn with_lock<R>(&self, f: impl FnOnce(&mut AllocGroupInner) -> R) -> R {
+        let _nofs = NofsGuard::new();
         unsafe {
-            bindings::granfs_spin_lock(self.lock.get());
+            bindings::granfs_mutex_lock(self.lock.get());
             let res = f(&mut *self.inner.get());
-            bindings::granfs_spin_unlock(self.lock.get());
+            bindings::granfs_mutex_unlock(self.lock.get());
             res
         }
     }
 }
 
-/// 16-way sharded Allocation Group extent allocator with O(log N) CoW refcounts.
+/// Sharded Allocation Group extent allocator with O(log N) CoW refcounts and H1 deferred-free queues.
 pub struct ExtentAllocator {
     data_start_block: u64,
     total_data_blocks: u64,
     ag_size_blocks: u64,
     groups: KVec<AllocGroup>,
+    group_min_seq: KVec<AtomicU64>,
     free_blocks_total: AtomicU64,
+    deferred_blocks: AtomicU64,
+    global_min_seq: AtomicU64,
+    defer_gen: AtomicU64,
+    reap_mutex: UnsafeCell<bindings::mutex>,
 }
+
+unsafe impl Send for ExtentAllocator {}
+unsafe impl Sync for ExtentAllocator {}
 
 impl ExtentAllocator {
     pub fn new(data_start_block: u64, total_blocks: u64, num_groups: u32) -> Result<Self> {
@@ -356,6 +461,7 @@ impl ExtentAllocator {
         let ag_size = (total_data_blocks / num_groups as u64).max(1);
 
         let mut groups = KVec::with_capacity(num_groups, GFP_KERNEL)?;
+        let mut group_min_seq = KVec::with_capacity(num_groups, GFP_KERNEL)?;
         let mut cur = data_start_block;
         for i in 0..num_groups {
             let rem = (data_start_block + total_data_blocks).saturating_sub(cur);
@@ -365,11 +471,12 @@ impl ExtentAllocator {
                 ag_size.min(rem)
             };
             groups.push(AllocGroup::new(cur, len)?, GFP_KERNEL)?;
+            group_min_seq.push(AtomicU64::new(u64::MAX), GFP_KERNEL)?;
             cur += len;
         }
-        // Initialize spinlocks in-place now that `groups` heap buffer will never reallocate.
+        // `groups` heap buffer will never reallocate; initialize per-AG mutexes in-place.
         for ag in groups.iter() {
-            unsafe { bindings::granfs_spin_init(ag.lock.get()) };
+            unsafe { bindings::granfs_mutex_init(ag.lock.get()) };
         }
 
         Ok(Self {
@@ -377,8 +484,18 @@ impl ExtentAllocator {
             total_data_blocks,
             ag_size_blocks: ag_size,
             groups,
+            group_min_seq,
             free_blocks_total: AtomicU64::new(total_data_blocks),
+            deferred_blocks: AtomicU64::new(0),
+            global_min_seq: AtomicU64::new(u64::MAX),
+            defer_gen: AtomicU64::new(0),
+            reap_mutex: UnsafeCell::new(unsafe { core::mem::zeroed() }),
         })
+    }
+
+    /// Initialize `reap_mutex` in-place after `ExtentAllocator` is pinned in `GranfsSb`.
+    pub unsafe fn init_locks(&self) {
+        unsafe { bindings::granfs_mutex_init(self.reap_mutex.get()) };
     }
 
     #[inline]
@@ -392,11 +509,27 @@ impl ExtentAllocator {
     }
 
     #[inline]
-    fn ag_index(&self, block: u64) -> usize {
-        if block < self.data_start_block {
-            return 0;
+    pub fn deferred_blocks(&self) -> u64 {
+        self.deferred_blocks.load(Ordering::Relaxed)
+    }
+
+    /// H5: Reject any `[phys_block, phys_block + count)` not wholly inside `[data_start, data_end)`.
+    #[inline]
+    pub fn check_range(&self, phys_block: u64, count: u64) -> Result {
+        let data_end = self
+            .data_start_block
+            .checked_add(self.total_data_blocks)
+            .ok_or(EINVAL)?;
+        match phys_block.checked_add(count) {
+            Some(end) if phys_block >= self.data_start_block && end <= data_end => Ok(()),
+            _ => Err(EINVAL),
         }
-        let idx = ((block - self.data_start_block) / self.ag_size_blocks) as usize;
+    }
+
+    #[inline]
+    fn ag_index(&self, block: u64) -> usize {
+        let rel = block.saturating_sub(self.data_start_block);
+        let idx = (rel / self.ag_size_blocks) as usize;
         idx.min(self.groups.len() - 1)
     }
 
@@ -408,7 +541,7 @@ impl ExtentAllocator {
         let start_ag = (hint as usize) % n;
         for i in 0..n {
             let ag = &self.groups[(start_ag + i) % n];
-            if let Some(blk) = ag.with_lock(|g| g.alloc_contiguous(count)) {
+            if let Some(blk) = ag.with_lock(|g| g.alloc_contiguous(count))? {
                 self.free_blocks_total.fetch_sub(count, Ordering::Relaxed);
                 return Ok(blk);
             }
@@ -416,9 +549,32 @@ impl ExtentAllocator {
         Err(ENOSPC)
     }
 
+    /// Allocate `count` blocks; if space is tied up in not-yet-durable deferred frees (H1),
+    /// flush the WAL up to `current_seq` (without waiting for checkpoint capture), reap, and retry.
+    pub fn alloc_contiguous_with_reclaim(
+        &self,
+        hint: u64,
+        count: u64,
+        wal: &KernelWal,
+        discard_bdev: *mut bindings::block_device,
+    ) -> Result<u64> {
+        match self.alloc_contiguous(hint, count) {
+            Err(e) if e == ENOSPC && self.deferred_blocks() > 0 => {
+                let seq = wal.current_seq();
+                wal.sync_to_with(seq, false)?;
+                self.release_deferred(wal.durable_seq(), discard_bdev);
+                self.alloc_contiguous(hint, count)
+            }
+            r => r,
+        }
+    }
+
     pub fn is_exclusive(&self, phys_block: u64, count: u64) -> bool {
         if count == 0 {
             return true;
+        }
+        if self.check_range(phys_block, count).is_err() {
+            return false;
         }
         let mut cur = phys_block;
         let end = phys_block + count;
@@ -427,7 +583,8 @@ impl ExtentAllocator {
             let (ok, next_cur) = self.groups[idx].with_lock(|g| {
                 let ag_end = g.start_block + g.total_blocks;
                 let seg_end = end.min(ag_end);
-                (g.is_exclusive_range(cur, seg_end - cur), seg_end)
+                let ok = seg_end > cur && g.is_exclusive_range(cur, seg_end - cur);
+                (ok, seg_end)
             });
             if !ok {
                 return false;
@@ -437,79 +594,184 @@ impl ExtentAllocator {
         true
     }
 
-    pub fn inc_ref(&self, phys_block: u64, count: u64) {
-        self.inc_ref_internal(phys_block, count, false);
+    pub fn inc_ref(&self, phys_block: u64, count: u64) -> Result {
+        self.inc_ref_internal(phys_block, count, false)
     }
 
-    pub fn register_existing(&self, phys_block: u64, count: u64) {
-        self.inc_ref_internal(phys_block, count, true);
+    pub fn register_existing(&self, phys_block: u64, count: u64) -> Result {
+        self.inc_ref_internal(phys_block, count, true)
     }
 
-    fn inc_ref_internal(&self, phys_block: u64, count: u64, mark_from_free: bool) {
+    fn inc_ref_internal(&self, phys_block: u64, count: u64, mark_from_free: bool) -> Result {
         if count == 0 {
-            return;
+            return Ok(());
         }
+        self.check_range(phys_block, count)?;
         let mut cur = phys_block;
         let end = phys_block + count;
         while cur < end {
             let idx = self.ag_index(cur);
-            let (delta, next_cur) = self.groups[idx].with_lock(|g| {
+            let (delta, next_cur) = self.groups[idx].with_lock(|g| -> Result<(u64, u64)> {
                 let ag_end = g.start_block + g.total_blocks;
                 let seg_end = end.min(ag_end);
+                if seg_end <= cur {
+                    return Err(EINVAL);
+                }
                 let before = g.free_blocks;
-                g.inc_ref_range(cur, seg_end - cur, mark_from_free);
-                (before.saturating_sub(g.free_blocks), seg_end)
-            });
+                g.inc_ref_range(cur, seg_end - cur, mark_from_free)?;
+                Ok((before.saturating_sub(g.free_blocks), seg_end))
+            })?;
             if delta > 0 {
                 self.free_blocks_total.fetch_sub(delta, Ordering::Relaxed);
             }
             cur = next_cur;
         }
+        Ok(())
     }
 
-    pub fn dec_ref(&self, phys_block: u64, count: u64) {
-        self.dec_ref_maybe_discard(phys_block, count, core::ptr::null_mut());
-    }
-
-    /// Decrement refcount and optionally issue TRIM/discard when blocks become completely free.
-    pub fn dec_ref_maybe_discard(
-        &self,
-        phys_block: u64,
-        count: u64,
-        discard_bdev: *mut bindings::block_device,
-    ) {
+    /// Quarantine freed blocks until `wal_seq` is durable on disk (H1).
+    pub fn dec_ref_deferred(&self, phys_block: u64, count: u64, wal_seq: u64) -> Result {
         if count == 0 {
-            return;
+            return Ok(());
         }
+        self.check_range(phys_block, count)?;
         let mut cur = phys_block;
         let end = phys_block + count;
         while cur < end {
             let idx = self.ag_index(cur);
-            let (delta, next_cur) = self.groups[idx].with_lock(|g| {
+            let next_cur = self.groups[idx].with_lock(|g| -> Result<u64> {
                 let ag_end = g.start_block + g.total_blocks;
                 let seg_end = end.min(ag_end);
+                if seg_end <= cur {
+                    return Err(EINVAL);
+                }
+                let added = g.dec_ref_range_internal(cur, seg_end - cur, Some(wal_seq))?;
+                if added > 0 {
+                    self.defer_gen.fetch_add(1, Ordering::SeqCst);
+                    self.group_min_seq[idx].fetch_min(wal_seq, Ordering::SeqCst);
+                    self.global_min_seq.fetch_min(wal_seq, Ordering::SeqCst);
+                    self.deferred_blocks.fetch_add(added, Ordering::Release);
+                }
+                Ok(seg_end)
+            })?;
+            cur = next_cur;
+        }
+        Ok(())
+    }
+
+    /// Reap all quarantined runs with `seq <= durable_seq`, issuing discard only AFTER durability!
+    pub fn release_deferred(
+        &self,
+        durable_seq: u64,
+        discard_bdev: *mut bindings::block_device,
+    ) -> u64 {
+        if self.deferred_blocks.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let observed = self.global_min_seq.load(Ordering::Acquire);
+        if observed == u64::MAX || durable_seq < observed {
+            return 0;
+        }
+
+        let _nofs = NofsGuard::new();
+        let mut to_discard: KVec<(u64, u64)> = KVec::new();
+        let mut total_released = 0u64;
+
+        unsafe { bindings::granfs_mutex_lock(self.reap_mutex.get()) };
+        let observed = self.global_min_seq.load(Ordering::Acquire);
+        if observed != u64::MAX && durable_seq >= observed {
+            let gen_before = self.defer_gen.load(Ordering::SeqCst);
+            let mut next_global = u64::MAX;
+
+            for idx in 0..self.groups.len() {
+                let gmin = self.group_min_seq[idx].load(Ordering::Acquire);
+                if gmin <= durable_seq {
+                    let (freed_cnt, new_gmin) = self.groups[idx].with_lock(|g| {
+                        let mut freed_cnt = 0u64;
+                        while let Some((seq, start, n)) = g.heap_peek() {
+                            if seq > durable_seq {
+                                break;
+                            }
+                            if g.free_runs.reserve(1, GFP_KERNEL).is_err() {
+                                break;
+                            }
+                            let _ = g.heap_pop();
+                            let _ = g.free_range_raw(start, n);
+                            freed_cnt += n;
+                            if !discard_bdev.is_null() {
+                                let _ = to_discard.push((start, n), GFP_KERNEL);
+                            }
+                        }
+                        if freed_cnt > 0 {
+                            self.free_blocks_total
+                                .fetch_add(freed_cnt, Ordering::Relaxed);
+                            self.deferred_blocks.fetch_sub(freed_cnt, Ordering::Release);
+                        }
+                        let ng = g.heap_peek().map(|(s, _, _)| s).unwrap_or(u64::MAX);
+                        (freed_cnt, ng)
+                    });
+                    total_released += freed_cnt;
+                    self.group_min_seq[idx].store(new_gmin, Ordering::Release);
+                    next_global = next_global.min(new_gmin);
+                } else {
+                    next_global = next_global.min(gmin);
+                }
+            }
+
+            if self.defer_gen.load(Ordering::SeqCst) == gen_before {
+                let _ = self.global_min_seq.compare_exchange(
+                    observed,
+                    next_global,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        unsafe { bindings::granfs_mutex_unlock(self.reap_mutex.get()) };
+
+        if !discard_bdev.is_null() {
+            for &(blk, cnt) in to_discard.iter() {
+                unsafe {
+                    let _ = bindings::granfs_bdev_discard(
+                        discard_bdev,
+                        blk * BLOCK_SIZE_U64,
+                        cnt * BLOCK_SIZE_U64,
+                    );
+                }
+            }
+        }
+        total_released
+    }
+
+    /// Immediate decrement ONLY for rolling back allocations that were NEVER published to metadata.
+    pub fn dec_ref(&self, phys_block: u64, count: u64) -> Result {
+        if count == 0 {
+            return Ok(());
+        }
+        self.check_range(phys_block, count)?;
+        let mut cur = phys_block;
+        let end = phys_block + count;
+        while cur < end {
+            let idx = self.ag_index(cur);
+            let (delta, next_cur) = self.groups[idx].with_lock(|g| -> Result<(u64, u64)> {
+                let ag_end = g.start_block + g.total_blocks;
+                let seg_end = end.min(ag_end);
+                if seg_end <= cur {
+                    return Err(EINVAL);
+                }
                 let before = g.free_blocks;
-                g.dec_ref_range(cur, seg_end - cur);
-                (g.free_blocks.saturating_sub(before), seg_end)
-            });
+                let _ = g.dec_ref_range_internal(cur, seg_end - cur, None)?;
+                Ok((g.free_blocks.saturating_sub(before), seg_end))
+            })?;
             if delta > 0 {
                 self.free_blocks_total.fetch_add(delta, Ordering::Relaxed);
-                if !discard_bdev.is_null() && delta == (next_cur - cur) {
-                    unsafe {
-                        let _ = bindings::granfs_bdev_discard(
-                            discard_bdev,
-                            cur * BLOCK_SIZE_U64,
-                            delta * BLOCK_SIZE_U64,
-                        );
-                    }
-                }
             }
             cur = next_cur;
         }
+        Ok(())
     }
 
-    /// `FITRIM` ioctl: issue `blkdev_issue_discard` for all free extents matching `[start, start+len)`
-    /// with length >= `minlen`, returning total bytes trimmed.
+    /// `FITRIM` ioctl: issue `blkdev_issue_discard` for all currently free (non-quarantined) extents.
     pub fn trim_free_extents(
         &self,
         bdev: *mut bindings::block_device,
@@ -523,7 +785,7 @@ impl ExtentAllocator {
 
         for ag in self.groups.iter() {
             let mut runs: KVec<(u64, u64)> = KVec::new();
-            ag.with_lock(|g| {
+            let cap_res = ag.with_lock(|g| -> Result {
                 for r in g.free_runs.iter() {
                     if r.len >= min_blks {
                         let rs = r.start * BLOCK_SIZE_U64;
@@ -531,11 +793,13 @@ impl ExtentAllocator {
                         let cs = rs.max(start_byte);
                         let ce = re.min(end_byte);
                         if ce > cs && (ce - cs) >= minlen_bytes.max(BLOCK_SIZE_U64) {
-                            let _ = runs.push((cs, ce - cs), GFP_ATOMIC);
+                            runs.push((cs, ce - cs), GFP_KERNEL)?;
                         }
                     }
                 }
+                Ok(())
             });
+            cap_res?;
             for &(off, bytes) in runs.iter() {
                 let rc = unsafe { bindings::granfs_bdev_discard(bdev, off, bytes) };
                 if rc == 0 {
