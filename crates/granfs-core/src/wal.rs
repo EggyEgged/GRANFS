@@ -11,7 +11,9 @@ pub const WAL_FRAME_MAGIC: u32 = 0x4C41_5747; // "GWAL" LE
 /// v2 frame header length (see `FrameHeader` for the layout).
 pub const WAL_FRAME_HEADER_LEN: usize = 64;
 const WAL_MAX_FRAME_BLOCKS: u64 = 256; // 1 MiB
-const WAL_AUTO_FLUSH_BYTES: usize = 1024 * 1024;
+const WAL_SINGLE_FRAME_FLUSH_BYTES: usize =
+    (WAL_MAX_FRAME_BLOCKS as usize) * BLOCK_SIZE_USIZE - WAL_FRAME_HEADER_LEN - 4096;
+const WAL_AUTO_FLUSH_BYTES: usize = 4 * 1024 * 1024;
 
 pub const CKPT_NONE: u8 = 0;
 pub const CKPT_PENDING: u8 = 1;
@@ -604,20 +606,29 @@ impl WalManager {
         if recs.is_empty() {
             return self.current_seq();
         }
-        let mut encoded = Vec::with_capacity(recs.len() * 96);
-        for rec in recs {
-            let mut w = BinWriter::with_capacity(96);
-            rec.encode(&mut w);
-            let b = w.as_slice();
-            encoded.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            encoded.extend_from_slice(b);
+        std::thread_local! {
+            static WAL_SCRATCH: std::cell::RefCell<BinWriter> =
+                std::cell::RefCell::new(BinWriter::with_capacity(512));
         }
-        let mut st = self.state.lock();
-        st.next_seq += recs.len() as u64;
-        let seq = st.next_seq;
-        st.pending.extend_from_slice(&encoded);
-        st.pending_count += recs.len() as u64;
-        seq
+        WAL_SCRATCH.with(|cell| {
+            let mut w = cell.borrow_mut();
+            w.clear();
+            for rec in recs {
+                let len_off = w.len();
+                w.write_u32(0);
+                let payload_start = w.len();
+                rec.encode(&mut w);
+                let payload_len = (w.len() - payload_start) as u32;
+                w.patch_u32(len_off, payload_len);
+            }
+            let bytes = w.as_slice();
+            let mut st = self.state.lock();
+            st.next_seq += recs.len() as u64;
+            let seq = st.next_seq;
+            st.pending.extend_from_slice(bytes);
+            st.pending_count += recs.len() as u64;
+            seq
+        })
     }
 
     /// Flush (without `fdatasync`) when enough bytes are staged. Errors are returned to the caller,
@@ -625,7 +636,14 @@ impl WalManager {
     pub fn auto_flush(&self) -> FsResult<()> {
         let want = {
             let st = self.state.lock();
-            let limit = WAL_AUTO_FLUSH_BYTES.min((self.wal_block_count as usize) * BLOCK_SIZE_USIZE / 16);
+            // When un-synced data writes exist, batch up to 4 MiB to amortize M6 `fdatasync` barriers;
+            // for pure metadata storms (`!data_dirty`), flush at ~1 MiB so every flush fits one frame.
+            let target = if self.dev.data_dirty() {
+                WAL_AUTO_FLUSH_BYTES
+            } else {
+                WAL_SINGLE_FRAME_FLUSH_BYTES
+            };
+            let limit = target.min((self.wal_block_count as usize) * BLOCK_SIZE_USIZE / 16);
             st.pending.len() >= limit && !st.flushing
         };
         if want { self.flush_batch(false) } else { Ok(()) }

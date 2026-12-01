@@ -1,6 +1,7 @@
 use crate::error::{FsError, FsResult};
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug)]
@@ -19,6 +20,9 @@ struct AllocGroup {
     free_by_len: BTreeSet<(u64, u64)>,
     /// Allocated physical block runs with CoW reference counts (supports O(log N) sub-range splitting!).
     ref_runs: BTreeMap<u64, RefRun>,
+    /// Quarantined physical runs owned by this AG, min-heap keyed by `(wal_seq, start_block, count)`
+    /// for zero per-write heap allocation and O(reaped) draining.
+    deferred: BinaryHeap<Reverse<(u64, u64, u64)>>,
 }
 
 impl AllocGroup {
@@ -36,6 +40,7 @@ impl AllocGroup {
             free_by_offset,
             free_by_len,
             ref_runs: BTreeMap::new(),
+            deferred: BinaryHeap::new(),
         }
     }
 
@@ -43,6 +48,7 @@ impl AllocGroup {
         self.free_by_offset.clear();
         self.free_by_len.clear();
         self.ref_runs.clear();
+        self.deferred.clear();
         self.free_blocks = self.total_blocks;
         if self.total_blocks > 0 {
             self.free_by_offset.insert(self.start_block, self.total_blocks);
@@ -232,39 +238,64 @@ impl AllocGroup {
     }
 
     /// Decrement refcount across `[start .. start + count)`.
-    /// Any sub-range whose refcount reaches 0 is returned. When `defer` is false it is also put
-    /// straight back on the free lists; when `defer` is true it is only forgotten here and the
-    /// caller must quarantine it and later hand it to `free_range_raw` once the metadata change
-    /// that dropped the last reference is durable.
-    fn dec_ref_range(&mut self, start: u64, count: u64, defer: bool) -> Vec<(u64, u64)> {
-        let mut freed = Vec::new();
+    /// When `defer_seq` is `None`, zero-ref sub-ranges are put straight back on the free lists and
+    /// returned. When `defer_seq` is `Some(seq)`, zero-ref sub-ranges are queued inside this AG's
+    /// `deferred` map under `seq` (avoiding any extra lock or heap return vector) and the total
+    /// newly quarantined block count is returned.
+    fn dec_ref_range_internal(
+        &mut self,
+        start: u64,
+        count: u64,
+        defer_seq: Option<u64>,
+        freed_out: &mut Vec<(u64, u64)>,
+    ) -> u64 {
         if count == 0 {
-            return freed;
+            return 0;
         }
         let end = start + count;
         self.split_ref_at(start);
         self.split_ref_at(end);
 
-        let keys: Vec<u64> = self
-            .ref_runs
-            .range(start..end)
-            .map(|(&k, _)| k)
-            .collect();
+        // Common single-run CoW overwrite path avoids any Vec allocation for `keys`.
+        let mut stack_keys = [0u64; 8];
+        let mut stack_len = 0usize;
+        let mut overflow_keys: Option<Vec<u64>> = None;
+        for (&k, _) in self.ref_runs.range(start..end) {
+            if let Some(ref mut v) = overflow_keys {
+                v.push(k);
+            } else if stack_len < stack_keys.len() {
+                stack_keys[stack_len] = k;
+                stack_len += 1;
+            } else {
+                let mut v = Vec::with_capacity(16);
+                v.extend_from_slice(&stack_keys);
+                v.push(k);
+                overflow_keys = Some(v);
+            }
+        }
+        let keys_slice: &[u64] = match overflow_keys.as_ref() {
+            Some(v) => v.as_slice(),
+            None => &stack_keys[..stack_len],
+        };
 
-        for k in keys {
+        let mut deferred_added = 0u64;
+        for &k in keys_slice {
             if let Some(mut run) = self.ref_runs.remove(&k) {
                 if run.refcount <= 1 {
-                    if !defer {
+                    if let Some(seq) = defer_seq {
+                        self.deferred.push(Reverse((seq, k, run.len)));
+                        deferred_added += run.len;
+                    } else {
                         self.free_range_raw(k, run.len);
+                        freed_out.push((k, run.len));
                     }
-                    freed.push((k, run.len));
                 } else {
                     run.refcount -= 1;
                     self.ref_runs.insert(k, run);
                 }
             }
         }
-        freed
+        deferred_added
     }
 }
 
@@ -274,12 +305,13 @@ pub struct ExtentAllocator {
     total_data_blocks: u64,
     ag_size_blocks: u64,
     groups: Vec<Mutex<AllocGroup>>,
+    group_min_seq: Vec<AtomicU64>,
     free_blocks_total: AtomicU64,
-    /// Blocks whose last reference was dropped but whose release is not yet durable:
-    /// `(wal_seq, start_block, block_count)`. They are neither free nor allocated; they cannot be
-    /// handed out again until `release_deferred(durable_seq >= wal_seq)`.
-    deferred: Mutex<VecDeque<(u64, u64, u64)>>,
     deferred_blocks: AtomicU64,
+    /// Lowest WAL sequence currently buffered in any AG's `deferred` map (`u64::MAX` if empty).
+    global_min_seq: AtomicU64,
+    defer_gen: AtomicU64,
+    reap_mutex: Mutex<()>,
 }
 
 impl ExtentAllocator {
@@ -289,6 +321,7 @@ impl ExtentAllocator {
         let ag_size = (total_data_blocks / num_groups as u64).max(1);
 
         let mut groups = Vec::with_capacity(num_groups);
+        let mut group_min_seq = Vec::with_capacity(num_groups);
         let mut cur = data_start_block;
         for i in 0..num_groups {
             let remaining = (data_start_block + total_data_blocks).saturating_sub(cur);
@@ -298,6 +331,7 @@ impl ExtentAllocator {
                 ag_size.min(remaining)
             };
             groups.push(Mutex::new(AllocGroup::new(cur, len)));
+            group_min_seq.push(AtomicU64::new(u64::MAX));
             cur += len;
         }
 
@@ -306,17 +340,23 @@ impl ExtentAllocator {
             total_data_blocks,
             ag_size_blocks: ag_size,
             groups,
+            group_min_seq,
             free_blocks_total: AtomicU64::new(total_data_blocks),
-            deferred: Mutex::new(VecDeque::new()),
             deferred_blocks: AtomicU64::new(0),
+            global_min_seq: AtomicU64::new(u64::MAX),
+            defer_gen: AtomicU64::new(0),
+            reap_mutex: Mutex::new(()),
         }
     }
 
     pub fn reset_empty(&self) {
-        self.deferred.lock().clear();
-        self.deferred_blocks.store(0, Ordering::Relaxed);
-        for g in &self.groups {
+        let _reap = self.reap_mutex.lock();
+        self.defer_gen.fetch_add(1, Ordering::SeqCst);
+        self.global_min_seq.store(u64::MAX, Ordering::Release);
+        self.deferred_blocks.store(0, Ordering::Release);
+        for (i, g) in self.groups.iter().enumerate() {
             g.lock().reset_empty();
+            self.group_min_seq[i].store(u64::MAX, Ordering::Release);
         }
         self.free_blocks_total
             .store(self.total_data_blocks, Ordering::Relaxed);
@@ -354,18 +394,28 @@ impl ExtentAllocator {
     }
 
     /// Allocate `count` contiguous 4 KiB blocks, preferring AG `hint % num_groups`.
+    /// First tries non-blocking `try_lock` across AGs to eliminate contention under parallel writers,
+    /// falling back to blocking locks if every AG is momentarily held.
     pub fn alloc_contiguous(&self, hint: u64, count: u64) -> FsResult<u64> {
         if count == 0 {
             return Err(FsError::InvalidArg("cannot allocate 0 blocks"));
         }
         let n = self.groups.len();
         let start_ag = (hint as usize) % n;
-        for i in 0..n {
-            let ag = &self.groups[(start_ag + i) % n];
-            let mut guard = ag.lock();
-            if let Some(blk) = guard.alloc_contiguous(count) {
-                self.free_blocks_total.fetch_sub(count, Ordering::Relaxed);
-                return Ok(blk);
+        for pass in 0..2 {
+            for i in 0..n {
+                let ag = &self.groups[(start_ag + i) % n];
+                let guard_opt = if pass == 0 {
+                    ag.try_lock()
+                } else {
+                    Some(ag.lock())
+                };
+                if let Some(mut guard) = guard_opt {
+                    if let Some(blk) = guard.alloc_contiguous(count) {
+                        self.free_blocks_total.fetch_sub(count, Ordering::Relaxed);
+                        return Ok(blk);
+                    }
+                }
             }
         }
         Err(FsError::NoSpace)
@@ -446,42 +496,95 @@ impl ExtentAllocator {
     /// This is what makes "free then reuse" crash-safe: until the record is durable, the previous
     /// checkpoint + WAL still describe the old extent, so its blocks must not be overwritten.
     pub fn dec_ref_deferred(&self, phys_block: u64, count: u64, seq: u64) -> FsResult<()> {
-        let freed = self.dec_ref_impl(phys_block, count, true)?;
-        if freed.is_empty() {
+        if count == 0 {
             return Ok(());
         }
-        let mut q = self.deferred.lock();
-        for (start, n) in freed {
-            self.deferred_blocks.fetch_add(n, Ordering::Relaxed);
-            q.push_back((seq, start, n));
+        self.check_range(phys_block, count)?;
+        let mut cur = phys_block;
+        let end = phys_block + count;
+        let mut scratch = Vec::new();
+        while cur < end {
+            let idx = self.ag_index_for_block(cur);
+            let mut guard = self.groups[idx].lock();
+            let ag_end = guard.start_block + guard.total_blocks;
+            let seg_end = end.min(ag_end);
+            if seg_end <= cur {
+                return Err(FsError::Corrupt("allocator range does not advance".into()));
+            }
+            let added = guard.dec_ref_range_internal(cur, seg_end - cur, Some(seq), &mut scratch);
+            if added > 0 {
+                // Bump defer_gen while still holding `groups[idx].lock()` so any concurrent
+                // `release_deferred` scan either observes this entry under lock or sees the
+                // updated `defer_gen` afterwards and refuses to advance `global_min_seq`.
+                self.defer_gen.fetch_add(1, Ordering::SeqCst);
+                self.group_min_seq[idx].fetch_min(seq, Ordering::SeqCst);
+                self.global_min_seq.fetch_min(seq, Ordering::SeqCst);
+                self.deferred_blocks.fetch_add(added, Ordering::Release);
+            }
+            cur = seg_end;
         }
         Ok(())
     }
 
     /// Return every quarantined run whose `seq <= durable_seq` to the free lists.
     /// Returns the released `(start_block, count)` runs (for optional TRIM).
+    ///
+    /// Lock-free O(1) fast path when nothing in `deferred` is durable yet.
     pub fn release_deferred(&self, durable_seq: u64) -> Vec<(u64, u64)> {
-        let ready: Vec<(u64, u64)> = {
-            let mut q = self.deferred.lock();
-            if q.is_empty() {
-                return Vec::new();
-            }
-            let mut ready = Vec::new();
-            q.retain(|&(seq, start, n)| {
-                if seq <= durable_seq {
-                    ready.push((start, n));
-                    false
-                } else {
-                    true
+        if self.deferred_blocks.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let observed = self.global_min_seq.load(Ordering::Acquire);
+        if observed == u64::MAX || durable_seq < observed {
+            return Vec::new();
+        }
+
+        let _reap = self.reap_mutex.lock();
+        let observed = self.global_min_seq.load(Ordering::Acquire);
+        if observed == u64::MAX || durable_seq < observed {
+            return Vec::new();
+        }
+        let gen_before = self.defer_gen.load(Ordering::SeqCst);
+
+        let mut ready = Vec::new();
+        let mut next_global = u64::MAX;
+        for idx in 0..self.groups.len() {
+            let gmin = self.group_min_seq[idx].load(Ordering::Acquire);
+            if gmin <= durable_seq {
+                let mut guard = self.groups[idx].lock();
+                let mut freed_cnt = 0u64;
+                while let Some(&Reverse((seq, start, n))) = guard.deferred.peek() {
+                    if seq <= durable_seq {
+                        guard.deferred.pop();
+                        guard.free_range_raw(start, n);
+                        ready.push((start, n));
+                        freed_cnt += n;
+                    } else {
+                        break;
+                    }
                 }
-            });
-            ready
-        };
-        for &(start, n) in &ready {
-            let idx = self.ag_index_for_block(start);
-            self.groups[idx].lock().free_range_raw(start, n);
-            self.free_blocks_total.fetch_add(n, Ordering::Relaxed);
-            self.deferred_blocks.fetch_sub(n, Ordering::Relaxed);
+                if freed_cnt > 0 {
+                    self.free_blocks_total.fetch_add(freed_cnt, Ordering::Relaxed);
+                    self.deferred_blocks.fetch_sub(freed_cnt, Ordering::Release);
+                }
+                let new_gmin = guard
+                    .deferred
+                    .peek()
+                    .map(|&Reverse((seq, _, _))| seq)
+                    .unwrap_or(u64::MAX);
+                self.group_min_seq[idx].store(new_gmin, Ordering::Release);
+                next_global = next_global.min(new_gmin);
+            } else {
+                next_global = next_global.min(gmin);
+            }
+        }
+        if self.defer_gen.load(Ordering::SeqCst) == gen_before {
+            let _ = self.global_min_seq.compare_exchange(
+                observed,
+                next_global,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
         }
         ready
     }
@@ -492,10 +595,6 @@ impl ExtentAllocator {
     /// Only use this for blocks that were never referenced by durable metadata (rollback of a
     /// failed allocation); everything else must go through `dec_ref_deferred`.
     pub fn dec_ref(&self, phys_block: u64, count: u64) -> FsResult<Vec<(u64, u64)>> {
-        self.dec_ref_impl(phys_block, count, false)
-    }
-
-    fn dec_ref_impl(&self, phys_block: u64, count: u64, defer: bool) -> FsResult<Vec<(u64, u64)>> {
         let mut freed_all = Vec::new();
         if count == 0 {
             return Ok(freed_all);
@@ -512,12 +611,11 @@ impl ExtentAllocator {
                 return Err(FsError::Corrupt("allocator range does not advance".into()));
             }
             let before_free = guard.free_blocks;
-            let mut freed = guard.dec_ref_range(cur, seg_end - cur, defer);
+            let _ = guard.dec_ref_range_internal(cur, seg_end - cur, None, &mut freed_all);
             let delta = guard.free_blocks.saturating_sub(before_free);
             if delta > 0 {
                 self.free_blocks_total.fetch_add(delta, Ordering::Relaxed);
             }
-            freed_all.append(&mut freed);
             cur = seg_end;
         }
         Ok(freed_all)

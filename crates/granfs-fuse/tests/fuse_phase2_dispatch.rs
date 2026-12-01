@@ -206,10 +206,13 @@ fn h7_create_and_tmpfile_take_references() {
 }
 
 #[test]
-fn init_no_open_clears_atomic_o_trunc_and_preserves_legacy_fallback() {
+fn init_preserves_parallel_dio_open_and_enables_no_opendir() {
     let mut buf = vec![0u8; 4096];
 
-    // Modern Linux kernel supporting FUSE_NO_OPEN_SUPPORT + FUSE_NO_OPENDIR_SUPPORT
+    // Modern Linux kernel supporting FUSE_NO_OPEN_SUPPORT + FUSE_NO_OPENDIR_SUPPORT:
+    // GRANFS must NOT negotiate FUSE_NO_OPEN_SUPPORT so O_DIRECT opens can return
+    // FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES, while keeping FUSE_NO_OPENDIR_SUPPORT
+    // and FUSE_ATOMIC_O_TRUNC enabled.
     let modern_flags = FUSE_ASYNC_READ
         | FUSE_POSIX_LOCKS
         | FUSE_ATOMIC_O_TRUNC
@@ -228,40 +231,34 @@ fn init_no_open_clears_atomic_o_trunc_and_preserves_legacy_fallback() {
     let (err, n) = {
         let mut reply = ReplyBuf::new(&mut buf);
         let caps = handle_init(as_bytes(&init_in), false, &mut reply);
-        assert!(caps.no_open);
+        assert!(!caps.no_open);
         assert!(caps.no_opendir);
         (reply.error, reply.body_len)
     };
     assert_eq!(err, 0);
     let out: FuseInitOut = read_struct(&buf[..n]).unwrap();
     let enabled = (out.flags as u64) | ((out.flags2 as u64) << 32);
-    assert_ne!(enabled & FUSE_NO_OPEN_SUPPORT, 0);
+    assert_eq!(enabled & FUSE_NO_OPEN_SUPPORT, 0);
     assert_ne!(enabled & FUSE_NO_OPENDIR_SUPPORT, 0);
-    assert_eq!(
-        enabled & FUSE_ATOMIC_O_TRUNC,
-        0,
-        "FUSE_ATOMIC_O_TRUNC must be disabled when FUSE_NO_OPEN_SUPPORT is negotiated"
-    );
+    assert_ne!(enabled & FUSE_ATOMIC_O_TRUNC, 0);
+    assert_eq!(enabled & FUSE_POSIX_LOCKS, 0);
 
-    // Legacy kernel lacking FUSE_NO_OPEN_SUPPORT retains FUSE_ATOMIC_O_TRUNC
-    let legacy_flags = FUSE_ASYNC_READ | FUSE_ATOMIC_O_TRUNC | FUSE_INIT_EXT;
-    let legacy_in = FuseInitIn {
-        major: FUSE_KERNEL_VERSION,
-        minor: FUSE_KERNEL_MINOR_VERSION,
-        max_readahead: 4 << 20,
-        flags: legacy_flags as u32,
-        flags2: (legacy_flags >> 32) as u32,
-        unused: [0; 11],
-    };
-    let n2 = {
-        let mut reply2 = ReplyBuf::new(&mut buf);
-        let caps2 = handle_init(as_bytes(&legacy_in), false, &mut reply2);
-        assert!(!caps2.no_open);
-        reply2.body_len
-    };
-    let out2: FuseInitOut = read_struct(&buf[..n2]).unwrap();
-    let enabled2 = (out2.flags as u64) | ((out2.flags2 as u64) << 32);
-    assert_ne!(enabled2 & FUSE_ATOMIC_O_TRUNC, 0);
+    // O_DIRECT open returns FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES when !caps.no_open
+    let e = env("odirect");
+    let attr = e.fs.create_file(ROOT_INO, b"dio", 0o644, 0, 0).unwrap();
+    let (open_err, open_bytes) = call(
+        &e,
+        FUSE_OPEN,
+        attr.ino,
+        as_bytes(&FuseOpenIn {
+            flags: (libc::O_RDWR | libc::O_DIRECT) as u32,
+            open_flags: 0,
+        }),
+    );
+    assert_eq!(open_err, 0);
+    let open_out: FuseOpenOut = read_struct(&open_bytes).unwrap();
+    assert_ne!(open_out.open_flags & FOPEN_DIRECT_IO, 0);
+    assert_ne!(open_out.open_flags & FOPEN_PARALLEL_DIRECT_WRITES, 0);
 }
 
 #[test]

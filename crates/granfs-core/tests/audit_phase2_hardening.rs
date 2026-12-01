@@ -869,3 +869,132 @@ fn h5_wal_record_with_out_of_range_ids_is_rejected() {
         drop(_img);
     }
 }
+
+#[test]
+fn h1_out_of_order_deferred_free_reaps_accurately_under_contention() {
+    let alloc = Arc::new(ExtentAllocator::new(100, 1100, 8));
+    let initial_free = alloc.free_blocks();
+
+    // Queue out-of-order sequences across multiple AGs and verify monotonic reaping.
+    let mut blks = Vec::new();
+    for hint in 0u64..64 {
+        blks.push(alloc.alloc_contiguous(hint, 1).unwrap());
+    }
+    let seqs = [50u64, 10, 80, 20, 100, 5, 65, 30];
+    for (i, &b) in blks.iter().enumerate() {
+        alloc.dec_ref_deferred(b, 1, seqs[i % seqs.len()]).unwrap();
+    }
+    assert_eq!(alloc.deferred_blocks(), 64);
+    assert!(alloc.release_deferred(4).is_empty());
+
+    let r1 = alloc.release_deferred(20);
+    assert_eq!(r1.len(), 24); // seqs {5, 10, 20} -> 3 * 8 = 24 blocks
+    assert_eq!(alloc.deferred_blocks(), 40);
+
+    // Concurrent out-of-order defers and reaps must never lose blocks or leak deferred_blocks.
+    let barrier = Arc::new(Barrier::new(5));
+    let mut handles = Vec::new();
+    for t in 0..4u64 {
+        let a = Arc::clone(&alloc);
+        let br = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            br.wait();
+            for step in 0..200u64 {
+                if let Ok(b) = a.alloc_contiguous(t + step, 1) {
+                    let seq = 200 + ((step * 37 + t) % 50);
+                    a.dec_ref_deferred(b, 1, seq).unwrap();
+                }
+            }
+        }));
+    }
+    barrier.wait();
+    for seq_probe in [50u64, 100, 210, 230, 245] {
+        let _ = alloc.release_deferred(seq_probe);
+        std::thread::yield_now();
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let _ = alloc.release_deferred(u64::MAX);
+    assert_eq!(alloc.deferred_blocks(), 0);
+    assert_eq!(alloc.free_blocks(), initial_free);
+}
+
+#[test]
+fn h2_parallel_aligned_cow_writes_and_concurrent_truncates_preserve_integrity() {
+    let v = vol("p_cow", 32, 4);
+    let attr = v.fs.create_file(ROOT_INO, b"hot.bin", 0o644, 0, 0).unwrap();
+    let ino = attr.ino;
+    let init_buf = vec![0xA5u8; 256 * 1024];
+    v.fs.write(ino, 0, &init_buf).unwrap();
+    v.fs.fsync(ino).unwrap();
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(6));
+    let mut handles = Vec::new();
+
+    // 4 concurrent aligned CoW writers across overlapping 4 KiB blocks.
+    for w_id in 0..4u8 {
+        let fs = Arc::clone(&v.fs);
+        let br = Arc::clone(&barrier);
+        let st = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            br.wait();
+            let buf = vec![w_id.wrapping_add(1); 4096];
+            for step in 0..300usize {
+                if st.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let off = ((step * 13 + w_id as usize) % 64) as u64 * 4096;
+                fs.write(ino, off, &buf).unwrap();
+            }
+        }));
+    }
+
+    // 1 concurrent reader validating zero torn CRC errors or torn half-block states.
+    {
+        let fs = Arc::clone(&v.fs);
+        let br = Arc::clone(&barrier);
+        let st = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            br.wait();
+            while !st.load(std::sync::atomic::Ordering::Relaxed) {
+                let off = 4096u64 * 3;
+                let data = fs.read(ino, off, 4096).unwrap();
+                if data.len() == 4096 {
+                    let first = data[0];
+                    assert!(
+                        data.iter().all(|&b| b == first),
+                        "observed mixed bytes inside a single 4 KiB block"
+                    );
+                }
+            }
+        }));
+    }
+
+    // Main thread briefly races a truncate-to-inline + re-extend to exercise fallback path.
+    barrier.wait();
+    std::thread::sleep(Duration::from_millis(10));
+    v.fs.setattr(
+        ino,
+        SetAttrReq {
+            size: Some(512),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    v.fs.write(ino, 0, &vec![0x5Au8; 16384]).unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+
+    for h in handles {
+        if let Err(e) = h.join() {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    v.fs.unmount().unwrap();
+    let Vol { _img, dev, fs } = v;
+    drop(fs);
+    let report = GranFs::fsck(dev, true).unwrap();
+    assert!(report.errors.is_empty(), "fsck errors: {:?}", report.errors);
+}

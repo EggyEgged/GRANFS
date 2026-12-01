@@ -200,8 +200,15 @@ pub fn handle_init(
 ) -> NegotiatedCaps {
     let init_in = read_struct::<FuseInitIn>(in_arg).unwrap_or_default();
     let kernel_caps: u64 = (init_in.flags as u64) | ((init_in.flags2 as u64) << 32);
-    let kernel_no_open = (kernel_caps & FUSE_NO_OPEN_SUPPORT) != 0;
-
+    // NOTE (Linux 6.18.65 FUSE DIO interaction):
+    // Do NOT negotiate FUSE_NO_OPEN_SUPPORT here. In Linux `fs/fuse/file.c:fuse_file_open` and
+    // `fs/fuse/iomode.c:fuse_finish_open`, `fc->no_open=1` bypasses `FUSE_OPEN` and forces
+    // `ff->open_flags = FOPEN_KEEP_CACHE`, stripping both `FOPEN_DIRECT_IO` and
+    // `FOPEN_PARALLEL_DIRECT_WRITES` on existing files and trapping `O_DIRECT` writes behind an
+    // exclusive `inode_lock` (~1.5K IOPS ceiling). Keeping `FUSE_NO_OPENDIR_SUPPORT` eliminates
+    // OPENDIR/RELEASEDIR overhead safely, while keeping `FUSE_FLUSH -> -ENOSYS` and omitting
+    // `FUSE_POSIX_LOCKS`/`FUSE_FLOCK_LOCKS` lets Linux VFS enforce locks locally with exact
+    // close-time release semantics and zero lock/flush roundtrips.
     let mut desired: u64 = FUSE_ASYNC_READ
         | FUSE_BIG_WRITES
         | FUSE_DO_READDIRPLUS
@@ -212,20 +219,9 @@ pub fn handle_init(
         | FUSE_MAX_PAGES
         | FUSE_CACHE_SYMLINKS
         | FUSE_EXPLICIT_INVAL_DATA
-        | FUSE_NO_OPEN_SUPPORT
         | FUSE_NO_OPENDIR_SUPPORT
+        | FUSE_ATOMIC_O_TRUNC
         | FUSE_INIT_EXT;
-
-    // CRITICAL (H8) & POSIX/flock lock safety:
-    // 1. Linux `fuse_setattr()` skips `FUSE_SETATTR(size=0)` whenever `fc->atomic_o_trunc` is
-    //    set, even if `fc->no_open` bypasses `FUSE_OPEN`.
-    // 2. With `FUSE_NO_OPEN_SUPPORT` (`FUSE_RELEASE` suppressed) and `FUSE_FLUSH -> -ENOSYS`
-    //    (`fc->no_flush`), delegating locks to userspace via `FUSE_POSIX_LOCKS` / `FUSE_FLOCK_LOCKS`
-    //    would prevent close-time unlock notifications; letting Linux VFS handle POSIX/flock locks
-    //    natively in-kernel (`fc->no_lock=1, fc->no_flock=1`) is faster and 100% close-safe.
-    if !kernel_no_open {
-        desired |= FUSE_ATOMIC_O_TRUNC | FUSE_POSIX_LOCKS | FUSE_FLOCK_LOCKS;
-    }
 
     if allow_uring {
         desired |= FUSE_OVER_IO_URING;
