@@ -1,0 +1,56 @@
+diff --git a/common/rc b/common/rc
+index 1eccd60..a91f4d2 100644
+--- a/common/rc
++++ b/common/rc
+@@ -868,6 +868,9 @@ _metadump_dev() {
+ _test_mkfs()
+ {
+     case $FSTYP in
++    granfs)
++	$MKFS_GRANFS_PROG $MKFS_OPTIONS $* $TEST_DEV
++	;;
+     nfs*)
+ 	# do nothing for nfs
+ 	;;
+@@ -1012,6 +1015,10 @@ _scratch_mkfs()
+ 	local mkfs_status
+ 
+ 	case $FSTYP in
++	granfs)
++		mkfs_cmd="$MKFS_GRANFS_PROG"
++		mkfs_filter="cat"
++		;;
+ 	nfs*|afs|cifs|ceph|overlay|glusterfs|pvfs2|9p|fuse|virtiofs)
+ 		# unable to re-create this fstyp, just remove all files in
+ 		# $SCRATCH_MNT to avoid EEXIST caused by the leftover files
+@@ -1340,6 +1347,10 @@ _try_scratch_mkfs_sized()
+ 	fi
+ 
+ 	case $FSTYP in
++	granfs)
++		[ "$blocksize" -ne 4096 ] && _notrun "granfs only supports 4096-byte blocks"
++		$MKFS_GRANFS_PROG $MKFS_OPTIONS -b $blocksize --max-blocks $blocks "$@" $SCRATCH_DEV
++		;;
+ 	xfs)
+ 		local rt_ops
+ 		local zone_type=`_zone_type $SCRATCH_DEV`
+@@ -3709,6 +3720,9 @@ _check_udf_filesystem()
+ _check_test_fs()
+ {
+     case $FSTYP in
++    granfs)
++	_check_generic_filesystem $TEST_DEV
++	;;
+     xfs)
+ 	_check_xfs_test_fs
+ 	;;
+@@ -3825,6 +3839,9 @@ _check_dev_fs()
+ _check_scratch_fs()
+ {
+ 	case $FSTYP in
++	granfs)
++		_check_generic_filesystem $SCRATCH_DEV
++		;;
+ 	xfs)
+ 		_check_xfs_scratch_fs $SCRATCH_DEV
+ 		;;

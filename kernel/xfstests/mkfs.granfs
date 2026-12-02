@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Wrapper for upstream fstests (`mkfs -t granfs` / `MKFS_GRANFS_PROG`).
+# Translates standard mkfs flags into `mkfs-granfs` invocations.
+set -euo pipefail
+
+MKFS_BIN="${MKFS_GRANFS_REAL:-/usr/local/bin/mkfs-granfs}"
+
+OPTS=()
+HAS_COMPRESS=0
+HAS_WAL=0
+HAS_AG=0
+HAS_MAX_BLOCKS=0
+BLOCK_SIZE=4096
+POSITIONAL=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -f|--force)
+            OPTS+=("-f")
+            shift
+            ;;
+        -q|--quiet)
+            OPTS+=("-q")
+            shift
+            ;;
+        -b|--block-size)
+            BLOCK_SIZE="$2"
+            OPTS+=("-b" "$2")
+            shift 2
+            ;;
+        -b*)
+            BLOCK_SIZE="${1#-b}"
+            OPTS+=("-b" "$BLOCK_SIZE")
+            shift
+            ;;
+        -L|--label)
+            OPTS+=("-L" "$2")
+            shift 2
+            ;;
+        --compress)
+            HAS_COMPRESS=1
+            OPTS+=("--compress" "$2")
+            shift 2
+            ;;
+        --wal-mb)
+            HAS_WAL=1
+            OPTS+=("--wal-mb" "$2")
+            shift 2
+            ;;
+        --alloc-groups)
+            HAS_AG=1
+            OPTS+=("--alloc-groups" "$2")
+            shift 2
+            ;;
+        --checksum)
+            OPTS+=("--checksum" "$2")
+            shift 2
+            ;;
+        --max-blocks)
+            HAS_MAX_BLOCKS=1
+            OPTS+=("--max-blocks" "$2")
+            shift 2
+            ;;
+        --size-mb)
+            OPTS+=("--size-mb" "$2")
+            shift 2
+            ;;
+        --)
+            shift
+            while [ $# -gt 0 ]; do
+                POSITIONAL+=("$1")
+                shift
+            done
+            ;;
+        -*)
+            echo "mkfs.granfs: unsupported option '$1'" >&2
+            exit 2
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [ "${#POSITIONAL[@]}" -lt 1 ]; then
+    echo "Usage: mkfs.granfs [options] <device> [size_blocks]" >&2
+    exit 2
+fi
+
+DEV="${POSITIONAL[0]}"
+if [ "${#POSITIONAL[@]}" -ge 2 ] && [ "$HAS_MAX_BLOCKS" -eq 0 ]; then
+    OPTS+=("--max-blocks" "${POSITIONAL[1]}")
+fi
+
+if [ "$BLOCK_SIZE" != "4096" ]; then
+    echo "mkfs.granfs: only 4096-byte block size is supported (got $BLOCK_SIZE)" >&2
+    exit 2
+fi
+
+[ "$HAS_COMPRESS" -eq 0 ] && OPTS+=("--compress" "off")
+[ "$HAS_WAL" -eq 0 ] && OPTS+=("--wal-mb" "32")
+[ "$HAS_AG" -eq 0 ] && OPTS+=("--alloc-groups" "8")
+
+exec "$MKFS_BIN" "${OPTS[@]}" "$DEV"

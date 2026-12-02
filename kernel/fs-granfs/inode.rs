@@ -4,12 +4,12 @@
 
 use crate::btree::{ExtentBTree, ExtentBTreeIter, NodePool};
 use crate::format::{
-    nonzero_crc, validate_name, BinReader, BinWriter, NofsGuard, Timestamp, BLOCK_SIZE_U64,
-    BLOCK_SIZE_USIZE, INLINE_MAX_SIZE, MAX_EXTENTS_PER_INODE, MAX_NAME_LEN, MAX_SYMLINK_LEN,
-    MAX_XATTRS_PER_INODE, MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN,
+    heap_sort_by, nonzero_crc, validate_name, BinReader, BinWriter, NofsGuard, Timestamp,
+    BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, INLINE_MAX_SIZE, MAX_EXTENTS_PER_INODE, MAX_NAME_LEN,
+    MAX_SYMLINK_LEN, MAX_XATTRS_PER_INODE, MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN,
 };
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::alloc::{KVVec, KVec};
 use kernel::bindings;
 use kernel::prelude::*;
@@ -519,6 +519,212 @@ pub fn validate_extent(ext: &Extent, data_start: u64, total_blocks: u64) -> Resu
     Ok(())
 }
 
+pub const CRC_CHUNK_BLKS: usize = 1024;
+const MAX_DENSE_CKPT_CRC_BLKS: u64 = 262_144;
+
+/// Sparse chunked per-4 KiB logical block CRC32C map (O(populated 4 MiB windows) RAM, handles 8 EiB offsets).
+pub struct BlockCrcMap {
+    chunks: KVVec<(u64, KBox<[u32; CRC_CHUNK_BLKS]>)>,
+}
+
+impl BlockCrcMap {
+    pub fn new() -> Self {
+        Self { chunks: KVVec::new() }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+    }
+
+    pub fn max_blk_end(&self) -> u64 {
+        for &(cid, ref arr) in self.chunks.iter().rev() {
+            for i in (0..CRC_CHUNK_BLKS).rev() {
+                if arr[i] != 0 {
+                    return cid * (CRC_CHUNK_BLKS as u64) + (i as u64) + 1;
+                }
+            }
+        }
+        0
+    }
+
+    #[inline]
+    pub fn get(&self, blk_idx: u64) -> Option<u32> {
+        let cid = blk_idx / (CRC_CHUNK_BLKS as u64);
+        let off = (blk_idx % (CRC_CHUNK_BLKS as u64)) as usize;
+        let idx = self.chunks.binary_search_by_key(&cid, |&(k, _)| k).ok()?;
+        let v = self.chunks[idx].1[off];
+        if v == 0 {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    fn get_or_alloc_chunk(&mut self, cid: u64) -> Result<&mut [u32; CRC_CHUNK_BLKS]> {
+        let _nofs = NofsGuard::new();
+        match self.chunks.binary_search_by_key(&cid, |&(k, _)| k) {
+            Ok(pos) => Ok(&mut *self.chunks[pos].1),
+            Err(pos) => {
+                let boxed = KBox::new([0u32; CRC_CHUNK_BLKS], GFP_KERNEL)?;
+                self.chunks.push((cid, boxed), GFP_KERNEL)?;
+                let mut i = self.chunks.len() - 1;
+                while i > pos {
+                    self.chunks.as_mut_slice().swap(i, i - 1);
+                    i -= 1;
+                }
+                Ok(&mut *self.chunks[pos].1)
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, blk_idx: u64, crc: u32) -> Result {
+        let cid = blk_idx / (CRC_CHUNK_BLKS as u64);
+        let off = (blk_idx % (CRC_CHUNK_BLKS as u64)) as usize;
+        let arr = self.get_or_alloc_chunk(cid)?;
+        arr[off] = nonzero_crc(crc);
+        Ok(())
+    }
+
+    pub fn set_range(&mut self, start_blk: u64, crcs: &[u32]) -> Result {
+        let mut idx = 0usize;
+        while idx < crcs.len() {
+            let b = start_blk.checked_add(idx as u64).ok_or(EINVAL)?;
+            let cid = b / (CRC_CHUNK_BLKS as u64);
+            let off = (b % (CRC_CHUNK_BLKS as u64)) as usize;
+            let take = (CRC_CHUNK_BLKS - off).min(crcs.len() - idx);
+            let any_nz = crcs[idx..idx + take].iter().any(|&v| v != 0);
+            if any_nz || self.chunks.binary_search_by_key(&cid, |&(k, _)| k).is_ok() {
+                let arr = self.get_or_alloc_chunk(cid)?;
+                arr[off..off + take].copy_from_slice(&crcs[idx..idx + take]);
+            }
+            idx += take;
+        }
+        Ok(())
+    }
+
+    pub fn clear_range(&mut self, start_blk: u64, count: u64) {
+        let end_blk = start_blk.saturating_add(count);
+        if end_blk <= start_blk || self.chunks.is_empty() {
+            return;
+        }
+        let s_cid = start_blk / (CRC_CHUNK_BLKS as u64);
+        let e_cid = (end_blk - 1) / (CRC_CHUNK_BLKS as u64);
+        let mut i = match self.chunks.binary_search_by_key(&s_cid, |&(k, _)| k) {
+            Ok(p) | Err(p) => p,
+        };
+        while i < self.chunks.len() {
+            let cid = self.chunks[i].0;
+            if cid > e_cid {
+                break;
+            }
+            let c_start = cid * (CRC_CHUNK_BLKS as u64);
+            let s_off = start_blk.saturating_sub(c_start) as usize;
+            let e_off = (end_blk - c_start).min(CRC_CHUNK_BLKS as u64) as usize;
+            self.chunks[i].1[s_off..e_off].fill(0);
+            if self.chunks[i].1.iter().all(|&v| v == 0) {
+                let _ = self.chunks.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn truncate_from(&mut self, keep_blks: u64) {
+        if keep_blks == 0 {
+            self.chunks.clear();
+            return;
+        }
+        let keep_cid = keep_blks / (CRC_CHUNK_BLKS as u64);
+        let keep_off = (keep_blks % (CRC_CHUNK_BLKS as u64)) as usize;
+        let mut i = match self.chunks.binary_search_by_key(&keep_cid, |&(k, _)| k) {
+            Ok(p) | Err(p) => p,
+        };
+        while i < self.chunks.len() {
+            if self.chunks[i].0 == keep_cid && keep_off > 0 {
+                self.chunks[i].1[keep_off..].fill(0);
+                if self.chunks[i].1.iter().all(|&v| v == 0) {
+                    let _ = self.chunks.remove(i);
+                } else {
+                    i += 1;
+                }
+            } else {
+                self.chunks.truncate(i);
+                break;
+            }
+        }
+    }
+
+    pub fn copy_window(&self, start_blk: u64, out: &mut [u32]) -> usize {
+        if out.is_empty() || self.chunks.is_empty() {
+            return 0;
+        }
+        out.fill(0);
+        let end_blk = start_blk.saturating_add(out.len() as u64);
+        let s_cid = start_blk / (CRC_CHUNK_BLKS as u64);
+        let e_cid = (end_blk.saturating_sub(1)) / (CRC_CHUNK_BLKS as u64);
+        let mut i = match self.chunks.binary_search_by_key(&s_cid, |&(k, _)| k) {
+            Ok(p) | Err(p) => p,
+        };
+        while i < self.chunks.len() {
+            let cid = self.chunks[i].0;
+            if cid > e_cid {
+                break;
+            }
+            let c_start = cid * (CRC_CHUNK_BLKS as u64);
+            let s_off = start_blk.saturating_sub(c_start) as usize;
+            let e_off = (end_blk - c_start).min(CRC_CHUNK_BLKS as u64) as usize;
+            let dst_off = (c_start + (s_off as u64) - start_blk) as usize;
+            let cnt = e_off - s_off;
+            out[dst_off..dst_off + cnt].copy_from_slice(&self.chunks[i].1[s_off..e_off]);
+            i += 1;
+        }
+        out.len()
+    }
+
+    pub fn collect_runs(
+        &self,
+        in_start_blk: u64,
+        n_blks: u64,
+        out_start_blk: u64,
+        runs: &mut KVVec<(u64, KVec<u32>)>,
+    ) -> Result {
+        if n_blks == 0 || self.chunks.is_empty() {
+            return Ok(());
+        }
+        let in_end_blk = in_start_blk.saturating_add(n_blks);
+        let s_cid = in_start_blk / (CRC_CHUNK_BLKS as u64);
+        let e_cid = (in_end_blk - 1) / (CRC_CHUNK_BLKS as u64);
+        let mut i = match self.chunks.binary_search_by_key(&s_cid, |&(k, _)| k) {
+            Ok(p) | Err(p) => p,
+        };
+        while i < self.chunks.len() {
+            let cid = self.chunks[i].0;
+            if cid > e_cid {
+                break;
+            }
+            let c_start = cid * (CRC_CHUNK_BLKS as u64);
+            let s_off = in_start_blk.saturating_sub(c_start) as usize;
+            let e_off = (in_end_blk - c_start).min(CRC_CHUNK_BLKS as u64) as usize;
+            let slice = &self.chunks[i].1[s_off..e_off];
+            if slice.iter().any(|&v| v != 0) {
+                let mut v = KVec::with_capacity(slice.len(), GFP_KERNEL)?;
+                v.extend_from_slice(slice, GFP_KERNEL)?;
+                let dst_blk = out_start_blk + (c_start + (s_off as u64) - in_start_blk);
+                runs.push((dst_blk, v), GFP_KERNEL)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
 pub struct InodeMeta {
     pub mode: u32,
     pub uid: u32,
@@ -533,8 +739,8 @@ pub struct InodeMeta {
     pub is_inline: bool,
     pub inline_data: KVec<u8>,
     pub extents: ExtentList,
-    /// Per-4 KiB logical block hardware CRC32C table (0 = unset/hole; non-zero = `nonzero_crc(crc)`).
-    pub block_crcs: KVec<u32>,
+    /// Sparse per-4 KiB logical block hardware CRC32C map (0 = unset/hole; non-zero = `nonzero_crc(crc)`).
+    pub block_crcs: BlockCrcMap,
     pub dir: FastDir,
     pub symlink: KVec<u8>,
     pub xattrs: KVec<XattrItem>,
@@ -542,52 +748,29 @@ pub struct InodeMeta {
 
 impl InodeMeta {
     #[inline]
-    pub fn set_block_crc(&mut self, blk_idx: usize, crc: u32) -> Result {
-        if blk_idx >= self.block_crcs.len() {
-            self.block_crcs.resize(blk_idx + 1, 0, GFP_KERNEL)?;
-        }
-        self.block_crcs[blk_idx] = nonzero_crc(crc);
-        Ok(())
+    pub fn set_block_crc(&mut self, blk_idx: u64, crc: u32) -> Result {
+        self.block_crcs.set(blk_idx, crc)
     }
 
     #[inline]
-    pub fn set_block_crc_range(&mut self, start_blk: usize, crcs: &[u32]) -> Result {
-        if crcs.is_empty() {
-            return Ok(());
-        }
-        let _nofs = NofsGuard::new();
-        let need = start_blk.checked_add(crcs.len()).ok_or(EINVAL)?;
-        if self.block_crcs.len() < need {
-            self.block_crcs.resize(need, 0, GFP_KERNEL)?;
-        }
-        self.block_crcs.as_mut_slice()[start_blk..need].copy_from_slice(crcs);
-        Ok(())
+    pub fn set_block_crc_range(&mut self, start_blk: u64, crcs: &[u32]) -> Result {
+        self.block_crcs.set_range(start_blk, crcs)
     }
 
     #[inline]
-    pub fn get_block_crc(&self, blk_idx: usize) -> Option<u32> {
-        let v = *self.block_crcs.get(blk_idx)?;
-        if v == 0 {
-            None
-        } else {
-            Some(v)
-        }
+    pub fn get_block_crc(&self, blk_idx: u64) -> Option<u32> {
+        self.block_crcs.get(blk_idx)
     }
 
     #[inline]
     pub fn truncate_block_crcs(&mut self, new_size: u64) {
-        let keep = bytes_to_blocks(new_size) as usize;
-        if keep < self.block_crcs.len() {
-            self.block_crcs.truncate(keep);
-        }
+        let keep = bytes_to_blocks(new_size);
+        self.block_crcs.truncate_from(keep);
     }
 
     #[inline]
-    pub fn clear_block_crc_range(&mut self, start_blk: usize, count: usize) {
-        let end = start_blk.saturating_add(count).min(self.block_crcs.len());
-        if start_blk < end {
-            self.block_crcs.as_mut_slice()[start_blk..end].fill(0);
-        }
+    pub fn clear_block_crc_range(&mut self, start_blk: u64, count: u64) {
+        self.block_crcs.clear_range(start_blk, count);
     }
 }
 
@@ -606,6 +789,9 @@ pub struct GranfsInode {
     pub refcount: AtomicU32,
     pub is_inline_atomic: AtomicBool,
     pub has_shared_extents: AtomicBool,
+    pub pending_alloc_blks: AtomicU64,
+    pub pending_new_blks: AtomicU64,
+    pub times_dirty: AtomicBool,
     lock: UnsafeCell<bindings::rw_semaphore>,
     meta: UnsafeCell<InodeMeta>,
 }
@@ -634,6 +820,9 @@ impl GranfsInode {
                 refcount: AtomicU32::new(1),
                 is_inline_atomic: AtomicBool::new(is_reg),
                 has_shared_extents: AtomicBool::new(false),
+                pending_alloc_blks: AtomicU64::new(0),
+                pending_new_blks: AtomicU64::new(0),
+                times_dirty: AtomicBool::new(false),
                 lock: UnsafeCell::new(unsafe { core::mem::zeroed() }),
                 meta: UnsafeCell::new(InodeMeta {
                     mode,
@@ -649,7 +838,7 @@ impl GranfsInode {
                     is_inline: is_reg,
                     inline_data: KVec::new(),
                     extents: ExtentList::new(),
-                    block_crcs: KVec::new(),
+                    block_crcs: BlockCrcMap::new(),
                     dir: FastDir::new(),
                     symlink: KVec::new(),
                     xattrs: KVec::new(),
@@ -659,7 +848,7 @@ impl GranfsInode {
         )?;
         let ptr = KBox::into_raw(node);
         unsafe {
-            bindings::granfs_rwsem_init((*ptr).lock.get());
+            bindings::granfs_rwsem_init_class((*ptr).lock.get(), 3);
         }
         Ok(ptr)
     }
@@ -719,9 +908,14 @@ impl GranfsInode {
             for ext in m.extents.iter() {
                 ext.encode(w)?;
             }
-            w.write_u32(m.block_crcs.len() as u32)?;
-            for &crc in m.block_crcs.iter() {
-                w.write_u32(crc)?;
+            let max_crc_blk = m.block_crcs.max_blk_end();
+            if max_crc_blk <= MAX_DENSE_CKPT_CRC_BLKS {
+                w.write_u32(max_crc_blk as u32)?;
+                for blk in 0..max_crc_blk {
+                    w.write_u32(m.block_crcs.get(blk).unwrap_or(0))?;
+                }
+            } else {
+                w.write_u32(0)?;
             }
             w.write_u32(m.dir.count as u32)?;
             for slot in m.dir.slots.iter() {
@@ -782,15 +976,17 @@ impl GranfsInode {
             prev_end = ext.logical_offset + ext.logical_len;
             extents.push_ordered(ext)?;
         }
-        let mut block_crcs = KVec::new();
+        let mut block_crcs = BlockCrcMap::new();
         if is_v2 {
             let crc_cnt = r.read_u32()? as usize;
             if crc_cnt.saturating_mul(4) > r.remaining() {
                 return Err(EINVAL);
             }
-            block_crcs = KVec::with_capacity(crc_cnt, GFP_KERNEL)?;
-            for _ in 0..crc_cnt {
-                block_crcs.push(r.read_u32()?, GFP_KERNEL)?;
+            for blk in 0..crc_cnt {
+                let c = r.read_u32()?;
+                if c != 0 {
+                    block_crcs.set(blk as u64, c)?;
+                }
             }
         }
         let dir_cnt = r.read_u32()? as usize;
@@ -1004,7 +1200,7 @@ impl Snapshot {
                 GFP_KERNEL,
             )?;
         }
-        entries.sort_unstable_by_key(|e| e.ino);
+        heap_sort_by(entries.as_mut_slice(), |a, b| a.ino.cmp(&b.ino));
         Ok(Self { id, name, entries })
     }
 }

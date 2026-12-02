@@ -505,6 +505,51 @@ pub fn kvec_insert<T>(vec: &mut KVec<T>, pos: usize, val: T, flags: kernel::allo
     Ok(())
 }
 
+/// Iterative, O(1)-stack heapsort safe for Linux's 16 KiB kernel stacks (avoids
+/// `core::slice::sort_unstable_by` recursive quicksort stack-guard overflows).
+pub fn heap_sort_by<T, F>(slice: &mut [T], mut cmp: F)
+where
+    F: FnMut(&T, &T) -> core::cmp::Ordering,
+{
+    let n = slice.len();
+    if n <= 1 {
+        return;
+    }
+    let sift_down = |arr: &mut [T], mut root: usize, end: usize, cmp: &mut F| {
+        loop {
+            let left = root * 2 + 1;
+            if left >= end {
+                break;
+            }
+            let mut swap_idx = root;
+            if cmp(&arr[swap_idx], &arr[left]) == core::cmp::Ordering::Less {
+                swap_idx = left;
+            }
+            let right = left + 1;
+            if right < end && cmp(&arr[swap_idx], &arr[right]) == core::cmp::Ordering::Less {
+                swap_idx = right;
+            }
+            if swap_idx == root {
+                break;
+            }
+            arr.swap(root, swap_idx);
+            root = swap_idx;
+        }
+    };
+
+    let mut start = n / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(slice, start, n, &mut cmp);
+    }
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        slice.swap(0, end);
+        sift_down(slice, 0, end, &mut cmp);
+    }
+}
+
 /// Safe `vmalloc`-backed buffer for arbitrarily large disk I/O (WAL/Checkpoint/LZ4).
 pub struct VmallocBuf {
     ptr: *mut u8,

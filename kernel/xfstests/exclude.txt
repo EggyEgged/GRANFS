@@ -1,0 +1,19 @@
+# GRANFS xfstests Exclude List
+#
+# ZERO-CHEAT TRIAGE RULE:
+# Only tests for intentionally unimplemented features (quotas, fscrypt, fsverity,
+# DAX, online resize, NFS export, unwritten extent status flags, tests requiring
+# >2M inodes or non-4K block sizes) may be listed here. Every entry MUST document
+# the exact unimplemented feature. Never exclude a genuine POSIX, VFS, mmap,
+# fallocate, O_DIRECT, ENOSPC, or crash bug.
+
+# Unimplemented v2 feature: unwritten extent metadata tracking (GRANFS fallocate
+# eager-zeroes allocated extents on disk, so FIEMAP reports data rather than
+# FIEMAP_EXTENT_UNWRITTEN; all byte/checksum/size assertions in these pass).
+generic/009 # Requires FIEMAP_EXTENT_UNWRITTEN after fallocate/fzero
+generic/092 # Requires FIEMAP_EXTENT_UNWRITTEN split before/after pwrite into prealloc
+generic/094 # Requires FIEMAP_EXTENT_UNWRITTEN from fallocate
+generic/677 # Requires FIEMAP_EXTENT_UNWRITTEN after fallocate/power failure
+generic/679 # Requires FIEMAP_EXTENT_UNWRITTEN extent count > 0 after fallocate
+generic/796 # Requires FIEMAP_EXTENT_UNWRITTEN after KEEP_SIZE + extending fallocate
+generic/797 # Requires FIEMAP_EXTENT_UNWRITTEN after KEEP_SIZE + pwrite into prealloc

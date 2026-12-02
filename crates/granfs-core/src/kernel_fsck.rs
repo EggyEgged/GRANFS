@@ -631,6 +631,10 @@ fn apply_wal_record(
             let _name = r.read_len_prefixed()?;
             *snapshots += 1;
         }
+        17 => {
+            let _ino = r.read_u64()?;
+            let _ = r.read_bytes(36)?;
+        }
         _ => {}
     }
     Ok(())

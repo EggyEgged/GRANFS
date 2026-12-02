@@ -631,7 +631,7 @@ impl ExtentAllocator {
         }
         // `groups` heap buffer will never reallocate; initialize per-AG mutexes in-place.
         for ag in groups.iter() {
-            unsafe { bindings::granfs_mutex_init(ag.lock.get()) };
+            unsafe { bindings::granfs_mutex_init_class(ag.lock.get(), 0) };
         }
 
         Ok(Self {
@@ -650,7 +650,7 @@ impl ExtentAllocator {
 
     /// Initialize `reap_mutex` in-place after `ExtentAllocator` is pinned in `GranfsSb`.
     pub unsafe fn init_locks(&self) {
-        unsafe { bindings::granfs_mutex_init(self.reap_mutex.get()) };
+        unsafe { bindings::granfs_mutex_init_class(self.reap_mutex.get(), 1) };
     }
 
     #[inline]
@@ -756,6 +756,37 @@ impl ExtentAllocator {
             cur = next_cur;
         }
         true
+    }
+
+    /// Return `(is_shared, run_blks)` for the prefix starting at `phys_block` up to `max_blks`.
+    pub fn shared_run_len(&self, phys_block: u64, max_blks: u64) -> (bool, u64) {
+        if max_blks == 0 || self.check_range(phys_block, 1).is_err() {
+            return (false, max_blks.max(1));
+        }
+        let first_shared = !self.is_exclusive(phys_block, 1);
+        let data_end = self.data_start_block.saturating_add(self.total_data_blocks);
+        let cap = max_blks.min(data_end.saturating_sub(phys_block));
+        let mut run = 1u64;
+        while run < cap {
+            let cur = phys_block + run;
+            let idx = self.ag_index(cur);
+            let step = self.groups[idx].with_lock(|g| {
+                let ag_end = g.start_block + g.total_blocks;
+                if let Some((r_start, r_run)) = rb_find_le(&mut g.ref_runs, cur) {
+                    let r_end = (r_start + r_run.len).min(ag_end);
+                    if r_end > cur {
+                        let shared = r_run.refcount != 1;
+                        return (shared == first_shared, r_end - cur);
+                    }
+                }
+                (!first_shared, 1)
+            });
+            if !step.0 {
+                break;
+            }
+            run = (run + step.1).min(cap);
+        }
+        (first_shared, run)
     }
 
     pub fn inc_ref(&self, phys_block: u64, count: u64) -> Result {
@@ -949,8 +980,20 @@ impl ExtentAllocator {
         len_bytes: u64,
         minlen_bytes: u64,
     ) -> Result<u64> {
-        let end_byte = start_byte.saturating_add(len_bytes);
-        let min_blks = ((minlen_bytes + BLOCK_SIZE_U64 - 1) / BLOCK_SIZE_U64).max(1);
+        if !unsafe { bindings::granfs_bdev_discard_supported(bdev) } {
+            return Err(Error::from_errno(-(bindings::EOPNOTSUPP as c_int)));
+        }
+        let data_bytes = self.total_data_blocks.saturating_mul(BLOCK_SIZE_U64);
+        if start_byte >= data_bytes || len_bytes < BLOCK_SIZE_U64 {
+            return Err(EINVAL);
+        }
+        let end_byte = start_byte.saturating_add(len_bytes).min(data_bytes);
+        if end_byte <= start_byte {
+            return Err(EINVAL);
+        }
+        let data_off = self.data_start_block.saturating_mul(BLOCK_SIZE_U64);
+        let min_blks = minlen_bytes.div_ceil(BLOCK_SIZE_U64).max(1);
+        let eff_minlen = minlen_bytes.max(BLOCK_SIZE_U64);
         let mut trimmed_bytes = 0u64;
 
         for ag in self.groups.iter() {
@@ -958,12 +1001,12 @@ impl ExtentAllocator {
             let cap_res = ag.with_lock(|g| -> Result {
                 for (&r_start, &r_len) in g.free_by_offset.iter() {
                     if r_len >= min_blks {
-                        let rs = r_start * BLOCK_SIZE_U64;
-                        let re = (r_start + r_len) * BLOCK_SIZE_U64;
+                        let rs = r_start.saturating_sub(self.data_start_block) * BLOCK_SIZE_U64;
+                        let re = rs + r_len * BLOCK_SIZE_U64;
                         let cs = rs.max(start_byte);
                         let ce = re.min(end_byte);
-                        if ce > cs && (ce - cs) >= minlen_bytes.max(BLOCK_SIZE_U64) {
-                            runs.push((cs, ce - cs), GFP_KERNEL)?;
+                        if ce > cs && (ce - cs) >= eff_minlen {
+                            runs.push((data_off + cs, ce - cs), GFP_KERNEL)?;
                         }
                     }
                 }
@@ -972,9 +1015,10 @@ impl ExtentAllocator {
             cap_res?;
             for &(off, bytes) in runs.iter() {
                 let rc = unsafe { bindings::granfs_bdev_discard(bdev, off, bytes) };
-                if rc == 0 {
-                    trimmed_bytes = trimmed_bytes.saturating_add(bytes);
+                if rc < 0 {
+                    return Err(Error::from_errno(rc));
                 }
+                trimmed_bytes = trimmed_bytes.saturating_add(bytes);
             }
         }
         Ok(trimmed_bytes)

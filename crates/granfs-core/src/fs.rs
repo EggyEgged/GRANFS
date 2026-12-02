@@ -409,7 +409,26 @@ fn validate_inode_extents(sb: &Superblock, inode: &Inode) -> FsResult<()> {
 impl GranFs {
     /// Format a block device or disk image file with a fresh GRANFS (Granola Filesystem).
     pub fn mkfs(dev: Arc<BlockDevice>, opts: MkfsOptions) -> FsResult<Superblock> {
-        let total_blocks = dev.total_blocks();
+        Self::mkfs_with_blocks(dev, opts, None)
+    }
+
+    /// Format a block device or disk image file, optionally capping the filesystem size to
+    /// `max_blocks` (in 4 KiB blocks) so sized tests (`_scratch_mkfs_sized`) work on larger devices.
+    pub fn mkfs_with_blocks(
+        dev: Arc<BlockDevice>,
+        opts: MkfsOptions,
+        max_blocks: Option<u64>,
+    ) -> FsResult<Superblock> {
+        let dev_blocks = dev.total_blocks();
+        let total_blocks = match max_blocks {
+            Some(cap) => {
+                if cap > dev_blocks {
+                    return Err(FsError::InvalidArg("requested max_blocks exceeds device size"));
+                }
+                cap
+            }
+            None => dev_blocks,
+        };
         if total_blocks < 1024 {
             return Err(FsError::InvalidArg("device too small for GRANFS (min 4 MiB)"));
         }

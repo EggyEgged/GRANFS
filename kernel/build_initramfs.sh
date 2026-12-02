@@ -99,7 +99,7 @@ drop_caches() {
 # ==============================================================================
 echo ""
 echo "=== [PHASE 1] In-Kernel GRANFS POSIX, CoW, Snapshot & Remount Verification ==="
-mkfs-granfs /dev/vda --label GRANOLA_KERN --compress off --wal-mb 64 --alloc-groups 16
+mkfs-granfs -f /dev/vda --label GRANOLA_KERN --compress off --wal-mb 64 --alloc-groups 16
 mount -t granfs /dev/vda /mnt/test
 
 # 1. Inline small files, dirs, permissions, hard links, symlinks, rename
@@ -166,7 +166,7 @@ run_bench_suite() {
         echo ">>> [$SUITE] Testing $FS on $DEV ..."
         case "$FS" in
             granfs)
-                mkfs-granfs "$DEV" --compress off --wal-mb 64 --alloc-groups 16 >/dev/null
+                mkfs-granfs -f "$DEV" --compress off --wal-mb 64 --alloc-groups 16 >/dev/null
                 mount -t granfs -o noatime "$DEV" /mnt/test
                 ;;
             ext4)

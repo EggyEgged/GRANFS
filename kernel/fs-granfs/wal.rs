@@ -4,8 +4,8 @@
 //! M4/M5 strict prefix replay, and M6 data=ordered barriers.
 
 use crate::format::{
-    align_up, hw_crc32c, BinReader, NofsGuard, Timestamp, VmallocBuf, BLOCK_SIZE_U64,
-    BLOCK_SIZE_USIZE, MAX_WAL_BLOCKS,
+    align_up, heap_sort_by, hw_crc32c, BinReader, NofsGuard, Timestamp, VmallocBuf,
+    BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, MAX_WAL_BLOCKS,
 };
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -185,6 +185,12 @@ pub enum WalOp<'a> {
         id: u64,
         name: &'a [u8],
     },
+    SetTimes {
+        ino: u64,
+        atime: Timestamp,
+        mtime: Timestamp,
+        ctime: Timestamp,
+    },
 }
 
 struct SliceWriter<'a> {
@@ -280,6 +286,7 @@ impl WalOp<'_> {
                 .ok_or(EINVAL)?,
             WalOp::PunchOrZero { .. } => 1 + 8 * 4 + 12,
             WalOp::CreateSnapshot { name, .. } => 1 + 8 + 4 + name.len(),
+            WalOp::SetTimes { .. } => 1 + 8 + 12 * 3,
         };
         Ok(len)
     }
@@ -465,6 +472,18 @@ impl WalOp<'_> {
                 w.write_u64(id)?;
                 w.write_len_prefixed(name)?;
             }
+            WalOp::SetTimes {
+                ino,
+                atime,
+                mtime,
+                ctime,
+            } => {
+                w.write_u8(17)?;
+                w.write_u64(ino)?;
+                w.write_ts(atime)?;
+                w.write_ts(mtime)?;
+                w.write_ts(ctime)?;
+            }
         }
         Ok(w.pos)
     }
@@ -547,6 +566,9 @@ struct WalState {
     cur_has_extents: bool,
     /// Overflow staging when > `buf_cap` is buffered before flush drains it.
     overflow: KVVec<u8>,
+    /// Atomic batch groups inside `overflow`: `(byte_len, record_count)` so multi-op
+    /// transactions from `append_batch` are never split across two WAL frames.
+    overflow_groups: KVVec<(usize, u32)>,
     overflow_count: u64,
     overflow_base_seq: u64,
     overflow_seal_end: usize,
@@ -665,6 +687,7 @@ impl KernelWal {
                 cur_base_seq: initial_seq + 1,
                 cur_has_extents: false,
                 overflow: KVVec::new(),
+                overflow_groups: KVVec::new(),
                 overflow_count: 0,
                 overflow_base_seq: initial_seq + 1,
                 overflow_seal_end: 0,
@@ -696,7 +719,7 @@ impl KernelWal {
     /// Initialize kernel synchronization primitives in-place AFTER `KernelWal` is pinned.
     pub unsafe fn init_locks(&self) {
         unsafe {
-            bindings::granfs_mutex_init(self.state_lock.get());
+            bindings::granfs_mutex_init_class(self.state_lock.get(), 3);
             bindings::granfs_wq_init(self.commit_wq.get());
             bindings::granfs_wq_init(self.space_wq.get());
         }
@@ -889,7 +912,12 @@ impl KernelWal {
 
             let cur_len = st.overflow.len();
             let new_len = cur_len.checked_add(need).ok_or(ENOMEM)?;
-            st.overflow.resize(new_len, 0, GFP_KERNEL)?;
+            let prev_g = st.overflow_groups.len();
+            st.overflow_groups.push((need, 1), GFP_KERNEL)?;
+            if let Err(e) = st.overflow.resize(new_len, 0, GFP_KERNEL) {
+                st.overflow_groups.truncate(prev_g);
+                return Err(e.into());
+            }
             let slice = st.overflow.as_mut_slice();
             slice[cur_len..cur_len + 4].copy_from_slice(&len_u32.to_le_bytes());
             let _ = op.encode_into(&mut slice[cur_len + 4..new_len])?;
@@ -918,6 +946,10 @@ impl KernelWal {
             any_ext |= op.marks_extent_data();
             total_need = total_need.checked_add(entry_need).ok_or(EINVAL)?;
         }
+        if WAL_FRAME_HEADER_LEN + total_need > self.max_frame_bytes {
+            return Err(ENOSPC);
+        }
+        let gcount = u32::try_from(ops.len()).map_err(|_| EINVAL)?;
 
         let _nofs = NofsGuard::new();
         self.with_state(|st| -> Result<u64> {
@@ -956,7 +988,12 @@ impl KernelWal {
 
             let start_off = st.overflow.len();
             let new_len = start_off.checked_add(total_need).ok_or(ENOMEM)?;
-            st.overflow.resize(new_len, 0, GFP_KERNEL)?;
+            let prev_g = st.overflow_groups.len();
+            st.overflow_groups.push((total_need, gcount), GFP_KERNEL)?;
+            if let Err(e) = st.overflow.resize(new_len, 0, GFP_KERNEL) {
+                st.overflow_groups.truncate(prev_g);
+                return Err(e.into());
+            }
             let mut off = start_off;
             {
                 let slice = st.overflow.as_mut_slice();
@@ -1101,6 +1138,7 @@ impl KernelWal {
         };
         let mut total_consumed = 0usize;
         let mut total_cnt = 0u64;
+        let mut groups_consumed = 0usize;
 
         while total_consumed < ov_limit
             && st.cur_off + WAL_FRAME_HEADER_LEN < self.buf_cap
@@ -1110,12 +1148,13 @@ impl KernelWal {
             let mut end = total_consumed;
             let mut cnt = 0u64;
             let mut has_ext = false;
+            let frame_groups_start = groups_consumed;
             {
                 let ov = st.overflow.as_slice();
-                while end + 4 <= ov_limit {
-                    let rl = u32::from_le_bytes([ov[end], ov[end + 1], ov[end + 2], ov[end + 3]])
-                        as usize;
-                    let next = end.saturating_add(4).saturating_add(rl);
+                let groups = st.overflow_groups.as_slice();
+                while groups_consumed < groups.len() {
+                    let (gbytes, grecs) = groups[groups_consumed];
+                    let next = end.saturating_add(gbytes);
                     if next > ov_limit {
                         break;
                     }
@@ -1123,17 +1162,29 @@ impl KernelWal {
                     if frame_bytes > frame_cap {
                         break;
                     }
-                    if rl > 0 && ov[end + 4] == 7 {
-                        has_ext = true;
+                    let mut rec_off = end;
+                    while rec_off + 4 <= next {
+                        let rl = u32::from_le_bytes([
+                            ov[rec_off],
+                            ov[rec_off + 1],
+                            ov[rec_off + 2],
+                            ov[rec_off + 3],
+                        ]) as usize;
+                        if rl > 0 && rec_off + 4 < next && ov[rec_off + 4] == 7 {
+                            has_ext = true;
+                        }
+                        rec_off = rec_off.saturating_add(4).saturating_add(rl);
                     }
                     end = next;
-                    cnt += 1;
+                    cnt += grecs as u64;
+                    groups_consumed += 1;
                 }
             }
             if cnt == 0 {
                 break;
             }
             if st.active_frames.reserve(1, GFP_KERNEL).is_err() {
+                groups_consumed = frame_groups_start;
                 break;
             }
             let frame_plen = end - total_consumed;
@@ -1168,12 +1219,22 @@ impl KernelWal {
         }
         if rem == 0 {
             st.overflow.clear();
+            st.overflow_groups.clear();
             st.overflow_count = 0;
             st.overflow_base_seq = st.next_seq + 1;
             st.overflow_seal_end = 0;
         } else {
             st.overflow.as_mut_slice().copy_within(total_consumed.., 0);
             st.overflow.truncate(rem);
+            if groups_consumed > 0 {
+                let rem_g = st.overflow_groups.len() - groups_consumed;
+                if rem_g == 0 {
+                    st.overflow_groups.clear();
+                } else {
+                    st.overflow_groups.as_mut_slice().copy_within(groups_consumed.., 0);
+                    st.overflow_groups.truncate(rem_g);
+                }
+            }
             st.overflow_count -= total_cnt;
             st.overflow_base_seq += total_cnt;
         }
@@ -1631,8 +1692,8 @@ impl KernelWal {
                 cands.push(c, GFP_KERNEL)?;
             }
         }
-        // Sort by `(prev_seq, epoch, batch_seq)` for O(log N) binary-search chain lookup.
-        cands.sort_unstable_by(|a, b| {
+        // Sort by `(prev_seq, epoch, batch_seq)` using O(1)-stack heapsort.
+        heap_sort_by(cands.as_mut_slice(), |a, b| {
             a.hdr
                 .prev_seq
                 .cmp(&b.hdr.prev_seq)

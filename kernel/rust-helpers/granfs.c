@@ -14,11 +14,13 @@
 #include <linux/err.h>
 #include <linux/falloc.h>
 #include <linux/fileattr.h>
+#include <linux/fiemap.h>
 #include <linux/fs.h>
 #include <linux/fs_context.h>
 #include <linux/highmem.h>
 #include <linux/iomap.h>
 #include <linux/jiffies.h>
+#include <linux/lockdep_types.h>
 #include <linux/lz4.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
@@ -109,6 +111,16 @@ bool rust_helper_granfs_inode_trylock_shared(struct inode *inode)
 	return inode_trylock_shared(inode) != 0;
 }
 
+void rust_helper_granfs_lock_two_nondirectories(struct inode *inode1, struct inode *inode2)
+{
+	lock_two_nondirectories(inode1, inode2);
+}
+
+void rust_helper_granfs_unlock_two_nondirectories(struct inode *inode1, struct inode *inode2)
+{
+	unlock_two_nondirectories(inode1, inode2);
+}
+
 void rust_helper_granfs_inode_dio_wait(struct inode *inode)
 {
 	inode_dio_wait(inode);
@@ -125,6 +137,11 @@ void rust_helper_granfs_inode_init_owner(struct mnt_idmap *idmap,
 void rust_helper_granfs_inode_init_ts(struct inode *inode)
 {
 	simple_inode_init_ts(inode);
+}
+
+void rust_helper_granfs_inode_touch_ctime(struct inode *inode)
+{
+	inode_set_ctime_current(inode);
 }
 
 void rust_helper_granfs_inode_touch_mtime_ctime(struct inode *inode)
@@ -193,7 +210,7 @@ void rust_helper_granfs_inode_get_ctime(const struct inode *inode, s64 *sec, u32
 void rust_helper_granfs_now_ts(s64 *sec, u32 *nsec)
 {
 	struct timespec64 ts;
-	ktime_get_coarse_real_ts64(&ts);
+	ktime_get_real_ts64(&ts);
 	*sec = ts.tv_sec;
 	*nsec = ts.tv_nsec;
 }
@@ -482,9 +499,24 @@ int rust_helper_granfs_bdev_flush(struct block_device *bdev)
 }
 
 /* ---- Locking helpers (rw_semaphore & spinlock & mutex) ---- */
+static struct lock_class_key granfs_rwsem_keys[4];
+static const char *const granfs_rwsem_names[4] = {
+	"granfs_shard_rwsem",
+	"granfs_quiesce_rwsem",
+	"granfs_snap_rwsem",
+	"granfs_inode_rwsem",
+};
+
 void rust_helper_granfs_rwsem_init(struct rw_semaphore *sem)
 {
 	init_rwsem(sem);
+}
+
+void rust_helper_granfs_rwsem_init_class(struct rw_semaphore *sem, unsigned int cls)
+{
+	unsigned int idx = cls < 4 ? cls : 0;
+
+	__init_rwsem(sem, granfs_rwsem_names[idx], &granfs_rwsem_keys[idx]);
 }
 
 void rust_helper_granfs_rwsem_down_read(struct rw_semaphore *sem)
@@ -522,9 +554,24 @@ void rust_helper_granfs_spin_unlock(spinlock_t *lock)
 	spin_unlock(lock);
 }
 
+static struct lock_class_key granfs_mutex_keys[4];
+static const char *const granfs_mutex_names[4] = {
+	"granfs_ag_mutex",
+	"granfs_reap_mutex",
+	"granfs_sbmeta_mutex",
+	"granfs_wal_mutex",
+};
+
 void rust_helper_granfs_mutex_init(struct mutex *lock)
 {
 	mutex_init(lock);
+}
+
+void rust_helper_granfs_mutex_init_class(struct mutex *lock, unsigned int cls)
+{
+	unsigned int idx = cls < 4 ? cls : 0;
+
+	__mutex_init(lock, granfs_mutex_names[idx], &granfs_mutex_keys[idx]);
 }
 
 void rust_helper_granfs_mutex_lock(struct mutex *lock)
@@ -638,6 +685,18 @@ void rust_helper_granfs_generic_fillattr(struct mnt_idmap *idmap,
 	generic_fillattr(idmap, request_mask, inode, stat);
 }
 
+void rust_helper_granfs_statx_set_fs_flags(struct kstat *stat, u32 fs_flags)
+{
+	stat->attributes_mask |=
+		STATX_ATTR_IMMUTABLE | STATX_ATTR_APPEND | STATX_ATTR_NODUMP;
+	if (fs_flags & FS_IMMUTABLE_FL)
+		stat->attributes |= STATX_ATTR_IMMUTABLE;
+	if (fs_flags & FS_APPEND_FL)
+		stat->attributes |= STATX_ATTR_APPEND;
+	if (fs_flags & FS_NODUMP_FL)
+		stat->attributes |= STATX_ATTR_NODUMP;
+}
+
 int rust_helper_granfs_vfs_remap_file_range_prep(struct file *file_in, loff_t pos_in,
 						 struct file *file_out, loff_t pos_out,
 						 loff_t *len, unsigned int remap_flags)
@@ -711,6 +770,11 @@ unsigned long rust_helper_granfs_totalram_pages(void)
 }
 
 /* ---- Discard (FITRIM / -o discard) & Secure Zero-on-Alloc ---- */
+bool rust_helper_granfs_bdev_discard_supported(struct block_device *bdev)
+{
+	return bdev_max_discard_sectors(bdev) != 0;
+}
+
 int rust_helper_granfs_bdev_discard(struct block_device *bdev, u64 byte_offset, u64 byte_len)
 {
 	if (!bdev_max_discard_sectors(bdev) || byte_len < SECTOR_SIZE)
@@ -1061,6 +1125,7 @@ int rust_helper_granfs_blk_status_to_errno(const struct bio *bio)
 void rust_helper_granfs_bio_crc32c_blocks(struct bio *bio, u32 *out_crcs,
 					  size_t max_blocks, size_t *out_count)
 {
+	static const u8 zero_tail[64] = { 0 };
 	struct bio_vec bv;
 	struct bvec_iter iter;
 	u32 crc = ~0U;
@@ -1087,7 +1152,117 @@ void rust_helper_granfs_bio_crc32c_blocks(struct bio *bio, u32 *out_crcs,
 		if (idx >= max_blocks)
 			break;
 	}
+	if (blk_bytes > 0 && idx < max_blocks) {
+		size_t rem = 4096 - blk_bytes;
+		while (rem > 0) {
+			size_t z = min_t(size_t, rem, sizeof(zero_tail));
+			crc = crc32c(crc, zero_tail, z);
+			rem -= z;
+		}
+		u32 val = crc ^ ~0U;
+		out_crcs[idx++] = val ? val : 1;
+	}
 	*out_count = idx;
+}
+
+void rust_helper_granfs_ioend_phys_info(const struct iomap_ioend *ioend,
+					u64 *phys_block, u64 *blks, u64 *logical_offset)
+{
+	*phys_block = (u64)((ioend->io_bio.bi_iter.bi_sector << SECTOR_SHIFT) >> 12);
+	*blks = DIV_ROUND_UP(ioend->io_size, 4096);
+	*logical_offset = (u64)ioend->io_offset;
+}
+
+void rust_helper_granfs_folio_copy_inline(struct folio *folio, const u8 *data, size_t data_len)
+{
+	size_t fsize = folio_size(folio);
+	size_t copy_n = min(data_len, fsize);
+	void *kaddr = kmap_local_folio(folio, 0);
+
+	if (copy_n > 0)
+		memcpy(kaddr, data, copy_n);
+	if (copy_n < fsize)
+		memset((u8 *)kaddr + copy_n, 0, fsize - copy_n);
+	flush_dcache_folio(folio);
+	kunmap_local(kaddr);
+}
+
+bool rust_helper_granfs_vma_is_shared_write(const struct vm_area_struct *vma)
+{
+	return (vma->vm_flags & VM_SHARED) && (vma->vm_flags & (VM_WRITE | VM_MAYWRITE));
+}
+
+vm_fault_t rust_helper_granfs_filemap_fault(struct vm_fault *vmf)
+{
+	return filemap_fault(vmf);
+}
+
+vm_fault_t rust_helper_granfs_filemap_map_pages(struct vm_fault *vmf, pgoff_t start_pgoff,
+						pgoff_t end_pgoff)
+{
+	return filemap_map_pages(vmf, start_pgoff, end_pgoff);
+}
+
+vm_fault_t rust_helper_granfs_page_mkwrite_iomap(struct vm_fault *vmf,
+						 const struct iomap_ops *ops)
+{
+	struct file *file = vmf->vma->vm_file;
+	struct inode *inode = file_inode(file);
+	vm_fault_t ret;
+
+	sb_start_pagefault(inode->i_sb);
+	file_update_time(file);
+	ret = iomap_page_mkwrite(vmf, ops, NULL);
+	sb_end_pagefault(inode->i_sb);
+	return ret;
+}
+
+int rust_helper_granfs_iomap_fiemap(struct inode *inode, struct fiemap_extent_info *fieinfo,
+				    u64 start, u64 len, const struct iomap_ops *ops)
+{
+	return iomap_fiemap(inode, fieinfo, start, len, ops);
+}
+
+int rust_helper_granfs_fiemap_inline(struct inode *inode, struct fiemap_extent_info *fieinfo,
+				     u64 start, u64 len, u64 size)
+{
+	int ret = fiemap_prep(inode, fieinfo, start, &len, 0);
+	if (ret)
+		return ret;
+	if (size == 0 || start >= size)
+		return 0;
+	return fiemap_fill_next_extent(fieinfo, 0, 0, min(len, size),
+				       FIEMAP_EXTENT_DATA_INLINE | FIEMAP_EXTENT_LAST);
+}
+
+int rust_helper_granfs_inode_newsize_ok(const struct inode *inode, loff_t offset)
+{
+	return inode_newsize_ok(inode, offset);
+}
+
+ssize_t rust_helper_granfs_generic_write_sync(struct kiocb *iocb, ssize_t count)
+{
+	return generic_write_sync(iocb, count);
+}
+
+loff_t rust_helper_granfs_vfs_setpos(struct file *file, loff_t offset, loff_t maxsize)
+{
+	return vfs_setpos(file, offset, maxsize);
+}
+
+bool rust_helper_granfs_folio_test_dirty(const struct folio *folio)
+{
+	return folio_test_dirty(folio);
+}
+
+bool rust_helper_granfs_iomap_dirty_folio(struct address_space *mapping, struct folio *folio)
+{
+	return iomap_dirty_folio(mapping, folio);
+}
+
+void rust_helper_granfs_iomap_invalidate_folio(struct folio *folio, size_t offset, size_t len)
+{
+	iomap_invalidate_folio(folio, offset, len);
 }
 
 void rust_helper_granfs_submit_bio(struct bio *bio)
@@ -1095,7 +1270,70 @@ void rust_helper_granfs_submit_bio(struct bio *bio)
 	submit_bio(bio);
 }
 
+void rust_helper_granfs_statfs_set_fsid(struct kstatfs *buf, const u8 *uuid)
+{
+	buf->f_fsid = uuid_to_fsid((__u8 *)uuid);
+}
+
+void rust_helper_granfs_sb_set_time_limits(struct super_block *sb, s64 tmin, s64 tmax)
+{
+	sb->s_time_min = tmin;
+	sb->s_time_max = tmax;
+}
+
+void rust_helper_granfs_filemap_invalidate_lock(struct address_space *mapping)
+{
+	filemap_invalidate_lock(mapping);
+}
+
+void rust_helper_granfs_filemap_invalidate_unlock(struct address_space *mapping)
+{
+	filemap_invalidate_unlock(mapping);
+}
+
+void rust_helper_granfs_truncate_setsize(struct inode *inode, loff_t newsize)
+{
+	truncate_setsize(inode, newsize);
+}
+
 void rust_helper_granfs_truncate_pagecache_range(struct inode *inode, loff_t lstart, loff_t lend)
 {
 	truncate_pagecache_range(inode, lstart, lend);
+}
+
+int rust_helper_granfs_migrate_folio(struct address_space *mapping, struct folio *dst,
+				     struct folio *src, enum migrate_mode mode)
+{
+	return filemap_migrate_folio(mapping, dst, src, mode);
+}
+
+void rust_helper_granfs_inode_set_dead(struct inode *inode)
+{
+	inode->i_flags |= S_DEAD;
+}
+
+bool rust_helper_granfs_bdev_read_only(struct block_device *bdev)
+{
+	return bdev_read_only(bdev);
+}
+
+bool rust_helper_granfs_inode_is_sync(const struct inode *inode)
+{
+	return IS_SYNC(inode);
+}
+
+int rust_helper_granfs_filemap_write_and_wait(struct address_space *mapping)
+{
+	return filemap_write_and_wait(mapping);
+}
+
+ssize_t rust_helper_granfs_iomap_kvec_write(struct kiocb *iocb, const void *buf, size_t len,
+					    const struct iomap_ops *ops,
+					    const struct iomap_write_ops *wops)
+{
+	struct kvec iov = { .iov_base = (void *)buf, .iov_len = len };
+	struct iov_iter iter;
+
+	iov_iter_kvec(&iter, ITER_SOURCE, &iov, 1, len);
+	return iomap_file_buffered_write(iocb, &iter, ops, wops, NULL);
 }

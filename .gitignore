@@ -12,6 +12,20 @@
 /kernel/fuzz_initramfs.cpio.gz
 /kernel/fuzz_imgs/
 /kernel/*.img
+/kernel/xfstests/rootfs.ext4
+/kernel/xfstests/*.img
+/kernel/xfstests/*.qcow2
+/kernel/xfstests/stage/
+/kernel/xfstests/installer.cpio.gz
+/kernel/xfstests/bzImage.lockdep
+/kernel/xfstests/.config.lockdep
+/kernel/xfstests/build_lockdep/
+/kernel/xfstests/void-rootfs.tar.xz
+/kernel/xfstests/results/
+/kernel/xfstests/run_args.sh
+/kernel/xfstests/provision.env
+/kernel/xfstests/xbps_cache/
+/benches/results/xfstests/
 
 # Kernel & C build artifacts
 *.o
