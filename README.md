@@ -15,10 +15,44 @@ Measured in QEMU/KVM (`8 vCPUs`, `6 GiB RAM`, raw `io_uring` `cache=none` NVMe `
 
 | Baseline Filesystem | NVMe (12 Core Workloads) | NVMe (All 13 incl. Reflink) | RAM (12 Core Workloads) | RAM (All 13 incl. Reflink) |
 |---|---:|---:|---:|---:|
-| **vs `ext4`** | **1.45x (+44.5%)** | **1.78x (+78.1%)** | **1.39x (+38.6%)** | **2.32x (+132.2%)** |
-| **vs `XFS`** | **1.53x (+53.1%)** | **1.24x (+24.1%)** | **1.49x (+49.4%)** | **1.44x (+43.8%)** |
-| **vs `Btrfs`** | **2.21x (+120.9%)** | **1.50x (+49.6%)** | **4.42x (+342.0%)** | **3.81x (+280.8%)** |
-| **vs `F2FS`** | **1.25x (+25.0%)** | **1.48x (+48.3%)** | **1.68x (+68.1%)** | **2.76x (+176.3%)** |
+| **vs `ext4`** | **0.96x (-3.5%)** | **1.56x (+56.4%)** | **0.73x (-27.0%)** | **1.21x (+21.1%)** |
+| **vs `XFS`** | **1.00x (+0.4%)** | **1.13x (+12.8%)** | **0.81x (-18.5%)** | **0.81x (-19.4%)** |
+| **vs `Btrfs`** | **1.50x (+50.3%)** | **1.36x (+36.5%)** | **3.35x (+235.2%)** | **3.11x (+211.3%)** |
+| **vs `F2FS`** | **0.90x (-10.4%)** | **1.45x (+45.2%)** | **0.88x (-11.8%)** | **1.44x (+44.0%)** |
+
+### NVMe (`/dev/vda`)
+| Filesystem | Seq W (MB/s) | Seq R Cold (MB/s) | Rand 4K R (IOPS) | Rand 4K W (IOPS) | Sync 4K (IOPS) | Warm R (MB/s) | Reflink 256M (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **granfs** | 898.2 | 2994.2 | 207628 | 35021 | 588 | 5824.5 | 0.14 |
+| **ext4** | 1030.2 | 3605.6 | 209160 | 37190 | 508 | 9751.4 | 72.22 |
+| **xfs** | 1011.9 | 3506.8 | 205353 | 38052 | 728 | 9933.7 | 0.64 |
+| **btrfs** | 903.0 | 2942.5 | 180540 | 28988 | 381 | 6366.5 | 0.06 |
+| **f2fs** | 932.6 | 3368.4 | 192481 | 35853 | 1117 | 9918.1 | 66.36 |
+
+| Filesystem | 2K Create (ops/s) | Stat (ops/s) | 2K Read (ops/s) | Readdir (ent/s) | Unlink (ops/s) | 256M Write+fsync (MB/s) |
+|---|---:|---:|---:|---:|---:|---:|
+| **granfs** | 184902 | 3725708 | 1153716 | 16876726 | 730725 | 988.5 |
+| **ext4** | 296158 | 4483659 | 1870503 | 5786110 | 591675 | 822.5 |
+| **xfs** | 185393 | 4568288 | 1734299 | 13074527 | 198183 | 808.1 |
+| **btrfs** | 49816 | 4073024 | 1873136 | 9926544 | 49302 | 777.4 |
+| **f2fs** | 268895 | 3771143 | 1516606 | 11284459 | 667792 | 865.7 |
+
+### RAM (`/dev/ram0`)
+| Filesystem | Seq W (MB/s) | Seq R Cold (MB/s) | Rand 4K R (IOPS) | Rand 4K W (IOPS) | Sync 4K (IOPS) | Warm R (MB/s) | Reflink 256M (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **granfs** | 2031.7 | 2909.1 | 2834947 | 119143 | 126809 | 6222.7 | 0.14 |
+| **ext4** | 2064.5 | 3413.3 | 2662229 | 2375732 | 970960 | 9766.0 | 73.84 |
+| **xfs** | 2285.7 | 3324.7 | 2792939 | 2195269 | 997350 | 9518.9 | 0.10 |
+| **btrfs** | 1488.4 | 2245.6 | 573411 | 66040 | 10757 | 7316.0 | 0.18 |
+| **f2fs** | 1718.1 | 3282.1 | 2687870 | 606330 | 535500 | 6669.2 | 72.82 |
+
+| Filesystem | 2K Create (ops/s) | Stat (ops/s) | 2K Read (ops/s) | Readdir (ent/s) | Unlink (ops/s) | 256M Write+fsync (MB/s) |
+|---|---:|---:|---:|---:|---:|---:|
+| **granfs** | 878723 | 4611909 | 1690385 | 14794103 | 660599 | 2174.8 |
+| **ext4** | 207623 | 6557001 | 1954753 | 5832565 | 653095 | 2341.8 |
+| **xfs** | 159017 | 5522313 | 1766220 | 9967784 | 162449 | 2415.8 |
+| **btrfs** | 17222 | 1980626 | 576314 | 9475992 | 34499 | 1783.2 |
+| **f2fs** | 285219 | 4593632 | 1753250 | 11593638 | 597745 | 1987.0 |
 
 ---
 
@@ -28,7 +62,7 @@ Measured in QEMU/KVM (`8 vCPUs`, `6 GiB RAM`, raw `io_uring` `cache=none` NVMe `
 - `crates/granfs-core` — `GRANFS01` format, WAL, CoW allocator/reflinks/snapshots, adaptive LZ4, unified `fsck` (`GCKP` + kernel `GKCP`/`GKC2`/`GWAL`)
 - `crates/granfs-fuse` — Pure-Rust FUSE 7.45 + `FUSE_OVER_IO_URING` daemon
 - `crates/granfs-cli` — `mkfs-granfs`, `mount-granfs`, `fsck-granfs`, `granfs` admin CLI
-- `kernel/fs-granfs` — In-kernel Rust filesystem sources (`granfs.rs`, `inode.rs`, `wal.rs`, `allocator.rs`, `format.rs`)
+- `kernel/fs-granfs` — In-kernel Rust filesystem sources (`granfs.rs`, `inode.rs`, `btree.rs`, `wal.rs`, `allocator.rs`, `format.rs`)
 - `kernel/rust-helpers` & `kernel/patches` — Minimal C helpers and Linux `6.18.65` integration patch
 - `kernel/configs` — Hardened KVM root-boot kernel defconfig (`granfs-kvm.defconfig`)
 - `benches/` — Benchmark runner, `meta-bench` / `root-verify` suite, and CSV results
@@ -77,7 +111,7 @@ make -C kernel/linux-6.18.65 -j"$(nproc)" LLVM=1 bzImage
 
 - **Hardened & KVM-verified**: Tested across hostile image fuzzing (`test_security_fuzz.sh`), native `ro -> fsck-granfs -a -> remount,rw -> remount,ro` KVM root boot (`test_root_boot.sh`), and `fsck-granfs --scrub` bit-rot detection.
 - **Metadata model**: Live inode/directory tables reside in RAM (`default_max_inodes()` clamps between `100,000` and `2,000,000`, overridable via `max_inodes=N`); no on-disk B-tree inode paging yet.
-- **`O_DIRECT` & checksums**: Per-4 KiB hardware CRC32C (`checksum=on`) protects buffered page-cache I/O; `O_DIRECT` overwrites clear stale buffered CRCs and bypass per-4K data hashing.
+- **`O_DIRECT` & checksums**: Under default `checksum=on`, aligned `O_DIRECT` writes use async shared-lock CoW with per-4 KiB hardware CRC32C hashing in bio submission (`granfs_dio_submit_io`) and linearized WAL/extent commit in `granfs_dio_end_io`; sub-4 KiB unaligned `O_DIRECT` writes fall back to CoW buffered read-modify-write so sibling bytes and CRCs stay intact, while buffered page-cache reads and `fsck-granfs --scrub` verify per-4 KiB CRC32C checksums on readback.
 - **Not yet implemented**: Native `fscrypt` (use LUKS2/`dm-crypt` underneath, enabled in `granfs-kvm.defconfig`), quotas, multi-device RAID, online resize, NFS export, or full multi-day upstream `xfstests` runs.
 
 ---

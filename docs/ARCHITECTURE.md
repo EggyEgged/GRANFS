@@ -26,6 +26,18 @@
 - **Adaptive Transparent LZ4 Compression**: Fast 4 KiB prefix entropy probe skips incompressible/random payloads automatically; only stores compressed extents when at least 1 whole 4 KiB physical block is saved.
 - **End-to-End Integrity Checksums**: Hardware SSE4.2 CRC32C (default, >20 GB/s/core) or pure-Rust BLAKE3-64 (`--checksum blake3`) detects silent bit-rot and returns `EIO`.
 
+### 4. In-Kernel Linux `6.18.65` Driver (`kernel/fs-granfs`)
+- **Zero-Copy `iomap` + Async Parallel CoW `O_DIRECT` (`granfs.rs`)**:
+  - Buffered writes reserve delayed blocks (`IOMAP_DELALLOC`) and defer CoW allocation, bio submission, CRC32C computation, extent updates, WAL commits, and `H1` deferred frees to writeback completion (`ioend_wq`).
+  - Under default `checksum=on`, aligned `O_DIRECT` overwrites acquire shared `inode_lock_shared`, allocate CoW blocks using offset-striped AG hints (`gi.ino ^ (blk_start >> 20)`), track per-`kiocb` state in 16-shard `GranfsDioReq` maps (`__iomap_dio_rw(..., 0, req_ptr, 0)`), compute per-4 KiB SSE4.2 CRC32C checksums in `granfs_dio_submit_io` prior to `submit_bio`, and linearize extent splicing + `SetBlockCrcs` WAL staging + `H1` deferred frees in `granfs_dio_end_io` outside `i_rwsem`.
+  - Sub-4 KiB unaligned `O_DIRECT` writes under `checksum=on` fall back to CoW buffered read-modify-write + range writeback/invalidation (`H2`), while buffered page-cache reads (`granfs_read_folio` / `granfs_readahead`) and `fsck-granfs --scrub` verify stored per-4 KiB CRC32C checksums on readback.
+- **Fallible $O(\log N)$ Extent & Allocator Metadata (`btree.rs`, `inode.rs`, `allocator.rs`)**:
+  - Inode extent maps use an in-kernel fallible `ExtentBTree` (`GFP_NOFS`-guarded via `NofsGuard`) with pre-reserved `NodePool` buffers inside `splice_range_collect`.
+  - Allocation groups store free extents (`free_by_offset`, `free_by_len`) and shared refcount runs (`ref_runs`) in `kernel::rbtree::RBTree` with `RBTreeNodeReservation` and 2-pass `try_lock` AG selection.
+- **Multi-Frame `GWAL` Batching & `GKC2` Checkpoints (`wal.rs`, `granfs.c`)**:
+  - Stages up to `8 MiB` of 64-byte `GWAL` records (`4 MiB` auto-flush threshold) across up to `1 MiB` frames submitted under a single `blk_start_plug` batch (`granfs_bdev_write_segs`), using `AddExtent`-tracked data barriers (`M6`), lock-free durability/span atomics, and dual-slot LZ4-compressed `GKC2` CoW checkpoints.
+- **Post-Hardening v2 KVM Benchmarks (`checksum=on`)**: Raw CSVs are recorded in [benches/results/kernel_nvme.csv](../benches/results/kernel_nvme.csv) and [benches/results/kernel_ram.csv](../benches/results/kernel_ram.csv) (`35,021` IOPS NVMe / `119,143` IOPS RAM `Rand 4K W`; `184,902` ops/s NVMe / `878,723` ops/s RAM `2K Create`; `1.56x` NVMe and `1.21x` RAM 13-workload geomean vs `ext4`).
+
 ## Quick Start
 
 ```bash
