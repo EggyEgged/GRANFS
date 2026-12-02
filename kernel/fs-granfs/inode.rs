@@ -2,10 +2,11 @@
 //! In-kernel GRANFS inode metadata: inline small files (<= 3.5 KiB), L1-cache contiguous
 //! extent list, FastDir, xattrs, and CoW snapshots.
 
+use crate::btree::{ExtentBTree, ExtentBTreeIter, NodePool};
 use crate::format::{
-    kvec_insert, nonzero_crc, validate_name, BinReader, BinWriter, NofsGuard, Timestamp,
-    BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, INLINE_MAX_SIZE, MAX_EXTENTS_PER_INODE, MAX_NAME_LEN,
-    MAX_SYMLINK_LEN, MAX_XATTRS_PER_INODE, MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN,
+    nonzero_crc, validate_name, BinReader, BinWriter, NofsGuard, Timestamp, BLOCK_SIZE_U64,
+    BLOCK_SIZE_USIZE, INLINE_MAX_SIZE, MAX_EXTENTS_PER_INODE, MAX_NAME_LEN, MAX_SYMLINK_LEN,
+    MAX_XATTRS_PER_INODE, MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN,
 };
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -40,62 +41,114 @@ impl Extent {
     }
 }
 
-/// Contiguous sorted extent table with O(log N) binary search and automatic contiguous merging!
+/// O(log N) B-tree extent table with automatic contiguous merging and O(1) block count.
 pub struct ExtentList {
-    pub items: KVec<Extent>,
+    tree: ExtentBTree,
 }
 
 impl ExtentList {
     pub fn new() -> Self {
-        Self { items: KVec::new() }
+        Self {
+            tree: ExtentBTree::new(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.tree.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tree.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.tree.clear();
+    }
+
+    #[inline]
+    pub fn iter(&self) -> ExtentBTreeIter<'_> {
+        self.tree.iter()
+    }
+
+    #[inline]
+    pub fn push_ordered(&mut self, ext: Extent) -> Result {
+        let _ = self.tree.insert(ext)?;
+        Ok(())
     }
 
     pub fn clone_list(&self) -> Result<Self> {
-        let mut items = KVec::with_capacity(self.items.len(), GFP_KERNEL)?;
-        for &e in self.items.iter() {
-            items.push(e, GFP_KERNEL)?;
-        }
-        Ok(Self { items })
+        Ok(Self {
+            tree: self.tree.clone_tree()?,
+        })
     }
 
-    /// Find extent covering `pos`, or the next extent starting after `pos`.
+    /// Find extent covering `pos`.
     #[inline]
     pub fn find_covering(&self, pos: u64) -> Option<(usize, Extent)> {
-        let idx = match self
-            .items
-            .binary_search_by_key(&pos, |e| e.logical_offset)
-        {
-            Ok(i) => i,
-            Err(0) => return None,
-            Err(i) => i - 1,
-        };
-        let ext = self.items[idx];
+        let ext = self.tree.find_le(pos)?;
         if pos >= ext.logical_offset && pos < ext.logical_offset + ext.logical_len {
-            Some((idx, ext))
+            Some((0, ext))
         } else {
             None
         }
     }
 
-    /// Return the logical offset of the next extent starting strictly after `pos` (for hole lengths & SEEK_DATA).
+    /// Return the next extent starting at or after `pos` (for hole lengths & SEEK_DATA).
     #[inline]
     pub fn next_extent_after(&self, pos: u64) -> Option<Extent> {
-        let idx = match self
-            .items
-            .binary_search_by_key(&pos, |e| e.logical_offset)
-        {
-            Ok(i) => i,
-            Err(i) => i,
-        };
-        self.items.get(idx).copied()
+        self.tree.find_ge(pos)
     }
 
+    #[inline]
     pub fn total_phys_blocks(&self) -> u64 {
-        let mut sum = 0u64;
-        for e in self.items.iter() {
-            sum += e.phys_blocks;
+        self.tree.total_phys_blocks()
+    }
+
+    fn count_overlapping(&self, range_start: u64, range_end: u64) -> usize {
+        if range_start >= range_end {
+            return 0;
         }
-        sum
+        let mut cnt = 0usize;
+        let mut cur = range_start;
+        if let Some(ext) = self.tree.find_le(range_start) {
+            let ext_e = ext.logical_offset + ext.logical_len;
+            if ext_e > range_start && ext.logical_offset < range_end {
+                cnt += 1;
+                cur = ext_e;
+            }
+        }
+        while cur < range_end {
+            let Some(ext) = self.tree.find_ge(cur) else {
+                break;
+            };
+            if ext.logical_offset >= range_end {
+                break;
+            }
+            cnt += 1;
+            cur = ext.logical_offset + ext.logical_len;
+        }
+        cnt
+    }
+
+    fn next_overlapping(&self, range_start: u64, range_end: u64) -> Option<Extent> {
+        if range_start >= range_end {
+            return None;
+        }
+        if let Some(ext) = self.tree.find_le(range_start) {
+            let ext_e = ext.logical_offset + ext.logical_len;
+            if ext_e > range_start && ext.logical_offset < range_end {
+                return Some(ext);
+            }
+        }
+        let ext = self.tree.find_ge(range_start)?;
+        if ext.logical_offset < range_end {
+            Some(ext)
+        } else {
+            None
+        }
     }
 
     /// Splice `[range_start .. range_end)` out of the list (collecting overwritten `(phys_block, count)`
@@ -108,28 +161,19 @@ impl ExtentList {
         mut freed_out: Option<&mut KVec<(u64, u64)>>,
     ) -> Result {
         let _nofs = NofsGuard::new();
-        // Pre-reserve up to 3 extra slots (left/right splits + new_ext) so ENOMEM cannot happen mid-splice.
-        self.items.reserve(3, GFP_KERNEL)?;
+        // Pre-reserve freed_out & B-tree NodePool BEFORE mutating so ENOMEM cannot happen mid-splice.
+        if let Some(ref mut out) = freed_out {
+            let overlaps = self.count_overlapping(range_start, range_end);
+            if overlaps > 0 {
+                out.reserve(overlaps, GFP_KERNEL)?;
+            }
+        }
+        let mut pool = NodePool::new();
+        pool.reserve(self.tree.height().saturating_add(2).saturating_mul(3))?;
 
-        let mut idx = match self
-            .items
-            .binary_search_by_key(&range_start, |e| e.logical_offset)
-        {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
-
-        while idx < self.items.len() {
-            let ext = self.items[idx];
+        while let Some(ext) = self.next_overlapping(range_start, range_end) {
             let ext_s = ext.logical_offset;
             let ext_e = ext_s + ext.logical_len;
-            if ext_s >= range_end {
-                break;
-            }
-            if ext_e <= range_start {
-                idx += 1;
-                continue;
-            }
 
             let ov_s = range_start.max(ext_s);
             let ov_e = range_end.min(ext_e);
@@ -144,24 +188,21 @@ impl ExtentList {
                 }
             }
 
-            let _ = self.items.remove(idx);
+            let _ = self.tree.remove(ext_s);
 
             if range_start > ext_s {
                 let left_len = range_start - ext_s;
                 let left_blks = left_len / BLOCK_SIZE_U64;
                 if left_blks > 0 {
-                    kvec_insert(
-                        &mut self.items,
-                        idx,
+                    self.insert_merged_with_pool(
                         Extent {
                             logical_offset: ext_s,
                             logical_len: left_blks * BLOCK_SIZE_U64,
                             phys_block: ext.phys_block,
                             phys_blocks: left_blks,
                         },
-                        GFP_KERNEL,
+                        &mut pool,
                     )?;
-                    idx += 1;
                 }
             }
 
@@ -169,24 +210,21 @@ impl ExtentList {
                 let skip_blks = (range_end - ext_s) / BLOCK_SIZE_U64;
                 let right_blks = ext.phys_blocks.saturating_sub(skip_blks);
                 if right_blks > 0 {
-                    kvec_insert(
-                        &mut self.items,
-                        idx,
+                    self.insert_merged_with_pool(
                         Extent {
                             logical_offset: range_end,
                             logical_len: right_blks * BLOCK_SIZE_U64,
                             phys_block: ext.phys_block + skip_blks,
                             phys_blocks: right_blks,
                         },
-                        GFP_KERNEL,
+                        &mut pool,
                     )?;
-                    idx += 1;
                 }
             }
         }
 
         if let Some(ext) = new_ext {
-            self.insert_merged(ext)?;
+            self.insert_merged_with_pool(ext, &mut pool)?;
         }
         Ok(())
     }
@@ -202,51 +240,63 @@ impl ExtentList {
     }
 
     pub fn insert_merged(&mut self, ext: Extent) -> Result {
-        let pos = self
-            .items
-            .binary_search_by_key(&ext.logical_offset, |e| e.logical_offset)
-            .unwrap_or_else(|p| p);
+        let _nofs = NofsGuard::new();
+        let mut pool = NodePool::new();
+        pool.reserve(self.tree.height().saturating_add(2))?;
+        self.insert_merged_with_pool(ext, &mut pool)
+    }
 
-        // Merge with left neighbor if logically AND physically contiguous!
-        if pos > 0 {
-            let prev = &mut self.items[pos - 1];
-            if prev.logical_offset + prev.logical_len == ext.logical_offset
+    fn insert_merged_with_pool(&mut self, ext: Extent, pool: &mut NodePool) -> Result {
+        if let Some(prev) = self.tree.find_le(ext.logical_offset) {
+            if prev.logical_offset < ext.logical_offset
+                && prev.logical_offset + prev.logical_len == ext.logical_offset
                 && prev.phys_block + prev.phys_blocks == ext.phys_block
             {
-                prev.logical_len += ext.logical_len;
-                prev.phys_blocks += ext.phys_blocks;
-                // Also merge with right neighbor!
-                if pos < self.items.len() {
-                    let next = self.items[pos];
-                    if self.items[pos - 1].logical_offset + self.items[pos - 1].logical_len
-                        == next.logical_offset
-                        && self.items[pos - 1].phys_block + self.items[pos - 1].phys_blocks
-                            == next.phys_block
-                    {
-                        self.items[pos - 1].logical_len += next.logical_len;
-                        self.items[pos - 1].phys_blocks += next.phys_blocks;
-                        let _ = self.items.remove(pos);
+                let prev_off = prev.logical_offset;
+                if let Some(prev_mut) = self.tree.get_mut(prev_off) {
+                    prev_mut.logical_len += ext.logical_len;
+                    prev_mut.phys_blocks += ext.phys_blocks;
+                }
+                self.tree.adjust_total_blocks(ext.phys_blocks, 0);
+
+                if let Some(next) = self.tree.find_gt(prev_off) {
+                    let merged_end = prev.logical_offset + prev.logical_len + ext.logical_len;
+                    let merged_phys_end = prev.phys_block + prev.phys_blocks + ext.phys_blocks;
+                    if merged_end == next.logical_offset && merged_phys_end == next.phys_block {
+                        let next_off = next.logical_offset;
+                        if let Some(removed_next) = self.tree.remove(next_off) {
+                            if let Some(prev_mut) = self.tree.get_mut(prev_off) {
+                                prev_mut.logical_len += removed_next.logical_len;
+                                prev_mut.phys_blocks += removed_next.phys_blocks;
+                            }
+                            self.tree.adjust_total_blocks(removed_next.phys_blocks, 0);
+                        }
                     }
                 }
                 return Ok(());
             }
         }
 
-        // Merge with right neighbor if logically AND physically contiguous!
-        if pos < self.items.len() {
-            let next = &mut self.items[pos];
+        if let Some(next) = self.tree.find_gt(ext.logical_offset) {
             if ext.logical_offset + ext.logical_len == next.logical_offset
                 && ext.phys_block + ext.phys_blocks == next.phys_block
             {
-                next.logical_offset = ext.logical_offset;
-                next.logical_len += ext.logical_len;
-                next.phys_block = ext.phys_block;
-                next.phys_blocks += ext.phys_blocks;
-                return Ok(());
+                let next_off = next.logical_offset;
+                if let Some(removed_next) = self.tree.remove(next_off) {
+                    let merged = Extent {
+                        logical_offset: ext.logical_offset,
+                        logical_len: ext.logical_len + removed_next.logical_len,
+                        phys_block: ext.phys_block,
+                        phys_blocks: ext.phys_blocks + removed_next.phys_blocks,
+                    };
+                    let _ = self.tree.insert_with_pool(merged, pool)?;
+                    return Ok(());
+                }
             }
         }
 
-        kvec_insert(&mut self.items, pos, ext, GFP_KERNEL)
+        let _ = self.tree.insert_with_pool(ext, pool)?;
+        Ok(())
     }
 }
 
@@ -558,9 +608,6 @@ pub struct GranfsInode {
     pub has_shared_extents: AtomicBool,
     lock: UnsafeCell<bindings::rw_semaphore>,
     meta: UnsafeCell<InodeMeta>,
-    /// Protected by VFS exclusive `inode_lock` during synchronous CoW `O_DIRECT` writes.
-    pub pending_dio_exts: UnsafeCell<KVec<PendingDioExtent>>,
-    pub pending_dio_crcs: UnsafeCell<KVec<(u64, u32)>>,
 }
 
 unsafe impl Send for GranfsInode {}
@@ -607,8 +654,6 @@ impl GranfsInode {
                     symlink: KVec::new(),
                     xattrs: KVec::new(),
                 }),
-                pending_dio_exts: UnsafeCell::new(KVec::new()),
-                pending_dio_crcs: UnsafeCell::new(KVec::new()),
             },
             GFP_KERNEL,
         )?;
@@ -670,8 +715,8 @@ impl GranfsInode {
             m.ctime.encode(w)?;
             w.write_u8(u8::from(m.is_inline))?;
             w.write_len_prefixed(m.inline_data.as_slice())?;
-            w.write_u32(m.extents.items.len() as u32)?;
-            for ext in m.extents.items.iter() {
+            w.write_u32(m.extents.len() as u32)?;
+            for ext in m.extents.iter() {
                 ext.encode(w)?;
             }
             w.write_u32(m.block_crcs.len() as u32)?;
@@ -735,7 +780,7 @@ impl GranfsInode {
                 return Err(EINVAL);
             }
             prev_end = ext.logical_offset + ext.logical_len;
-            extents.items.push(ext, GFP_KERNEL)?;
+            extents.push_ordered(ext)?;
         }
         let mut block_crcs = KVec::new();
         if is_v2 {
@@ -859,8 +904,8 @@ impl Snapshot {
             w.write_u64(e.size)?;
             w.write_u8(u8::from(e.is_inline))?;
             w.write_len_prefixed(e.inline_data.as_slice())?;
-            w.write_u32(e.extents.items.len() as u32)?;
-            for ext in e.extents.items.iter() {
+            w.write_u32(e.extents.len() as u32)?;
+            for ext in e.extents.iter() {
                 ext.encode(w)?;
             }
             w.write_u32(e.dir.count as u32)?;
@@ -922,7 +967,7 @@ impl Snapshot {
                     return Err(EINVAL);
                 }
                 prev_end = ext.logical_offset + ext.logical_len;
-                extents.items.push(ext, GFP_KERNEL)?;
+                extents.push_ordered(ext)?;
             }
             let dir_n = r.read_u32()? as usize;
             if dir_n.saturating_mul(13) > r.remaining() {

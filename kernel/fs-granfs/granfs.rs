@@ -12,6 +12,7 @@
 #![allow(dead_code, unreachable_pub, clippy::missing_safety_doc)]
 
 mod allocator;
+mod btree;
 mod format;
 mod inode;
 mod wal;
@@ -58,6 +59,7 @@ module! {
 }
 
 const INODE_SHARDS: usize = 64;
+const DIO_INFLIGHT_SHARDS: usize = 16;
 const KERNEL_CKPT_MAGIC_V1: [u8; 4] = *b"GKCP";
 const KERNEL_CKPT_MAGIC_V2: [u8; 4] = *b"GKC2";
 const KERNEL_CKPT_HDR_LEN: usize = 32;
@@ -200,6 +202,159 @@ impl InodeShard {
     }
 }
 
+/// Per-`kiocb` CoW DIO descriptor (zero secondary heap alloc for <= 64 KiB aligned DIO).
+struct GranfsDioReq {
+    is_shared_lock: bool,
+    crc_failed: bool,
+    ext_inline: [PendingDioExtent; 2],
+    ext_inline_len: usize,
+    ext_overflow: KVec<PendingDioExtent>,
+    crc_inline: [(u64, u32); 16],
+    crc_inline_len: usize,
+    crc_overflow: KVec<(u64, u32)>,
+}
+
+impl GranfsDioReq {
+    fn new(is_shared_lock: bool) -> Result<KBox<Self>> {
+        let _nofs = NofsGuard::new();
+        const ZERO_PEND: PendingDioExtent = PendingDioExtent {
+            logical_offset: 0,
+            logical_len: 0,
+            phys_block: 0,
+            phys_blocks: 0,
+        };
+        Ok(KBox::new(
+            Self {
+                is_shared_lock,
+                crc_failed: false,
+                ext_inline: [ZERO_PEND; 2],
+                ext_inline_len: 0,
+                ext_overflow: KVec::new(),
+                crc_inline: [(0, 0); 16],
+                crc_inline_len: 0,
+                crc_overflow: KVec::new(),
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    #[inline]
+    fn push_ext(&mut self, ext: PendingDioExtent) -> Result {
+        if self.ext_inline_len < self.ext_inline.len() {
+            self.ext_inline[self.ext_inline_len] = ext;
+            self.ext_inline_len += 1;
+            Ok(())
+        } else {
+            let _nofs = NofsGuard::new();
+            self.ext_overflow.push(ext, GFP_KERNEL).map_err(Into::into)
+        }
+    }
+
+    #[inline]
+    fn push_crc(&mut self, off: u64, crc: u32) -> Result {
+        if self.crc_inline_len < self.crc_inline.len() {
+            self.crc_inline[self.crc_inline_len] = (off, crc);
+            self.crc_inline_len += 1;
+            Ok(())
+        } else {
+            let _nofs = NofsGuard::new();
+            self.crc_overflow
+                .push((off, crc), GFP_KERNEL)
+                .map_err(Into::into)
+        }
+    }
+
+    #[inline]
+    fn ext_len(&self) -> usize {
+        self.ext_inline_len + self.ext_overflow.len()
+    }
+
+    #[inline]
+    fn ext_at(&self, idx: usize) -> Option<PendingDioExtent> {
+        if idx < self.ext_inline_len {
+            Some(self.ext_inline[idx])
+        } else {
+            self.ext_overflow.get(idx - self.ext_inline_len).copied()
+        }
+    }
+
+    #[inline]
+    fn crc_len(&self) -> usize {
+        self.crc_inline_len + self.crc_overflow.len()
+    }
+
+    #[inline]
+    fn crc_at(&self, idx: usize) -> Option<(u64, u32)> {
+        if idx < self.crc_inline_len {
+            Some(self.crc_inline[idx])
+        } else {
+            self.crc_overflow.get(idx - self.crc_inline_len).copied()
+        }
+    }
+}
+
+struct DioInflightShard {
+    lock: UnsafeCell<bindings::spinlock_t>,
+    entries: UnsafeCell<KVec<(usize, *mut GranfsDioReq)>>,
+}
+
+unsafe impl Send for DioInflightShard {}
+unsafe impl Sync for DioInflightShard {}
+
+impl DioInflightShard {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            lock: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+            entries: UnsafeCell::new(KVec::with_capacity(16, GFP_KERNEL)?),
+        })
+    }
+
+    unsafe fn init_lock(&self) {
+        // SAFETY: `self.lock` is pinned in `GranfsSb` before any concurrent access.
+        unsafe { bindings::granfs_spin_init(self.lock.get()) };
+    }
+
+    fn insert(&self, key: usize, ptr: *mut GranfsDioReq) -> Result {
+        // SAFETY: `self.lock` guards `self.entries`; `GFP_ATOMIC` never sleeps under spinlock.
+        unsafe {
+            bindings::granfs_spin_lock(self.lock.get());
+            let vec = &mut *self.entries.get();
+            let r = vec.push((key, ptr), GFP_ATOMIC);
+            bindings::granfs_spin_unlock(self.lock.get());
+            r.map_err(Into::into)
+        }
+    }
+
+    fn take(&self, key: usize) -> Option<KBox<GranfsDioReq>> {
+        // SAFETY: `self.lock` guards `self.entries`; each pointer was produced by `KBox::into_raw`
+        // and is removed at most once.
+        unsafe {
+            bindings::granfs_spin_lock(self.lock.get());
+            let vec = &mut *self.entries.get();
+            let mut found: *mut GranfsDioReq = ptr::null_mut();
+            let mut i = 0usize;
+            while i < vec.len() {
+                if vec[i].0 == key {
+                    found = vec[i].1;
+                    let last = vec.len() - 1;
+                    if i != last {
+                        vec[i] = vec[last];
+                    }
+                    let _ = vec.pop();
+                    break;
+                }
+                i += 1;
+            }
+            bindings::granfs_spin_unlock(self.lock.get());
+            if found.is_null() {
+                None
+            } else {
+                Some(KBox::from_raw(found))
+            }
+        }
+    }
+}
+
 /// Per-mount GRANFS superblock runtime state (`sb->s_fs_info`).
 /// `#[repr(C)]` with `ckpt_work` at offset 0 so `work_struct *` converts directly to `*const GranfsSb`.
 #[repr(C)]
@@ -212,6 +367,7 @@ struct GranfsSb {
     ioend_wq: *mut bindings::workqueue_struct,
     sb_disk: UnsafeCell<Superblock>,
     shards: KVec<InodeShard>,
+    dio_inflight: KVec<DioInflightShard>,
     allocator: ExtentAllocator,
     wal: KernelWal,
     snap_lock: UnsafeCell<bindings::rw_semaphore>,
@@ -222,6 +378,7 @@ struct GranfsSb {
     checkpoints: AtomicU64,
     cp_latch: AtomicI32,
     cp_last_attempt_jiffies: AtomicU64,
+    last_ckpt_jiffies: AtomicU64,
     // Security, integrity, and resource-governance mount state:
     discard_enabled: AtomicBool,
     checksum_enabled: AtomicBool,
@@ -250,8 +407,13 @@ unsafe extern "C" fn granfs_ckpt_work_fn(work: *mut bindings::work_struct) {
         return;
     }
     if !unsafe { bindings::granfs_sb_rdonly(gsb.sb_ptr) } && gsb.wal.has_dirty_wal() {
-        let _ = gsb.wal.flush_all(true);
-        let _ = gsb.write_checkpoint();
+        let now_j = unsafe { bindings::granfs_jiffies() } as u64;
+        let last_j = gsb.last_ckpt_jiffies.load(Ordering::Acquire);
+        let interval = unsafe { bindings::granfs_msecs_to_jiffies(BG_CKPT_INTERVAL_MS) } as u64;
+        let time_due = unsafe {
+            bindings::granfs_time_after_eq(now_j as c_ulong, last_j.wrapping_add(interval) as c_ulong)
+        };
+        let _ = gsb.write_checkpoint_if_needed(time_due);
     }
     if !gsb.unmounting.load(Ordering::Acquire) {
         unsafe {
@@ -261,6 +423,21 @@ unsafe extern "C" fn granfs_ckpt_work_fn(work: *mut bindings::work_struct) {
 }
 
 impl GranfsSb {
+    #[inline]
+    fn dio_shard_idx(iocb_key: usize) -> usize {
+        ((iocb_key >> 6) ^ (iocb_key >> 13)) & (DIO_INFLIGHT_SHARDS - 1)
+    }
+
+    #[inline]
+    fn insert_dio_req(&self, iocb_key: usize, req: *mut GranfsDioReq) -> Result {
+        self.dio_inflight[Self::dio_shard_idx(iocb_key)].insert(iocb_key, req)
+    }
+
+    #[inline]
+    fn take_dio_req(&self, iocb_key: usize) -> Option<KBox<GranfsDioReq>> {
+        self.dio_inflight[Self::dio_shard_idx(iocb_key)].take(iocb_key)
+    }
+
     #[inline]
     fn shard_idx(ino: u64) -> usize {
         ((ino.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize & (INODE_SHARDS - 1)
@@ -354,7 +531,7 @@ impl GranfsSb {
                                 .fetch_sub(m.inline_data.len() as u64, Ordering::Relaxed);
                             m.inline_data.clear();
                         }
-                        for ext in m.extents.items.iter() {
+                        for ext in m.extents.iter() {
                             if let Err(e) = self.allocator.dec_ref_deferred(
                                 ext.phys_block,
                                 ext.phys_blocks,
@@ -363,7 +540,7 @@ impl GranfsSb {
                                 res = Err(e);
                             }
                         }
-                        m.extents.items.clear();
+                        m.extents.clear();
                         m.block_crcs.clear();
                     });
                 }
@@ -403,24 +580,28 @@ impl GranfsSb {
 
     /// Release `checkpoint_quiesce` read guard BEFORE auto-flushing WAL or running checkpoints
     /// so writers waiting on ring space (C2) can never deadlock a pending checkpoint!
+    #[inline]
     fn finish_mutation(&self, q: QuiesceReadGuard<'_>) -> Result {
         drop(q);
+        self.post_mutation_flush()
+    }
+
+    fn post_mutation_flush(&self) -> Result {
         let mut flushed = self.wal.auto_flush();
         for _ in 0..8 {
-            if flushed != Err(ENOSPC) || self.write_checkpoint().is_err() {
+            if flushed != Err(ENOSPC) || self.write_checkpoint_if_needed(false).is_err() {
                 break;
             }
             flushed = self.wal.auto_flush();
         }
         if self.wal.needs_urgent_checkpoint() {
-            let _ = self.wal.flush_all(true);
-            let _ = self.write_checkpoint();
+            let _ = self.write_checkpoint_if_needed(false);
         } else if self.wal.should_checkpoint() && !self.unmounting.load(Ordering::Relaxed) {
             unsafe {
                 bindings::granfs_schedule_delayed_work(self.ckpt_work.get(), 0);
             }
         }
-        if flushed.is_ok() {
+        if flushed.is_ok() && self.allocator.deferred_blocks() > 0 {
             self.reap_deferred(self.wal.durable_seq());
         }
         flushed
@@ -431,18 +612,20 @@ impl GranfsSb {
     fn maybe_checkpoint_backpressure(&self) {
         let mut flushed = self.wal.auto_flush();
         for _ in 0..8 {
-            if flushed != Err(ENOSPC) || self.write_checkpoint().is_err() {
+            if flushed != Err(ENOSPC) || self.write_checkpoint_if_needed(false).is_err() {
                 break;
             }
             flushed = self.wal.auto_flush();
         }
         if self.wal.needs_urgent_checkpoint() {
-            let _ = self.wal.flush_all(true);
-            let _ = self.write_checkpoint();
+            let _ = self.write_checkpoint_if_needed(false);
         } else if self.wal.should_checkpoint() && !self.unmounting.load(Ordering::Relaxed) {
             unsafe {
                 bindings::granfs_schedule_delayed_work(self.ckpt_work.get(), 0);
             }
+        }
+        if flushed.is_ok() && self.allocator.deferred_blocks() > 0 {
+            self.reap_deferred(self.wal.durable_seq());
         }
     }
 
@@ -462,9 +645,21 @@ impl GranfsSb {
         self.next_ino.fetch_add(1, Ordering::Relaxed)
     }
 
+    #[inline]
     fn write_checkpoint(&self) -> Result {
+        self.write_checkpoint_if_needed(true)
+    }
+
+    fn write_checkpoint_if_needed(&self, force: bool) -> Result {
         unsafe { bindings::granfs_mutex_lock(self.sb_meta_lock.get()) };
-        let res = self.write_checkpoint_locked();
+        let res = if !force
+            && !self.wal.should_checkpoint()
+            && self.cp_latch.load(Ordering::Acquire) == 0
+        {
+            Ok(())
+        } else {
+            self.write_checkpoint_locked()
+        };
         unsafe { bindings::granfs_mutex_unlock(self.sb_meta_lock.get()) };
         match res {
             Ok(()) => {
@@ -480,9 +675,13 @@ impl GranfsSb {
     }
 
     fn write_checkpoint_locked(&self) -> Result {
+        if self.wal.has_pending_to_flush() {
+            let _ = self.wal.flush_all(false);
+        }
         self.wal.set_checkpoint_phase(CKPT_PENDING);
         unsafe { bindings::granfs_rwsem_down_write(self.checkpoint_quiesce.get()) };
         let cap_res = (|| -> Result<(u64, u64, BinWriter)> {
+            self.wal.seal_checkpoint_frame()?;
             let wal_seq = self.wal.current_seq();
             let next_ino = self.next_ino.load(Ordering::Relaxed);
 
@@ -554,6 +753,7 @@ impl GranfsSb {
 
         self.wal.set_checkpoint_phase(CKPT_PERSISTING);
         let persist_res = (|| -> Result {
+            self.wal.ensure_data_barrier()?;
             let raw = w.as_slice();
             let sb = unsafe { &mut *self.sb_disk.get() };
             let max_comp =
@@ -649,13 +849,14 @@ impl GranfsSb {
 
         self.wal.mark_checkpointed(wal_seq);
         self.reap_deferred(wal_seq);
+        self.last_ckpt_jiffies.store(unsafe { bindings::granfs_jiffies() } as u64, Ordering::Release);
         self.checkpoints.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     fn rollback_snapshot_entries(&self, entries: &[SnapEntry]) {
         for prev in entries {
-            for ext in prev.extents.items.iter() {
+            for ext in prev.extents.iter() {
                 let _ = self.allocator.dec_ref(ext.phys_block, ext.phys_blocks);
             }
         }
@@ -673,9 +874,9 @@ impl GranfsSb {
                         inline_data.extend_from_slice(m.inline_data.as_slice(), GFP_KERNEL)?;
                         let extents = m.extents.clone_list()?;
                         let mut inc_done = 0usize;
-                        for (idx, ext) in extents.items.iter().enumerate() {
+                        for (idx, ext) in extents.iter().enumerate() {
                             if let Err(e) = self.allocator.inc_ref(ext.phys_block, ext.phys_blocks) {
-                                for prev_ext in extents.items[..inc_done].iter() {
+                                for prev_ext in extents.iter().take(inc_done) {
                                     let _ = self
                                         .allocator
                                         .dec_ref(prev_ext.phys_block, prev_ext.phys_blocks);
@@ -684,13 +885,13 @@ impl GranfsSb {
                             }
                             inc_done = idx + 1;
                         }
-                        if !extents.items.is_empty() {
+                        if !extents.is_empty() {
                             (*p).has_shared_extents.store(true, Ordering::Release);
                         }
                         let dir = match m.dir.clone_dir() {
                             Ok(d) => d,
                             Err(e) => {
-                                for ext in extents.items.iter() {
+                                for ext in extents.iter() {
                                     let _ = self.allocator.dec_ref(ext.phys_block, ext.phys_blocks);
                                 }
                                 return Err(e);
@@ -699,14 +900,14 @@ impl GranfsSb {
                         let mut symlink = match KVec::with_capacity(m.symlink.len(), GFP_KERNEL) {
                             Ok(s) => s,
                             Err(_) => {
-                                for ext in extents.items.iter() {
+                                for ext in extents.iter() {
                                     let _ = self.allocator.dec_ref(ext.phys_block, ext.phys_blocks);
                                 }
                                 return Err(ENOMEM);
                             }
                         };
                         if symlink.extend_from_slice(m.symlink.as_slice(), GFP_KERNEL).is_err() {
-                            for ext in extents.items.iter() {
+                            for ext in extents.iter() {
                                 let _ = self.allocator.dec_ref(ext.phys_block, ext.phys_blocks);
                             }
                             return Err(ENOMEM);
@@ -815,6 +1016,18 @@ impl Drop for GranfsSb {
                 bindings::granfs_destroy_wq(self.ioend_wq);
             }
             self.ioend_wq = ptr::null_mut();
+        }
+        for shard in self.dio_inflight.iter() {
+            unsafe {
+                bindings::granfs_spin_lock(shard.lock.get());
+                let vec = &mut *shard.entries.get();
+                while let Some((_, p)) = vec.pop() {
+                    if !p.is_null() {
+                        drop(KBox::from_raw(p));
+                    }
+                }
+                bindings::granfs_spin_unlock(shard.lock.get());
+            }
         }
         for shard in self.shards.iter() {
             unsafe {
@@ -1131,7 +1344,7 @@ unsafe fn promote_inline_to_extent(
 ///   strictly on writeback completion (`ioend_wq`).
 /// - When `!checksum_enabled && !has_shared_extents`, exclusive mapped `O_DIRECT` overwrites use
 ///   the lock-free in-place `IOMAP_MAPPED` fast path; all other DIO writes allocate CoW blocks
-///   into `gi.pending_dio_exts` and commit atomically inside `granfs_dio_end_io`.
+///   into per-`kiocb` `GranfsDioReq` and commit atomically inside `granfs_dio_end_io`.
 unsafe extern "C" fn granfs_iomap_begin(
     inode: *mut bindings::inode,
     pos: bindings::loff_t,
@@ -1220,9 +1433,11 @@ unsafe extern "C" fn granfs_iomap_begin(
     }
 
     // `O_DIRECT` write path:
+    // SAFETY: `iomap` is embedded in `struct iomap_iter` during `iomap_dio_rw`.
+    let req_raw = unsafe { bindings::granfs_iomap_iter_private(iomap) as *mut GranfsDioReq };
     let checksum_on = gsb.checksum_enabled.load(Ordering::Relaxed);
     let maybe_shared = gi.has_shared_extents.load(Ordering::Acquire);
-    if !checksum_on {
+    if !checksum_on && req_raw.is_null() {
         let fast_hit = gi.read(|m| {
             if let Some((_, ext)) = m.extents.find_covering(blk_start) {
                 let ext_end = ext.logical_offset + ext.logical_len;
@@ -1242,21 +1457,35 @@ unsafe extern "C" fn granfs_iomap_begin(
             im.addr = e_phys * BLOCK_SIZE_U64;
             return 0;
         }
+        return -(bindings::EAGAIN as c_int);
     }
 
-    // CoW / checksum=on / hole DIO allocation (stashed on `gi.pending_dio_exts`; committed on `end_io`).
+    if req_raw.is_null() {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: `req_raw` was allocated and passed via `iomi.private` for the duration of `__iomap_dio_rw`.
+    let req = unsafe { &mut *req_raw };
+
+    // CoW / checksum=on / hole DIO allocation (stashed on per-kiocb `GranfsDioReq`; committed on `end_io`).
     let was_mapped = gi.read(|m| m.extents.find_covering(blk_start).is_some());
-    let next_off = gi.read(|m| {
-        m.extents
-            .next_extent_after(blk_start)
-            .map(|e| e.logical_offset)
-            .unwrap_or(u64::MAX)
-    });
+    let next_off = if req.is_shared_lock {
+        // Shared-lock aligned overwrites allocate strictly up to `blk_end` so concurrent
+        // same-offset writers don't skip past existing extents unnecessarily.
+        blk_end
+    } else {
+        gi.read(|m| {
+            m.extents
+                .next_extent_after(blk_start)
+                .map(|e| e.logical_offset)
+                .unwrap_or(u64::MAX)
+        })
+    };
     let alloc_end = blk_end.min(next_off);
     let mut req_blks = ((alloc_end.saturating_sub(blk_start)) / BLOCK_SIZE_U64).clamp(1, 1024);
+    let ag_hint = gi.ino ^ (blk_start >> 20);
 
     let phys_block = match gsb.allocator.alloc_contiguous_with_reclaim(
-        gi.ino,
+        ag_hint,
         req_blks,
         &gsb.wal,
         gsb.discard_bdev(),
@@ -1265,7 +1494,7 @@ unsafe extern "C" fn granfs_iomap_begin(
         Err(_) => {
             req_blks = 1;
             match gsb.allocator.alloc_contiguous_with_reclaim(
-                gi.ino,
+                ag_hint,
                 1,
                 &gsb.wal,
                 gsb.discard_bdev(),
@@ -1276,17 +1505,13 @@ unsafe extern "C" fn granfs_iomap_begin(
         }
     };
     let alloc_len = req_blks * BLOCK_SIZE_U64;
-    let pend = unsafe { &mut *gi.pending_dio_exts.get() };
-    if pend
-        .push(
-            PendingDioExtent {
-                logical_offset: blk_start,
-                logical_len: alloc_len,
-                phys_block,
-                phys_blocks: req_blks,
-            },
-            GFP_KERNEL,
-        )
+    if req
+        .push_ext(PendingDioExtent {
+            logical_offset: blk_start,
+            logical_len: alloc_len,
+            phys_block,
+            phys_blocks: req_blks,
+        })
         .is_err()
     {
         let _ = gsb.allocator.dec_ref(phys_block, req_blks);
@@ -1297,9 +1522,19 @@ unsafe extern "C" fn granfs_iomap_begin(
     im.offset = blk_start as i64;
     im.length = alloc_len;
     im.addr = phys_block * BLOCK_SIZE_U64;
-    im.flags = bindings::IOMAP_F_NEW as u16;
-    if was_mapped {
-        im.flags |= bindings::IOMAP_F_SHARED as u16;
+    if req.is_shared_lock {
+        // Omit `IOMAP_F_NEW` on aligned in-bounds overwrites so `iomap_dio_rw` preserves
+        // `IOMAP_DIO_CALLER_COMP` and skips unnecessary sub-block zeroing.
+        im.flags = if was_mapped {
+            bindings::IOMAP_F_SHARED as u16
+        } else {
+            0
+        };
+    } else {
+        im.flags = bindings::IOMAP_F_NEW as u16;
+        if was_mapped {
+            im.flags |= bindings::IOMAP_F_SHARED as u16;
+        }
     }
     0
 }
@@ -1546,6 +1781,14 @@ unsafe extern "C" fn granfs_writeback_submit(
     0
 }
 
+fn rollback_dio_req(gsb: &GranfsSb, req: &GranfsDioReq) {
+    for i in 0..req.ext_len() {
+        if let Some(p) = req.ext_at(i) {
+            let _ = gsb.allocator.dec_ref(p.phys_block, p.phys_blocks);
+        }
+    }
+}
+
 unsafe extern "C" fn granfs_dio_submit_io(
     iter: *const bindings::iomap_iter,
     bio: *mut bindings::bio,
@@ -1553,19 +1796,62 @@ unsafe extern "C" fn granfs_dio_submit_io(
 ) {
     let inode = unsafe { (*iter).inode };
     let gsb = unsafe { get_gsb((*inode).i_sb) };
-    let gi = unsafe { get_gi(inode) };
     if gsb.checksum_enabled.load(Ordering::Relaxed) {
-        let off_u = file_offset as u64;
-        let max_blks = ((unsafe { (*iter).iomap.length } / BLOCK_SIZE_U64) as usize).clamp(1, 1024);
-        let mut tmp: KVec<u32> = KVec::new();
-        if tmp.resize(max_blks, 0, GFP_KERNEL).is_ok() {
+        let req_raw = unsafe { (*iter).private as *mut GranfsDioReq };
+        if !req_raw.is_null() {
+            // SAFETY: `GranfsDioReq` is exclusively owned by this `iomap_iter` during submission.
+            let req = unsafe { &mut *req_raw };
+            let off_u = file_offset as u64;
+            let bio_bytes = unsafe { (*bio).bi_iter.bi_size } as usize;
+            let bio_blks = (bio_bytes + BLOCK_SIZE_USIZE - 1) / BLOCK_SIZE_USIZE;
+            let mut stack_crcs = [0u32; 16];
             let mut cnt: usize = 0;
-            unsafe {
-                bindings::granfs_bio_crc32c_blocks(bio, tmp.as_mut_ptr(), max_blks, &mut cnt);
-            }
-            let pending = unsafe { &mut *gi.pending_dio_crcs.get() };
-            for i in 0..cnt {
-                let _ = pending.push((off_u + (i as u64) * BLOCK_SIZE_U64, tmp[i]), GFP_KERNEL);
+
+            if bio_blks <= stack_crcs.len() {
+                // SAFETY: `bio` is valid for reading user/direct pages before `submit_bio`.
+                unsafe {
+                    bindings::granfs_bio_crc32c_blocks(
+                        bio,
+                        stack_crcs.as_mut_ptr(),
+                        stack_crcs.len(),
+                        &mut cnt,
+                    );
+                }
+                for (i, &c) in stack_crcs[..cnt].iter().enumerate() {
+                    if req
+                        .push_crc(off_u + (i as u64) * BLOCK_SIZE_U64, c)
+                        .is_err()
+                    {
+                        req.crc_failed = true;
+                        break;
+                    }
+                }
+            } else {
+                let _nofs = NofsGuard::new();
+                let max_blks = bio_blks.clamp(1, 1024);
+                let mut tmp: KVec<u32> = KVec::new();
+                if tmp.resize(max_blks, 0, GFP_KERNEL).is_ok() {
+                    // SAFETY: `bio` is valid for reading pages before `submit_bio`.
+                    unsafe {
+                        bindings::granfs_bio_crc32c_blocks(
+                            bio,
+                            tmp.as_mut_ptr(),
+                            max_blks,
+                            &mut cnt,
+                        );
+                    }
+                    for (i, &c) in tmp.as_slice()[..cnt].iter().enumerate() {
+                        if req
+                            .push_crc(off_u + (i as u64) * BLOCK_SIZE_U64, c)
+                            .is_err()
+                        {
+                            req.crc_failed = true;
+                            break;
+                        }
+                    }
+                } else {
+                    req.crc_failed = true;
+                }
             }
         }
     }
@@ -1578,25 +1864,26 @@ unsafe extern "C" fn granfs_dio_end_io(
     error: c_int,
     _flags: c_uint,
 ) -> c_int {
+    let _nofs = NofsGuard::new();
     let file = unsafe { (*iocb).ki_filp };
     let inode = unsafe { bindings::granfs_file_inode(file) };
     let gsb = unsafe { get_gsb((*inode).i_sb) };
     let gi = unsafe { get_gi(inode) };
 
-    let pend = unsafe { &mut *gi.pending_dio_exts.get() };
-    let crcs_in = unsafe { &mut *gi.pending_dio_crcs.get() };
-    if pend.is_empty() {
-        crcs_in.clear();
+    let Some(req) = gsb.take_dio_req(iocb as usize) else {
         return error;
-    }
+    };
 
-    if error != 0 || size <= 0 {
-        for p in pend.iter() {
-            let _ = gsb.allocator.dec_ref(p.phys_block, p.phys_blocks);
+    if error != 0 || size <= 0 || req.crc_failed || req.ext_len() == 0 {
+        rollback_dio_req(gsb, &req);
+        if error != 0 {
+            return error;
         }
-        pend.clear();
-        crcs_in.clear();
-        return error;
+        return if req.crc_failed {
+            ENOMEM.to_errno()
+        } else {
+            0
+        };
     }
 
     let orig_pos = unsafe { (*iocb).ki_pos as u64 };
@@ -1605,27 +1892,67 @@ unsafe extern "C" fn granfs_dio_end_io(
     let now = Timestamp::now();
     gsb.wal.note_data_write();
 
+    // SAFETY: `i_rwsem` is NOT held during async/deferred `iomap_dio_complete` (H6 order preserved).
     unsafe { bindings::granfs_rwsem_down_read(gsb.checkpoint_quiesce.get()) };
     let q = QuiesceReadGuard(&gsb.checkpoint_quiesce);
 
-    let mut applied_idx = 0usize;
     let mut old_freed: KVec<(u64, u64)> = KVec::new();
-    let commit_res: Result = (|| -> Result {
-        // Apply all committed physical extents & CRC32C hashes inside one metadata lock window.
-        let new_sz = gi.write(|m| -> Result<u64> {
-            for (idx, p) in pend.iter().enumerate() {
-                applied_idx = idx;
+    let mut unused_tail: [(u64, u64); 4] = [(0, 0); 4];
+    let mut unused_tail_len = 0usize;
+    let mut unused_overflow: KVec<(u64, u64)> = KVec::new();
+    let mut applied_ext_cnt = 0usize;
+
+    let commit_res: Result<u64> = (|| -> Result<u64> {
+        let mut max_crc_blk = 0usize;
+        for i in 0..req.crc_len() {
+            if let Some((off, _)) = req.crc_at(i) {
+                if off < aligned_commit_end {
+                    let need = ((off / BLOCK_SIZE_U64) as usize) + 1;
+                    max_crc_blk = max_crc_blk.max(need);
+                }
+            }
+        }
+
+        gi.write(|m| -> Result<u64> {
+            // Pre-size block_crcs BEFORE mutating extents so ENOMEM cannot strand an extent splice.
+            if max_crc_blk > m.block_crcs.len() {
+                m.block_crcs.resize(max_crc_blk, 0, GFP_KERNEL)?;
+            }
+
+            let mut kept_exts: [PendingDioExtent; 2] = [PendingDioExtent {
+                logical_offset: 0,
+                logical_len: 0,
+                phys_block: 0,
+                phys_blocks: 0,
+            }; 2];
+            let mut kept_len = 0usize;
+            let mut kept_overflow: KVec<PendingDioExtent> = KVec::new();
+
+            for i in 0..req.ext_len() {
+                let Some(p) = req.ext_at(i) else {
+                    continue;
+                };
                 let p_end = p.logical_offset + p.logical_len;
                 let keep_end = p_end.min(aligned_commit_end);
                 if keep_end <= p.logical_offset {
-                    let _ = gsb.allocator.dec_ref(p.phys_block, p.phys_blocks);
+                    if unused_tail_len < unused_tail.len() {
+                        unused_tail[unused_tail_len] = (p.phys_block, p.phys_blocks);
+                        unused_tail_len += 1;
+                    } else {
+                        let _ = unused_overflow.push((p.phys_block, p.phys_blocks), GFP_KERNEL);
+                    }
+                    applied_ext_cnt = i + 1;
                     continue;
                 }
                 let keep_blks = (keep_end - p.logical_offset) / BLOCK_SIZE_U64;
                 if keep_blks < p.phys_blocks {
-                    let _ = gsb
-                        .allocator
-                        .dec_ref(p.phys_block + keep_blks, p.phys_blocks - keep_blks);
+                    let rem = (p.phys_block + keep_blks, p.phys_blocks - keep_blks);
+                    if unused_tail_len < unused_tail.len() {
+                        unused_tail[unused_tail_len] = rem;
+                        unused_tail_len += 1;
+                    } else {
+                        let _ = unused_overflow.push(rem, GFP_KERNEL);
+                    }
                 }
                 m.extents.splice_range_collect(
                     p.logical_offset,
@@ -1638,67 +1965,141 @@ unsafe extern "C" fn granfs_dio_end_io(
                     }),
                     Some(&mut old_freed),
                 )?;
-            }
-            for &(off, c) in crcs_in.iter() {
-                if off < aligned_commit_end {
-                    let blk_idx = (off / BLOCK_SIZE_U64) as usize;
-                    m.set_block_crc(blk_idx, c)?;
+                applied_ext_cnt = i + 1;
+                let kept = PendingDioExtent {
+                    logical_offset: p.logical_offset,
+                    logical_len: keep_blks * BLOCK_SIZE_U64,
+                    phys_block: p.phys_block,
+                    phys_blocks: keep_blks,
+                };
+                if kept_len < kept_exts.len() {
+                    kept_exts[kept_len] = kept;
+                    kept_len += 1;
+                } else {
+                    kept_overflow.push(kept, GFP_KERNEL)?;
                 }
             }
-            let sz = m.size.max(commit_end);
-            m.size = sz;
+
+            let mut crc_vals = [0u32; 16];
+            let mut crc_cnt = 0usize;
+            let mut crc_first_blk = 0u64;
+            let mut crc_contiguous = true;
+            for i in 0..req.crc_len() {
+                if let Some((off, c)) = req.crc_at(i) {
+                    if off < aligned_commit_end {
+                        let blk_idx = (off / BLOCK_SIZE_U64) as usize;
+                        m.block_crcs[blk_idx] = c;
+                        if crc_contiguous && crc_cnt < crc_vals.len() {
+                            if crc_cnt == 0 {
+                                crc_first_blk = blk_idx as u64;
+                                crc_vals[0] = c;
+                                crc_cnt = 1;
+                            } else if (blk_idx as u64) == crc_first_blk + (crc_cnt as u64) {
+                                crc_vals[crc_cnt] = c;
+                                crc_cnt += 1;
+                            } else {
+                                crc_contiguous = false;
+                            }
+                        } else {
+                            crc_contiguous = false;
+                        }
+                    }
+                }
+            }
+
+            let new_sz = m.size.max(commit_end);
+            m.size = new_sz;
             m.mtime = now;
             m.ctime = now;
             unsafe {
-                bindings::granfs_i_size_write(inode, sz as i64);
+                bindings::granfs_i_size_write(inode, new_sz as i64);
                 (*inode).i_blocks = stat_blocks_from_meta(m);
             }
-            Ok(sz)
-        })?;
 
-        for p in pend.iter() {
-            let p_end = p.logical_offset + p.logical_len;
-            let keep_end = p_end.min(aligned_commit_end);
-            if keep_end <= p.logical_offset {
-                continue;
+            // Stage WAL inside `gi.write()` (pure in-memory staging, zero blocking I/O) so
+            // `(m.extents, m.block_crcs)` and WAL replay order are strictly linearized (M1/H2).
+            if kept_len == 1 && kept_overflow.is_empty() && crc_contiguous && crc_cnt > 0 {
+                let p = kept_exts[0];
+                gsb.wal.append_batch(&[
+                    WalOp::AddExtent {
+                        ino: gi.ino,
+                        logical_offset: p.logical_offset,
+                        logical_len: p.logical_len,
+                        phys_block: p.phys_block,
+                        phys_blocks: p.phys_blocks,
+                        size: new_sz,
+                        mtime: now,
+                    },
+                    WalOp::SetBlockCrcs {
+                        ino: gi.ino,
+                        start_blk: crc_first_blk,
+                        crcs: &crc_vals[..crc_cnt],
+                    },
+                ])
+            } else {
+                let mut wal_seq = gsb.wal.current_seq();
+                for p in Iterator::chain(kept_exts[..kept_len].iter(), kept_overflow.iter()) {
+                    wal_seq = gsb.wal.append(WalOp::AddExtent {
+                        ino: gi.ino,
+                        logical_offset: p.logical_offset,
+                        logical_len: p.logical_len,
+                        phys_block: p.phys_block,
+                        phys_blocks: p.phys_blocks,
+                        size: new_sz,
+                        mtime: now,
+                    })?;
+                }
+                if crc_contiguous && crc_cnt > 0 {
+                    wal_seq = gsb.wal.append(WalOp::SetBlockCrcs {
+                        ino: gi.ino,
+                        start_blk: crc_first_blk,
+                        crcs: &crc_vals[..crc_cnt],
+                    })?;
+                } else {
+                    for i in 0..req.crc_len() {
+                        if let Some((off, c)) = req.crc_at(i) {
+                            if off < aligned_commit_end {
+                                let arr = [c];
+                                wal_seq = gsb.wal.append(WalOp::SetBlockCrcs {
+                                    ino: gi.ino,
+                                    start_blk: off / BLOCK_SIZE_U64,
+                                    crcs: &arr,
+                                })?;
+                            }
+                        }
+                    }
+                }
+                Ok(wal_seq)
             }
-            let keep_blks = (keep_end - p.logical_offset) / BLOCK_SIZE_U64;
-            gsb.wal.append(WalOp::AddExtent {
-                ino: gi.ino,
-                logical_offset: p.logical_offset,
-                logical_len: keep_blks * BLOCK_SIZE_U64,
-                phys_block: p.phys_block,
-                phys_blocks: keep_blks,
-                size: new_sz,
-                mtime: now,
-            })?;
-        }
-        for &(off, c) in crcs_in.iter() {
-            if off < aligned_commit_end {
-                let arr = [c];
-                gsb.wal.append(WalOp::SetBlockCrcs {
-                    ino: gi.ino,
-                    start_blk: off / BLOCK_SIZE_U64,
-                    crcs: &arr,
-                })?;
-            }
-        }
-        let wal_seq = gsb.wal.current_seq();
-        gsb.free_physical_ranges(old_freed.as_slice(), wal_seq)?;
-        Ok(())
+        })
     })();
 
-    if commit_res.is_err() {
-        for p in pend.iter().skip(applied_idx) {
-            let _ = gsb.allocator.dec_ref(p.phys_block, p.phys_blocks);
-        }
+    for &(phys, blks) in Iterator::chain(
+        unused_tail[..unused_tail_len].iter(),
+        unused_overflow.iter(),
+    ) {
+        let _ = gsb.allocator.dec_ref(phys, blks);
     }
-    pend.clear();
-    crcs_in.clear();
+
+    let final_res = match commit_res {
+        Ok(wal_seq) => gsb.free_physical_ranges(old_freed.as_slice(), wal_seq),
+        Err(e) => {
+            for i in applied_ext_cnt..req.ext_len() {
+                if let Some(p) = req.ext_at(i) {
+                    let _ = gsb.allocator.dec_ref(p.phys_block, p.phys_blocks);
+                }
+            }
+            Err(e)
+        }
+    };
+
     drop(q);
 
-    match commit_res {
-        Ok(()) => 0,
+    match final_res {
+        Ok(()) => {
+            gsb.maybe_checkpoint_backpressure();
+            0
+        }
         Err(e) => e.to_errno(),
     }
 }
@@ -2108,9 +2509,21 @@ unsafe extern "C" fn granfs_file_read_iter(
     } else if direct && is_inline {
         let gsb = unsafe { get_gsb((*inode).i_sb) };
         unsafe { bindings::granfs_inode_lock(inode) };
+        let q = match gsb.begin_mutation() {
+            Ok(q) => q,
+            Err(e) => {
+                unsafe { bindings::granfs_inode_unlock(inode) };
+                return e.to_errno() as isize;
+            }
+        };
         let r = unsafe { promote_inline_to_extent(inode, gsb, gi) };
+        drop(q);
         unsafe { bindings::granfs_inode_unlock(inode) };
+        let f_res = gsb.post_mutation_flush();
         if let Err(e) = r {
+            return e.to_errno() as isize;
+        }
+        if let Err(e) = f_res {
             return e.to_errno() as isize;
         }
     }
@@ -2157,12 +2570,14 @@ unsafe extern "C" fn granfs_file_write_iter(
         let isize_now = unsafe { bindings::granfs_i_size_read(inode) as u64 };
         let checksum_on = gsb.checksum_enabled.load(Ordering::Relaxed);
         let maybe_shared = gi.has_shared_extents.load(Ordering::Acquire);
+        let is_nowait = unsafe { bindings::granfs_kiocb_is_nowait(iocb) };
+        let is_append = unsafe { bindings::granfs_kiocb_is_append(iocb) };
 
-        // Lock-free parallel O_DIRECT overwrite fast path: strictly gated on
-        // `!checksum_enabled && !has_shared_extents` + aligned + pre-mapped exclusive extent!
+        // Fast Path A: Lock-free parallel O_DIRECT in-place overwrite when `!checksum_on && !maybe_shared`.
         if !checksum_on
             && !maybe_shared
             && aligned
+            && !is_append
             && pos + (count as u64) <= isize_now
             && !gi.is_inline_atomic.load(Ordering::Acquire)
         {
@@ -2173,9 +2588,17 @@ unsafe extern "C" fn granfs_file_write_iter(
                     .unwrap_or(false)
             });
             if covered {
-                unsafe {
-                    bindings::granfs_inode_lock_shared(inode);
-                    let ret = bindings::iomap_dio_rw(
+                let locked = if is_nowait {
+                    unsafe { bindings::granfs_inode_trylock_shared(inode) }
+                } else {
+                    unsafe { bindings::granfs_inode_lock_shared(inode) };
+                    true
+                };
+                if !locked {
+                    return -(bindings::EAGAIN as isize);
+                }
+                let ret = unsafe {
+                    bindings::iomap_dio_rw(
                         iocb,
                         from,
                         &GRANFS_IOMAP_OPS,
@@ -2183,43 +2606,133 @@ unsafe extern "C" fn granfs_file_write_iter(
                         0,
                         ptr::null_mut(),
                         0,
-                    );
-                    bindings::granfs_inode_unlock_shared(inode);
-                    if ret > 0 {
-                        gsb.wal.note_data_write();
-                    }
-                    return ret;
+                    )
+                };
+                unsafe { bindings::granfs_inode_unlock_shared(inode) };
+                if ret > 0 {
+                    gsb.wal.note_data_write();
                 }
+                return ret;
             }
         }
 
         if gi.is_inline_atomic.load(Ordering::Acquire) {
+            unsafe { bindings::granfs_inode_lock(inode) };
             let q = match gsb.begin_mutation() {
                 Ok(q) => q,
-                Err(e) => return e.to_errno() as isize,
+                Err(e) => {
+                    unsafe { bindings::granfs_inode_unlock(inode) };
+                    return e.to_errno() as isize;
+                }
             };
-            unsafe { bindings::granfs_inode_lock(inode) };
             let pr = unsafe { promote_inline_to_extent(inode, gsb, gi) };
+            drop(q);
             unsafe { bindings::granfs_inode_unlock(inode) };
             if let Err(e) = pr {
-                let _ = gsb.finish_mutation(q);
+                let _ = gsb.post_mutation_flush();
                 return e.to_errno() as isize;
             }
-            if let Err(e) = gsb.finish_mutation(q) {
+            if let Err(e) = gsb.post_mutation_flush() {
                 return e.to_errno() as isize;
             }
+        }
+
+        // Fast Path B: Async parallel CoW O_DIRECT under `checksum=on` / `has_shared_extents`
+        // for aligned, in-bounds, non-append overwrites (shared `inode_lock_shared` + `-EIOCBQUEUED`).
+        if aligned && !is_append && pos + (count as u64) <= isize_now {
+            if let Err(e) = gsb.check_cp_latch() {
+                return e.to_errno() as isize;
+            }
+            let locked = if is_nowait {
+                unsafe { bindings::granfs_inode_trylock_shared(inode) }
+            } else {
+                unsafe { bindings::granfs_inode_lock_shared(inode) };
+                true
+            };
+            if !locked {
+                return -(bindings::EAGAIN as isize);
+            }
+            let rc = unsafe { bindings::generic_write_checks(iocb, from) };
+            if rc <= 0 {
+                unsafe { bindings::granfs_inode_unlock_shared(inode) };
+                return rc;
+            }
+            let pos_chk = unsafe { (*iocb).ki_pos as u64 };
+            let isize_chk = unsafe { bindings::granfs_i_size_read(inode) as u64 };
+            if pos_chk + (count as u64) <= isize_chk
+                && !gi.is_inline_atomic.load(Ordering::Acquire)
+            {
+                let req_box = match GranfsDioReq::new(true) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        unsafe { bindings::granfs_inode_unlock_shared(inode) };
+                        return e.to_errno() as isize;
+                    }
+                };
+                let req_ptr = KBox::into_raw(req_box);
+                let iocb_key = iocb as usize;
+                if let Err(e) = gsb.insert_dio_req(iocb_key, req_ptr) {
+                    unsafe {
+                        drop(KBox::from_raw(req_ptr));
+                        bindings::granfs_inode_unlock_shared(inode);
+                    }
+                    return e.to_errno() as isize;
+                }
+
+                // SAFETY: `req_ptr` is owned by `dio_inflight` until `granfs_dio_end_io` or error rollback.
+                let dio = unsafe {
+                    bindings::__iomap_dio_rw(
+                        iocb,
+                        from,
+                        &GRANFS_IOMAP_OPS,
+                        &GRANFS_DIO_OPS.0,
+                        0,
+                        req_ptr.cast(),
+                        0,
+                    )
+                };
+                unsafe { bindings::granfs_inode_unlock_shared(inode) };
+
+                if unsafe { bindings::granfs_is_err(dio.cast()) } {
+                    let err = unsafe { bindings::granfs_ptr_err(dio.cast()) } as isize;
+                    if err == -(bindings::EIOCBQUEUED as isize) {
+                        return err;
+                    }
+                    if let Some(req) = gsb.take_dio_req(iocb_key) {
+                        rollback_dio_req(gsb, &req);
+                    }
+                    return err;
+                }
+                if dio.is_null() {
+                    if let Some(req) = gsb.take_dio_req(iocb_key) {
+                        rollback_dio_req(gsb, &req);
+                    }
+                    return 0;
+                }
+                // Synchronous or immediate completion (e.g. `/dev/ram0`): run `end_io` outside `i_rwsem` (H6).
+                let ret = unsafe { bindings::iomap_dio_complete(dio) };
+                if let Some(req) = gsb.take_dio_req(iocb_key) {
+                    rollback_dio_req(gsb, &req);
+                }
+                return ret;
+            }
+            unsafe { bindings::granfs_inode_unlock_shared(inode) };
         }
 
         // Sub-4K-aligned O_DIRECT when CoW/checksum active -> fallback to buffered RMW + flush +
         // pagecache invalidation so sibling sectors in the 4K block are never zeroed/corrupted (H2).
         if !aligned && (checksum_on || maybe_shared) {
+            unsafe { bindings::granfs_inode_lock(inode) };
             let q = match gsb.begin_mutation() {
                 Ok(q) => q,
-                Err(e) => return e.to_errno() as isize,
+                Err(e) => {
+                    unsafe { bindings::granfs_inode_unlock(inode) };
+                    return e.to_errno() as isize;
+                }
             };
-            unsafe { bindings::granfs_inode_lock(inode) };
             let rc = unsafe { bindings::generic_write_checks(iocb, from) };
             if rc <= 0 {
+                drop(q);
                 unsafe { bindings::granfs_inode_unlock(inode) };
                 return rc;
             }
@@ -2240,8 +2753,9 @@ unsafe extern "C" fn granfs_file_write_iter(
                 };
                 let _ = unsafe { bindings::granfs_invalidate_inode_pages2((*inode).i_mapping) };
             }
+            drop(q);
             unsafe { bindings::granfs_inode_unlock(inode) };
-            if let Err(e) = gsb.finish_mutation(q) {
+            if let Err(e) = gsb.post_mutation_flush() {
                 if ret >= 0 {
                     return e.to_errno() as isize;
                 }
@@ -2249,52 +2763,78 @@ unsafe extern "C" fn granfs_file_write_iter(
             return ret;
         }
 
-        // Synchronous CoW/checksum/extending O_DIRECT via `GRANFS_DIO_OPS` + `IOMAP_DIO_FORCE_WAIT`.
+        // Synchronous extending / hole / append CoW `O_DIRECT` via `GRANFS_DIO_OPS` + `IOMAP_DIO_FORCE_WAIT`.
         if let Err(e) = gsb.check_cp_latch() {
             return e.to_errno() as isize;
         }
         unsafe { bindings::granfs_inode_lock(inode) };
-        let ret = unsafe {
-            let rc = bindings::generic_write_checks(iocb, from);
-            if rc <= 0 {
-                rc
-            } else {
-                bindings::iomap_dio_rw(
-                    iocb,
-                    from,
-                    &GRANFS_IOMAP_OPS,
-                    &GRANFS_DIO_OPS.0,
-                    bindings::IOMAP_DIO_FORCE_WAIT,
-                    ptr::null_mut(),
-                    0,
-                )
+        let rc = unsafe { bindings::generic_write_checks(iocb, from) };
+        if rc <= 0 {
+            unsafe { bindings::granfs_inode_unlock(inode) };
+            return rc;
+        }
+        let req_box = match GranfsDioReq::new(false) {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe { bindings::granfs_inode_unlock(inode) };
+                return e.to_errno() as isize;
             }
         };
-        // Safety guard: release any pending DIO blocks if iomap_dio_rw aborted before `end_io`.
-        let pend = unsafe { &mut *gi.pending_dio_exts.get() };
-        if !pend.is_empty() {
-            for p in pend.iter() {
-                let _ = gsb.allocator.dec_ref(p.phys_block, p.phys_blocks);
+        let req_ptr = KBox::into_raw(req_box);
+        let iocb_key = iocb as usize;
+        if let Err(e) = gsb.insert_dio_req(iocb_key, req_ptr) {
+            unsafe {
+                drop(KBox::from_raw(req_ptr));
+                bindings::granfs_inode_unlock(inode);
             }
-            pend.clear();
+            return e.to_errno() as isize;
         }
-        unsafe { (*gi.pending_dio_crcs.get()).clear() };
+
+        let dio = unsafe {
+            bindings::__iomap_dio_rw(
+                iocb,
+                from,
+                &GRANFS_IOMAP_OPS,
+                &GRANFS_DIO_OPS.0,
+                bindings::IOMAP_DIO_FORCE_WAIT,
+                req_ptr.cast(),
+                0,
+            )
+        };
+        let ret = if unsafe { bindings::granfs_is_err(dio.cast()) } {
+            let err = unsafe { bindings::granfs_ptr_err(dio.cast()) } as isize;
+            if let Some(req) = gsb.take_dio_req(iocb_key) {
+                rollback_dio_req(gsb, &req);
+            }
+            err
+        } else if dio.is_null() {
+            if let Some(req) = gsb.take_dio_req(iocb_key) {
+                rollback_dio_req(gsb, &req);
+            }
+            0
+        } else {
+            let r = unsafe { bindings::iomap_dio_complete(dio) };
+            if let Some(req) = gsb.take_dio_req(iocb_key) {
+                rollback_dio_req(gsb, &req);
+            }
+            r
+        };
         unsafe { bindings::granfs_inode_unlock(inode) };
-        if ret > 0 {
-            gsb.wal.note_data_write();
-            gsb.maybe_checkpoint_backpressure();
-        }
         return ret;
     }
 
-    // BUFFERED WRITE PATH:
+    // BUFFERED WRITE PATH (strict `i_rwsem -> checkpoint_quiesce` lock order):
+    unsafe { bindings::granfs_inode_lock(inode) };
     let q = match gsb.begin_mutation() {
         Ok(q) => q,
-        Err(e) => return e.to_errno() as isize,
+        Err(e) => {
+            unsafe { bindings::granfs_inode_unlock(inode) };
+            return e.to_errno() as isize;
+        }
     };
-    unsafe { bindings::granfs_inode_lock(inode) };
     let rc = unsafe { bindings::generic_write_checks(iocb, from) };
     if rc <= 0 {
+        drop(q);
         unsafe { bindings::granfs_inode_unlock(inode) };
         return rc;
     }
@@ -2316,17 +2856,20 @@ unsafe extern "C" fn granfs_file_write_iter(
         let copy_slice: &[u8] = if count <= stack_buf.len() {
             let copied = unsafe { bindings::granfs_copy_from_iter(stack_buf.as_mut_ptr().cast(), count, from) };
             if copied == 0 {
+                drop(q);
                 unsafe { bindings::granfs_inode_unlock(inode) };
                 return EFAULT.to_errno() as isize;
             }
             &stack_buf[..copied]
         } else {
             if heap_buf.resize(count, 0, GFP_KERNEL).is_err() {
+                drop(q);
                 unsafe { bindings::granfs_inode_unlock(inode) };
                 return ENOMEM.to_errno() as isize;
             }
             let copied = unsafe { bindings::granfs_copy_from_iter(heap_buf.as_mut_ptr().cast(), count, from) };
             if copied == 0 {
+                drop(q);
                 unsafe { bindings::granfs_inode_unlock(inode) };
                 return EFAULT.to_errno() as isize;
             }
@@ -2369,16 +2912,18 @@ unsafe extern "C" fn granfs_file_write_iter(
                 // Promoted concurrently; fall through to extent path below.
             }
             Ok(copied) => {
+                drop(q);
                 unsafe {
                     (*iocb).ki_pos += copied as i64;
                     bindings::granfs_inode_unlock(inode);
                 }
-                if let Err(e) = gsb.finish_mutation(q) {
+                if let Err(e) = gsb.post_mutation_flush() {
                     return e.to_errno() as isize;
                 }
                 return copied as isize;
             }
             Err(e) => {
+                drop(q);
                 unsafe { bindings::granfs_inode_unlock(inode) };
                 return e.to_errno() as isize;
             }
@@ -2388,6 +2933,7 @@ unsafe extern "C" fn granfs_file_write_iter(
     // Growing past INLINE_MAX_SIZE -> promote to extent and hand straight to Linux `iomap`!
     if gi.is_inline_atomic.load(Ordering::Acquire) {
         if let Err(e) = unsafe { promote_inline_to_extent(inode, gsb, gi) } {
+            drop(q);
             unsafe { bindings::granfs_inode_unlock(inode) };
             return e.to_errno() as isize;
         }
@@ -2403,8 +2949,9 @@ unsafe extern "C" fn granfs_file_write_iter(
             ptr::null_mut(),
         )
     };
+    drop(q);
     unsafe { bindings::granfs_inode_unlock(inode) };
-    if let Err(e) = gsb.finish_mutation(q) {
+    if let Err(e) = gsb.post_mutation_flush() {
         if ret >= 0 {
             return e.to_errno() as isize;
         }
@@ -2608,16 +3155,22 @@ unsafe extern "C" fn granfs_file_fallocate(
     let gsb = unsafe { get_gsb((*inode).i_sb) };
     let gi = unsafe { get_gi(inode) };
 
+    unsafe {
+        bindings::granfs_inode_lock(inode);
+        bindings::granfs_inode_dio_wait(inode);
+    }
     let q = match gsb.begin_mutation() {
         Ok(q) => q,
-        Err(e) => return e.to_errno() as c_long,
+        Err(e) => {
+            unsafe { bindings::granfs_inode_unlock(inode) };
+            return e.to_errno() as c_long;
+        }
     };
-
-    unsafe { bindings::granfs_inode_lock(inode) };
     if gi.is_inline_atomic.load(Ordering::Acquire) {
         if let Err(e) = unsafe { promote_inline_to_extent(inode, gsb, gi) } {
+            drop(q);
             unsafe { bindings::granfs_inode_unlock(inode) };
-            let _ = gsb.finish_mutation(q);
+            let _ = gsb.post_mutation_flush();
             return e.to_errno() as c_long;
         }
     }
@@ -2884,8 +3437,9 @@ unsafe extern "C" fn granfs_file_fallocate(
         }
         alloc_err
     };
+    drop(q);
     unsafe { bindings::granfs_inode_unlock(inode) };
-    let fin = gsb.finish_mutation(q);
+    let fin = gsb.post_mutation_flush();
     match res.and(fin) {
         Ok(()) => 0,
         Err(e) => e.to_errno() as c_long,
@@ -2914,23 +3468,38 @@ unsafe extern "C" fn granfs_remap_file_range(
     let gi_in = unsafe { get_gi(ino_in) };
     let gi_out = unsafe { get_gi(ino_out) };
 
-    let q = match gsb.begin_mutation() {
-        Ok(q) => q,
-        Err(e) => return e.to_errno() as i64,
-    };
-
-    // Lock in ascending address order to prevent deadlocks.
+    // Lock in ascending address order and drain in-flight DIO BEFORE `begin_mutation()` (H6).
     unsafe {
         if ino_in == ino_out {
             bindings::granfs_inode_lock(ino_in);
+            bindings::granfs_inode_dio_wait(ino_in);
         } else if (ino_in as usize) < (ino_out as usize) {
             bindings::granfs_inode_lock(ino_in);
             bindings::granfs_inode_lock(ino_out);
+            bindings::granfs_inode_dio_wait(ino_in);
+            bindings::granfs_inode_dio_wait(ino_out);
         } else {
             bindings::granfs_inode_lock(ino_out);
             bindings::granfs_inode_lock(ino_in);
+            bindings::granfs_inode_dio_wait(ino_out);
+            bindings::granfs_inode_dio_wait(ino_in);
         }
     }
+
+    let q = match gsb.begin_mutation() {
+        Ok(q) => q,
+        Err(e) => {
+            unsafe {
+                if ino_in == ino_out {
+                    bindings::granfs_inode_unlock(ino_in);
+                } else {
+                    bindings::granfs_inode_unlock(ino_in);
+                    bindings::granfs_inode_unlock(ino_out);
+                }
+            }
+            return e.to_errno() as i64;
+        }
+    };
 
     let mut req_len = len;
     let res: Result<i64> = (|| -> Result<i64> {
@@ -2993,7 +3562,7 @@ unsafe extern "C" fn granfs_remap_file_range(
         let mut cloned: KVec<Extent> = KVec::new();
         let mut cloned_crcs: KVec<u32> = KVec::new();
         let snap_res = gi_in.read(|m| -> Result {
-            for &ext in m.extents.items.iter() {
+            for ext in m.extents.iter() {
                 let es = ext.logical_offset;
                 let ee = es + ext.logical_len;
                 if ee <= start_in || es >= end_in {
@@ -3110,6 +3679,7 @@ unsafe extern "C" fn granfs_remap_file_range(
         Ok(req_len)
     })();
 
+    drop(q);
     unsafe {
         if ino_in == ino_out {
             bindings::granfs_inode_unlock(ino_in);
@@ -3118,7 +3688,7 @@ unsafe extern "C" fn granfs_remap_file_range(
             bindings::granfs_inode_unlock(ino_out);
         }
     }
-    let fin = gsb.finish_mutation(q);
+    let fin = gsb.post_mutation_flush();
     match res {
         Ok(n) => {
             if let Err(e) = fin {
@@ -3858,35 +4428,61 @@ unsafe fn granfs_create_common(
     let final_mode = unsafe { (*vfs_child).i_mode as u32 };
     let final_gid = unsafe { bindings::granfs_inode_gid(vfs_child) };
     if rdev != 0 {
-        gsb.wal.append(WalOp::CreateSpecial {
-            ino,
-            mode: final_mode,
-            uid,
-            gid: final_gid,
-            nlink: init_nlink,
-            rdev,
-            mtime: now,
-        })?;
+        gsb.wal.append_batch(&[
+            WalOp::CreateSpecial {
+                ino,
+                mode: final_mode,
+                uid,
+                gid: final_gid,
+                nlink: init_nlink,
+                rdev,
+                mtime: now,
+            },
+            WalOp::DirInsert {
+                dir_ino: dir_gi.ino,
+                name,
+                child_ino: ino,
+                mtime: now,
+            },
+        ])?;
+    } else if let Some(target) = sym_target {
+        gsb.wal.append_batch(&[
+            WalOp::CreateInode {
+                ino,
+                mode: final_mode,
+                uid,
+                gid: final_gid,
+                nlink: init_nlink,
+                size: target.len() as u64,
+                mtime: now,
+            },
+            WalOp::SetSymlink { ino, target },
+            WalOp::DirInsert {
+                dir_ino: dir_gi.ino,
+                name,
+                child_ino: ino,
+                mtime: now,
+            },
+        ])?;
     } else {
-        gsb.wal.append(WalOp::CreateInode {
-            ino,
-            mode: final_mode,
-            uid,
-            gid: final_gid,
-            nlink: init_nlink,
-            size: sym_target.map_or(0, |t| t.len() as u64),
-            mtime: now,
-        })?;
+        gsb.wal.append_batch(&[
+            WalOp::CreateInode {
+                ino,
+                mode: final_mode,
+                uid,
+                gid: final_gid,
+                nlink: init_nlink,
+                size: 0,
+                mtime: now,
+            },
+            WalOp::DirInsert {
+                dir_ino: dir_gi.ino,
+                name,
+                child_ino: ino,
+                mtime: now,
+            },
+        ])?;
     }
-    if let Some(target) = sym_target {
-        gsb.wal.append(WalOp::SetSymlink { ino, target })?;
-    }
-    gsb.wal.append(WalOp::DirInsert {
-        dir_ino: dir_gi.ino,
-        name,
-        child_ino: ino,
-        mtime: now,
-    })?;
 
     unsafe {
         if !default_acl.is_null() {
@@ -4414,11 +5010,15 @@ unsafe extern "C" fn granfs_setattr(
 
     let gsb = unsafe { get_gsb((*inode).i_sb) };
     let gi = unsafe { get_gi(inode) };
+    let valid = unsafe { (*attr).ia_valid };
+    if (valid & bindings::ATTR_SIZE) != 0 {
+        // VFS holds exclusive `i_rwsem`: drain all in-flight async DIO before `begin_mutation()` (H6).
+        unsafe { bindings::granfs_inode_dio_wait(inode) };
+    }
     let q = match gsb.begin_mutation() {
         Ok(q) => q,
         Err(e) => return e.to_errno(),
     };
-    let valid = unsafe { (*attr).ia_valid };
     let now = Timestamp::now();
 
     if (valid & bindings::ATTR_SIZE) != 0 {
@@ -5127,6 +5727,7 @@ static GRANFS_SYMLINK_IOPS: bindings::inode_operations = {
 
 unsafe extern "C" fn granfs_evict_inode(inode: *mut bindings::inode) {
     unsafe {
+        bindings::granfs_inode_dio_wait(inode);
         bindings::granfs_truncate_inode_pages_final((*inode).i_mapping);
         bindings::clear_inode(inode);
     }
@@ -5150,7 +5751,7 @@ unsafe extern "C" fn granfs_evict_inode(inode: *mut bindings::inode) {
                         .fetch_sub(m.inline_data.len() as u64, Ordering::Relaxed);
                     m.inline_data.clear();
                 }
-                for ext in m.extents.items.iter() {
+                for ext in m.extents.iter() {
                     if ro {
                         let _ = gsb.allocator.dec_ref(ext.phys_block, ext.phys_blocks);
                     } else {
@@ -5159,7 +5760,7 @@ unsafe extern "C" fn granfs_evict_inode(inode: *mut bindings::inode) {
                             .dec_ref_deferred(ext.phys_block, ext.phys_blocks, del_seq);
                     }
                 }
-                m.extents.items.clear();
+                m.extents.clear();
                 m.block_crcs.clear();
             });
             gsb.remove_inode(gi.ino);
@@ -5824,7 +6425,7 @@ unsafe extern "C" fn granfs_fill_super(
                         if m.is_inline {
                             inline_ram_total += m.inline_data.len() as u64;
                         }
-                        for ext in m.extents.items.iter() {
+                        for ext in m.extents.iter() {
                             allocator.register_existing(ext.phys_block, ext.phys_blocks)?;
                         }
                         Ok(())
@@ -5839,7 +6440,7 @@ unsafe extern "C" fn granfs_fill_super(
         }
         for s in snapshots.iter() {
             for e in s.entries.iter() {
-                for ext in e.extents.items.iter() {
+                for ext in e.extents.iter() {
                     allocator.register_existing(ext.phys_block, ext.phys_blocks)?;
                 }
             }
@@ -5851,7 +6452,6 @@ unsafe extern "C" fn granfs_fill_super(
                 for &(_, p) in vec.iter() {
                     let shared = (*p).read(|m| {
                         m.extents
-                            .items
                             .iter()
                             .any(|ext| !allocator.is_exclusive(ext.phys_block, ext.phys_blocks))
                     });
@@ -5893,6 +6493,11 @@ unsafe extern "C" fn granfs_fill_super(
             return Err(ENOMEM);
         }
 
+        let mut dio_inflight = KVec::with_capacity(DIO_INFLIGHT_SHARDS, GFP_KERNEL)?;
+        for _ in 0..DIO_INFLIGHT_SHARDS {
+            dio_inflight.push(DioInflightShard::new()?, GFP_KERNEL)?;
+        }
+
         let gsb = match KBox::new(
             GranfsSb {
                 ckpt_work: UnsafeCell::new(unsafe { core::mem::zeroed() }),
@@ -5903,6 +6508,7 @@ unsafe extern "C" fn granfs_fill_super(
                 ioend_wq,
                 sb_disk: UnsafeCell::new(sb_disk),
                 shards,
+                dio_inflight,
                 allocator,
                 wal,
                 snap_lock,
@@ -5913,6 +6519,7 @@ unsafe extern "C" fn granfs_fill_super(
                 checkpoints: AtomicU64::new(0),
                 cp_latch: AtomicI32::new(0),
                 cp_last_attempt_jiffies: AtomicU64::new(0),
+                last_ckpt_jiffies: AtomicU64::new(unsafe { bindings::granfs_jiffies() } as u64),
                 discard_enabled: AtomicBool::new(discard_on),
                 checksum_enabled: AtomicBool::new(checksum_on),
                 unmounting: AtomicBool::new(false),
@@ -5936,6 +6543,9 @@ unsafe extern "C" fn granfs_fill_super(
             bindings::granfs_rwsem_init(gsb.snap_lock.get());
             gsb.allocator.init_locks();
             gsb.wal.init_locks();
+            for ds in gsb.dio_inflight.iter() {
+                ds.init_lock();
+            }
             bindings::granfs_delayed_work_init(gsb.ckpt_work.get(), Some(granfs_ckpt_work_fn));
         }
 

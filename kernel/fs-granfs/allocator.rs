@@ -2,58 +2,78 @@
 //! Sharded per-AG contiguous extent allocator with split-capable CoW refcounts
 //! and H1 crash-safe deferred block reclamation keyed by WAL sequence number.
 
-use crate::format::{kvec_insert, NofsGuard, BLOCK_SIZE_U64};
+use crate::format::{NofsGuard, BLOCK_SIZE_U64};
 use crate::wal::KernelWal;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::alloc::KVec;
 use kernel::bindings;
 use kernel::prelude::*;
-
-#[derive(Clone, Copy)]
-struct FreeRun {
-    start: u64,
-    len: u64,
-}
+use kernel::rbtree::{RBTree, RBTreeNodeReservation};
 
 #[derive(Clone, Copy)]
 struct RefRun {
-    start: u64,
     len: u64,
     refcount: u32,
+}
+
+#[inline]
+fn rb_find_le<V: Copy>(tree: &mut RBTree<u64, V>, key: u64) -> Option<(u64, V)> {
+    if let Some(cur) = tree.cursor_lower_bound(&key) {
+        let (&k, &v) = cur.current();
+        if k == key {
+            return Some((k, v));
+        }
+        return cur.peek_prev().map(|(&pk, &pv)| (pk, pv));
+    }
+    tree.cursor_back().map(|cur| {
+        let (&k, &v) = cur.current();
+        (k, v)
+    })
+}
+
+#[inline]
+fn rb_find_lt<V: Copy>(tree: &mut RBTree<u64, V>, key: u64) -> Option<(u64, V)> {
+    if let Some(cur) = tree.cursor_lower_bound(&key) {
+        return cur.peek_prev().map(|(&pk, &pv)| (pk, pv));
+    }
+    tree.cursor_back().map(|cur| {
+        let (&k, &v) = cur.current();
+        (k, v)
+    })
 }
 
 struct AllocGroupInner {
     start_block: u64,
     total_blocks: u64,
     free_blocks: u64,
-    /// Sorted by `start` for O(log N) binary-search coalescing.
-    free_runs: KVec<FreeRun>,
-    /// Sorted by `start` for O(log N) CoW refcount lookup/split/merge!
-    ref_runs: KVec<RefRun>,
+    /// Free runs indexed by `start_block -> len` for O(log N) coalescing.
+    free_by_offset: RBTree<u64, u64>,
+    /// Free runs indexed by `(len, start_block)` for O(log N) best-fit allocation.
+    free_by_len: RBTree<(u64, u64), ()>,
+    /// Allocated physical runs indexed by `start_block -> RefRun` for O(log N) CoW split/merge.
+    ref_runs: RBTree<u64, RefRun>,
     /// Binary min-heap of quarantined runs `(wal_seq, start_block, count)` (H1).
     deferred: KVec<(u64, u64, u64)>,
 }
 
 impl AllocGroupInner {
     fn new(start_block: u64, total_blocks: u64) -> Result<Self> {
-        let mut free_runs = KVec::with_capacity(64, GFP_KERNEL)?;
+        let _nofs = NofsGuard::new();
+        let mut free_by_offset = RBTree::new();
+        let mut free_by_len = RBTree::new();
         if total_blocks > 0 {
-            free_runs.push(
-                FreeRun {
-                    start: start_block,
-                    len: total_blocks,
-                },
-                GFP_KERNEL,
-            )?;
+            free_by_offset.try_create_and_insert(start_block, total_blocks, GFP_KERNEL)?;
+            free_by_len.try_create_and_insert((total_blocks, start_block), (), GFP_KERNEL)?;
         }
-        let ref_runs = KVec::with_capacity(64, GFP_KERNEL)?;
+        let ref_runs = RBTree::new();
         let deferred = KVec::with_capacity(64, GFP_KERNEL)?;
         Ok(Self {
             start_block,
             total_blocks,
             free_blocks: total_blocks,
-            free_runs,
+            free_by_offset,
+            free_by_len,
             ref_runs,
             deferred,
         })
@@ -107,181 +127,228 @@ impl AllocGroupInner {
         top
     }
 
-    /// Allocate `count` contiguous 4 KiB blocks (first/best fit) with refcount = 1.
+    /// Allocate `count` contiguous 4 KiB blocks (best-fit O(log N)) with refcount = 1.
     fn alloc_contiguous(&mut self, count: u64) -> Result<Option<u64>> {
         if count == 0 || self.free_blocks < count {
             return Ok(None);
         }
-        let mut best_idx: Option<usize> = None;
-        let mut best_len: u64 = u64::MAX;
-        for (i, r) in self.free_runs.iter().enumerate() {
-            if r.len >= count && r.len < best_len {
-                best_idx = Some(i);
-                best_len = r.len;
-                if r.len == count {
-                    break;
-                }
-            }
-        }
-        let Some(idx) = best_idx else {
+        let Some((ext_len, ext_start)) = self
+            .free_by_len
+            .cursor_lower_bound(&(count, 0))
+            .map(|c| *c.current().0)
+        else {
             return Ok(None);
         };
-        let saved = self.free_runs[idx];
-        let start = saved.start;
-        // Reserve ref_run slot BEFORE mutating free_runs so ENOMEM cannot leave partial state.
-        self.ref_runs.reserve(1, GFP_KERNEL)?;
 
-        if saved.len == count {
-            let _ = self.free_runs.remove(idx);
-        } else {
-            self.free_runs[idx].start += count;
-            self.free_runs[idx].len -= count;
+        // Pre-allocate RefRun node BEFORE mutating free trees so ENOMEM cannot leave partial state.
+        let _nofs = NofsGuard::new();
+        let ref_res = RBTreeNodeReservation::<u64, RefRun>::new(GFP_KERNEL)?;
+
+        let len_node = self.free_by_len.remove_node(&(ext_len, ext_start));
+        let off_node = self.free_by_offset.remove_node(&ext_start);
+
+        if ext_len > count {
+            let rem_start = ext_start + count;
+            let rem_len = ext_len - count;
+            if let Some(n) = off_node {
+                let _ = self
+                    .free_by_offset
+                    .insert(n.into_reservation().into_node(rem_start, rem_len));
+            } else {
+                self.free_by_offset
+                    .try_create_and_insert(rem_start, rem_len, GFP_KERNEL)?;
+            }
+            if let Some(n) = len_node {
+                let _ = self
+                    .free_by_len
+                    .insert(n.into_reservation().into_node((rem_len, rem_start), ()));
+            } else {
+                self.free_by_len
+                    .try_create_and_insert((rem_len, rem_start), (), GFP_KERNEL)?;
+            }
         }
+
         self.free_blocks -= count;
-        self.insert_ref_run(start, count, 1)?;
-        Ok(Some(start))
+        self.insert_ref_run_with_res(ext_start, count, 1, ref_res);
+        Ok(Some(ext_start))
     }
 
-    fn insert_ref_run(&mut self, start: u64, len: u64, refcount: u32) -> Result {
-        let pos = self
-            .ref_runs
-            .binary_search_by_key(&start, |r| r.start)
-            .unwrap_or_else(|p| p);
-        if pos > 0 {
-            let prev = &mut self.ref_runs[pos - 1];
-            if prev.start + prev.len == start && prev.refcount == refcount {
-                prev.len += len;
-                if pos < self.ref_runs.len() {
-                    let next = self.ref_runs[pos];
-                    if self.ref_runs[pos - 1].start + self.ref_runs[pos - 1].len == next.start
-                        && next.refcount == refcount
-                    {
-                        self.ref_runs[pos - 1].len += next.len;
-                        let _ = self.ref_runs.remove(pos);
+    fn insert_ref_run_with_res(
+        &mut self,
+        mut start: u64,
+        mut len: u64,
+        refcount: u32,
+        mut res: RBTreeNodeReservation<u64, RefRun>,
+    ) {
+        if let Some((prev_start, prev_run)) = rb_find_lt(&mut self.ref_runs, start) {
+            if prev_start + prev_run.len == start && prev_run.refcount == refcount {
+                if let Some(prev_mut) = self.ref_runs.get_mut(&prev_start) {
+                    prev_mut.len += len;
+                }
+                start = prev_start;
+                len += prev_run.len;
+                let end = start + len;
+                if let Some(&next_run) = self.ref_runs.get(&end) {
+                    if next_run.refcount == refcount {
+                        let _ = self.ref_runs.remove(&end);
+                        if let Some(prev_mut) = self.ref_runs.get_mut(&start) {
+                            prev_mut.len += next_run.len;
+                        }
                     }
                 }
-                return Ok(());
+                return;
             }
         }
-        if pos < self.ref_runs.len() {
-            let next = &mut self.ref_runs[pos];
-            if start + len == next.start && next.refcount == refcount {
-                next.start = start;
-                next.len += len;
-                return Ok(());
+
+        let end = start + len;
+        if let Some(&next_run) = self.ref_runs.get(&end) {
+            if next_run.refcount == refcount {
+                if let Some(next_node) = self.ref_runs.remove_node(&end) {
+                    res = next_node.into_reservation();
+                }
+                len += next_run.len;
             }
         }
-        kvec_insert(&mut self.ref_runs, pos, RefRun { start, len, refcount }, GFP_KERNEL)
+
+        let _ = self.ref_runs.insert(res.into_node(start, RefRun { len, refcount }));
     }
 
-    fn free_range_raw(&mut self, start: u64, len: u64) -> Result {
+    fn free_range_raw_with_res(
+        &mut self,
+        mut start: u64,
+        mut len: u64,
+        mut off_res: RBTreeNodeReservation<u64, u64>,
+        mut len_res: RBTreeNodeReservation<(u64, u64), ()>,
+    ) {
         if len == 0 {
-            return Ok(());
-        }
-        let pos = self
-            .free_runs
-            .binary_search_by_key(&start, |r| r.start)
-            .unwrap_or_else(|p| p);
-
-        let merge_left =
-            pos > 0 && self.free_runs[pos - 1].start + self.free_runs[pos - 1].len == start;
-        let merge_right = pos < self.free_runs.len() && start + len == self.free_runs[pos].start;
-
-        match (merge_left, merge_right) {
-            (true, true) => {
-                let right_len = self.free_runs[pos].len;
-                self.free_runs[pos - 1].len += len + right_len;
-                let _ = self.free_runs.remove(pos);
-            }
-            (true, false) => {
-                self.free_runs[pos - 1].len += len;
-            }
-            (false, true) => {
-                self.free_runs[pos].start = start;
-                self.free_runs[pos].len += len;
-            }
-            (false, false) => {
-                kvec_insert(&mut self.free_runs, pos, FreeRun { start, len }, GFP_KERNEL)?;
-            }
+            return;
         }
         self.free_blocks += len;
-        Ok(())
+
+        if let Some((prev_start, prev_len)) = rb_find_lt(&mut self.free_by_offset, start) {
+            if prev_start + prev_len == start {
+                if let Some(n) = self.free_by_offset.remove_node(&prev_start) {
+                    off_res = n.into_reservation();
+                }
+                if let Some(n) = self.free_by_len.remove_node(&(prev_len, prev_start)) {
+                    len_res = n.into_reservation();
+                }
+                start = prev_start;
+                len += prev_len;
+            }
+        }
+
+        let end = start + len;
+        if let Some(&next_len) = self.free_by_offset.get(&end) {
+            if let Some(n) = self.free_by_offset.remove_node(&end) {
+                off_res = n.into_reservation();
+            }
+            if let Some(n) = self.free_by_len.remove_node(&(next_len, end)) {
+                len_res = n.into_reservation();
+            }
+            len += next_len;
+        }
+
+        let _ = self.free_by_offset.insert(off_res.into_node(start, len));
+        let _ = self.free_by_len.insert(len_res.into_node((len, start), ()));
     }
 
     fn mark_allocated_from_free(&mut self, start: u64, count: u64) -> Result {
+        let _nofs = NofsGuard::new();
         let end = start.checked_add(count).ok_or(EINVAL)?;
-        let mut i = self
-            .free_runs
-            .binary_search_by_key(&start, |r| r.start)
-            .unwrap_or_else(|p| p.saturating_sub(1));
+        let mut hits: KVec<(u64, u64)> = KVec::new();
 
-        while i < self.free_runs.len() {
-            let r = self.free_runs[i];
-            if r.start >= end {
+        if let Some((f_start, f_len)) = rb_find_lt(&mut self.free_by_offset, start) {
+            if f_start + f_len > start {
+                hits.push((f_start, f_len), GFP_KERNEL)?;
+            }
+        }
+        let mut cur_opt = self.free_by_offset.cursor_lower_bound(&start);
+        while let Some(cur) = cur_opt {
+            let (&f_start, &f_len) = cur.current();
+            if f_start >= end {
                 break;
             }
-            let r_end = r.start + r.len;
-            if r_end <= start {
-                i += 1;
-                continue;
-            }
-            let ov_s = start.max(r.start);
-            let ov_e = end.min(r_end);
+            hits.push((f_start, f_len), GFP_KERNEL)?;
+            cur_opt = cur.move_next();
+        }
 
-            if ov_s > r.start && ov_e < r_end {
-                kvec_insert(
-                    &mut self.free_runs,
-                    i + 1,
-                    FreeRun {
-                        start: ov_e,
-                        len: r_end - ov_e,
-                    },
-                    GFP_KERNEL,
-                )?;
-                self.free_runs[i].len = ov_s - r.start;
-                i += 2;
-            } else if ov_s > r.start {
-                self.free_runs[i].len = ov_s - r.start;
-                i += 1;
-            } else if ov_e < r_end {
-                self.free_runs[i].start = ov_e;
-                self.free_runs[i].len = r_end - ov_e;
-                i += 1;
-            } else {
-                let _ = self.free_runs.remove(i);
+        for &(f_start, f_len) in hits.iter() {
+            let f_end = f_start + f_len;
+            let _ = self.free_by_offset.remove(&f_start);
+            let _ = self.free_by_len.remove(&(f_len, f_start));
+            if f_start < start {
+                let left_len = start - f_start;
+                self.free_by_offset
+                    .try_create_and_insert(f_start, left_len, GFP_KERNEL)?;
+                self.free_by_len
+                    .try_create_and_insert((left_len, f_start), (), GFP_KERNEL)?;
             }
-            self.free_blocks -= ov_e - ov_s;
+            if f_end > end {
+                let right_len = f_end - end;
+                self.free_by_offset
+                    .try_create_and_insert(end, right_len, GFP_KERNEL)?;
+                self.free_by_len
+                    .try_create_and_insert((right_len, end), (), GFP_KERNEL)?;
+            }
+            self.free_blocks -= f_end.min(end) - f_start.max(start);
         }
         Ok(())
+    }
+
+    fn split_ref_at_with_res(
+        &mut self,
+        split_at: u64,
+        res: Option<RBTreeNodeReservation<u64, RefRun>>,
+    ) -> Option<RBTreeNodeReservation<u64, RefRun>> {
+        let Some((r_start, r_run)) = rb_find_lt(&mut self.ref_runs, split_at) else {
+            return res;
+        };
+        let r_end = r_start + r_run.len;
+        if r_end > split_at {
+            if let Some(r_mut) = self.ref_runs.get_mut(&r_start) {
+                r_mut.len = split_at - r_start;
+            }
+            let right_run = RefRun {
+                len: r_end - split_at,
+                refcount: r_run.refcount,
+            };
+            if let Some(r) = res {
+                let _ = self.ref_runs.insert(r.into_node(split_at, right_run));
+                return None;
+            } else {
+                let _ = self
+                    .ref_runs
+                    .try_create_and_insert(split_at, right_run, GFP_KERNEL);
+                return None;
+            }
+        }
+        res
     }
 
     fn split_ref_at(&mut self, split_at: u64) -> Result {
-        let pos = match self.ref_runs.binary_search_by_key(&split_at, |r| r.start) {
-            Ok(_) => return Ok(()),
-            Err(p) => p,
-        };
-        if pos == 0 {
+        let Some((r_start, r_run)) = rb_find_lt(&mut self.ref_runs, split_at) else {
             return Ok(());
-        }
-        let r = self.ref_runs[pos - 1];
-        let r_end = r.start + r.len;
+        };
+        let r_end = r_start + r_run.len;
         if r_end > split_at {
-            kvec_insert(
-                &mut self.ref_runs,
-                pos,
+            let _nofs = NofsGuard::new();
+            let res = RBTreeNodeReservation::<u64, RefRun>::new(GFP_KERNEL)?;
+            if let Some(r_mut) = self.ref_runs.get_mut(&r_start) {
+                r_mut.len = split_at - r_start;
+            }
+            let _ = self.ref_runs.insert(res.into_node(
+                split_at,
                 RefRun {
-                    start: split_at,
                     len: r_end - split_at,
-                    refcount: r.refcount,
+                    refcount: r_run.refcount,
                 },
-                GFP_KERNEL,
-            )?;
-            self.ref_runs[pos - 1].len = split_at - r.start;
+            ));
         }
         Ok(())
     }
 
-    fn is_exclusive_range(&self, start: u64, count: u64) -> bool {
+    fn is_exclusive_range(&mut self, start: u64, count: u64) -> bool {
         if count == 0 {
             return true;
         }
@@ -289,21 +356,15 @@ impl AllocGroupInner {
             return false;
         };
         let mut cur = start;
-        let mut idx = match self.ref_runs.binary_search_by_key(&cur, |r| r.start) {
-            Ok(i) => i,
-            Err(0) => return false,
-            Err(i) => i - 1,
-        };
         while cur < end {
-            if idx >= self.ref_runs.len() {
+            let Some((r_start, r_run)) = rb_find_le(&mut self.ref_runs, cur) else {
+                return false;
+            };
+            let r_end = r_start + r_run.len;
+            if r_end <= cur || r_run.refcount != 1 {
                 return false;
             }
-            let r = self.ref_runs[idx];
-            if r.start > cur || r.start + r.len <= cur || r.refcount != 1 {
-                return false;
-            }
-            cur = end.min(r.start + r.len);
-            idx += 1;
+            cur = end.min(r_end);
         }
         true
     }
@@ -312,6 +373,7 @@ impl AllocGroupInner {
         if count == 0 {
             return Ok(());
         }
+        let _nofs = NofsGuard::new();
         let end = start.checked_add(count).ok_or(EINVAL)?;
         if mark_from_free {
             self.mark_allocated_from_free(start, count)?;
@@ -321,30 +383,26 @@ impl AllocGroupInner {
 
         let mut cur = start;
         while cur < end {
-            match self.ref_runs.binary_search_by_key(&cur, |r| r.start) {
-                Ok(idx) => {
-                    self.ref_runs[idx].refcount = self.ref_runs[idx].refcount.saturating_add(1);
-                    cur = self.ref_runs[idx].start + self.ref_runs[idx].len;
-                }
-                Err(idx) => {
-                    let next_s = if idx < self.ref_runs.len() {
-                        self.ref_runs[idx].start.min(end)
-                    } else {
-                        end
-                    };
-                    let seg_len = next_s - cur;
-                    kvec_insert(
-                        &mut self.ref_runs,
-                        idx,
-                        RefRun {
-                            start: cur,
-                            len: seg_len,
-                            refcount: 1,
-                        },
-                        GFP_KERNEL,
-                    )?;
-                    cur = next_s;
-                }
+            if let Some(r_mut) = self.ref_runs.get_mut(&cur) {
+                let seg_end = (cur + r_mut.len).min(end);
+                r_mut.refcount = r_mut.refcount.saturating_add(1);
+                cur = seg_end;
+            } else {
+                let next_s = self
+                    .ref_runs
+                    .cursor_lower_bound(&cur)
+                    .map(|c| (*c.current().0).min(end))
+                    .unwrap_or(end);
+                let seg_len = next_s - cur;
+                self.ref_runs.try_create_and_insert(
+                    cur,
+                    RefRun {
+                        len: seg_len,
+                        refcount: 1,
+                    },
+                    GFP_KERNEL,
+                )?;
+                cur = next_s;
             }
         }
         Ok(())
@@ -361,50 +419,133 @@ impl AllocGroupInner {
         if count == 0 {
             return Ok(0);
         }
+        let _nofs = NofsGuard::new();
         let end = start.checked_add(count).ok_or(EINVAL)?;
-        self.split_ref_at(start)?;
-        self.split_ref_at(end)?;
 
-        let start_idx = self
-            .ref_runs
-            .binary_search_by_key(&start, |r| r.start)
-            .unwrap_or_else(|p| p);
+        // Pre-reserve 2 split nodes BEFORE mutating so ENOMEM cannot leave partial state.
+        let mut split_res1 = if rb_find_lt(&mut self.ref_runs, start)
+            .is_some_and(|(rs, rr)| rs + rr.len > start)
+        {
+            Some(RBTreeNodeReservation::<u64, RefRun>::new(GFP_KERNEL)?)
+        } else {
+            None
+        };
+        let mut split_res2 = if rb_find_lt(&mut self.ref_runs, end)
+            .is_some_and(|(rs, rr)| rs + rr.len > end)
+        {
+            Some(RBTreeNodeReservation::<u64, RefRun>::new(GFP_KERNEL)?)
+        } else {
+            None
+        };
 
-        // Count zero-ref segments and pre-reserve capacity so we cannot fail mid-mutation.
+        // Pre-collect affected keys/counts BEFORE mutating so deferred/free reservations precede mutation.
+        let mut stack_keys = [0u64; 8];
+        let mut stack_len = 0usize;
+        let mut overflow_keys: Option<KVec<u64>> = None;
         let mut zero_runs = 0usize;
-        let mut scan = start_idx;
-        while scan < self.ref_runs.len() && self.ref_runs[scan].start < end {
-            if self.ref_runs[scan].refcount <= 1 {
+
+        if let Some((rs, rr)) = rb_find_lt(&mut self.ref_runs, start) {
+            if rs + rr.len > start && rr.refcount <= 1 {
                 zero_runs += 1;
             }
-            scan += 1;
         }
+        let mut cur_opt = self.ref_runs.cursor_lower_bound(&start);
+        while let Some(cur) = cur_opt {
+            let (&k, &v) = cur.current();
+            if k >= end {
+                break;
+            }
+            if v.refcount <= 1 {
+                zero_runs += 1;
+            }
+            if let Some(ref mut ov) = overflow_keys {
+                ov.push(k, GFP_KERNEL)?;
+            } else if stack_len < stack_keys.len() {
+                stack_keys[stack_len] = k;
+                stack_len += 1;
+            } else {
+                let mut ov = KVec::with_capacity(16, GFP_KERNEL)?;
+                ov.extend_from_slice(&stack_keys, GFP_KERNEL)?;
+                ov.push(k, GFP_KERNEL)?;
+                overflow_keys = Some(ov);
+            }
+            cur_opt = cur.move_next();
+        }
+
+        let mut free_res_pairs: KVec<(
+            RBTreeNodeReservation<u64, u64>,
+            RBTreeNodeReservation<(u64, u64), ()>,
+        )> = KVec::new();
         if zero_runs > 0 {
             if defer_seq.is_some() {
                 self.deferred.reserve(zero_runs, GFP_KERNEL)?;
             } else {
-                self.free_runs.reserve(zero_runs, GFP_KERNEL)?;
+                free_res_pairs.reserve(zero_runs, GFP_KERNEL)?;
+                for _ in 0..zero_runs {
+                    let r1 = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?;
+                    let r2 = RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL)?;
+                    free_res_pairs.push((r1, r2), GFP_KERNEL)?;
+                }
             }
         }
 
-        let mut idx = start_idx;
+        // Now perform all mutations infallibly using pre-reserved nodes/buffers.
+        let mut had_split_start = false;
+        if let Some(r) = split_res1.take() {
+            let leftover = self.split_ref_at_with_res(start, Some(r));
+            had_split_start = leftover.is_none();
+        }
+        let mut had_split_end = false;
+        if let Some(r) = split_res2.take() {
+            let leftover = self.split_ref_at_with_res(end, Some(r));
+            had_split_end = leftover.is_none();
+        }
+
         let mut deferred_added = 0u64;
-        while idx < self.ref_runs.len() && self.ref_runs[idx].start < end {
-            if self.ref_runs[idx].refcount <= 1 {
-                if let Ok(r) = self.ref_runs.remove(idx) {
-                    if let Some(seq) = defer_seq {
-                        self.heap_push((seq, r.start, r.len))?;
-                        deferred_added += r.len;
-                    } else {
-                        self.free_range_raw(r.start, r.len)?;
-                    }
-                }
-            } else {
-                self.ref_runs[idx].refcount -= 1;
-                idx += 1;
+        if had_split_start {
+            // `start` was newly created by splitting `[rs..rs+len)` at `start`.
+            let _ = self.process_dec_key(start, defer_seq, &mut free_res_pairs, &mut deferred_added);
+        }
+        let _ = had_split_end;
+        let keys_slice: &[u64] = match overflow_keys.as_ref() {
+            Some(v) => v.as_slice(),
+            None => &stack_keys[..stack_len],
+        };
+        for &k in keys_slice {
+            if k >= start && k < end {
+                let _ = self.process_dec_key(k, defer_seq, &mut free_res_pairs, &mut deferred_added);
             }
         }
         Ok(deferred_added)
+    }
+
+    fn process_dec_key(
+        &mut self,
+        k: u64,
+        defer_seq: Option<u64>,
+        free_res_pairs: &mut KVec<(
+            RBTreeNodeReservation<u64, u64>,
+            RBTreeNodeReservation<(u64, u64), ()>,
+        )>,
+        deferred_added: &mut u64,
+    ) -> bool {
+        let Some(entry) = self.ref_runs.find_mut(&k) else {
+            return false;
+        };
+        let run = *entry.get();
+        if run.refcount <= 1 {
+            let _ = entry.remove();
+            if let Some(seq) = defer_seq {
+                let _ = self.heap_push((seq, k, run.len));
+                *deferred_added += run.len;
+            } else if let Some((off_r, len_r)) = free_res_pairs.pop() {
+                self.free_range_raw_with_res(k, run.len, off_r, len_r);
+            }
+            true
+        } else {
+            entry.into_mut().refcount -= 1;
+            false
+        }
     }
 }
 
@@ -428,11 +569,25 @@ impl AllocGroup {
     #[inline]
     fn with_lock<R>(&self, f: impl FnOnce(&mut AllocGroupInner) -> R) -> R {
         let _nofs = NofsGuard::new();
+        // SAFETY: `self.lock` is initialized at mount; `self.inner` is solely guarded by `self.lock`.
         unsafe {
             bindings::granfs_mutex_lock(self.lock.get());
             let res = f(&mut *self.inner.get());
             bindings::granfs_mutex_unlock(self.lock.get());
             res
+        }
+    }
+
+    #[inline]
+    fn try_with_lock<R>(&self, f: impl FnOnce(&mut AllocGroupInner) -> R) -> Option<R> {
+        let _nofs = NofsGuard::new();
+        // SAFETY: `self.lock` is initialized at mount; `self.inner` is solely guarded by `self.lock`.
+        if unsafe { bindings::granfs_mutex_trylock(self.lock.get()) } {
+            let res = f(unsafe { &mut *self.inner.get() });
+            unsafe { bindings::granfs_mutex_unlock(self.lock.get()) };
+            Some(res)
+        } else {
+            None
         }
     }
 }
@@ -539,11 +694,20 @@ impl ExtentAllocator {
         }
         let n = self.groups.len();
         let start_ag = (hint as usize) % n;
-        for i in 0..n {
-            let ag = &self.groups[(start_ag + i) % n];
-            if let Some(blk) = ag.with_lock(|g| g.alloc_contiguous(count))? {
-                self.free_blocks_total.fetch_sub(count, Ordering::Relaxed);
-                return Ok(blk);
+        for pass in 0..2 {
+            for i in 0..n {
+                let ag = &self.groups[(start_ag + i) % n];
+                let res_opt = if pass == 0 {
+                    ag.try_with_lock(|g| g.alloc_contiguous(count))
+                } else {
+                    Some(ag.with_lock(|g| g.alloc_contiguous(count)))
+                };
+                if let Some(res) = res_opt {
+                    if let Some(blk) = res? {
+                        self.free_blocks_total.fetch_sub(count, Ordering::Relaxed);
+                        return Ok(blk);
+                    }
+                }
             }
         }
         Err(ENOSPC)
@@ -692,11 +856,17 @@ impl ExtentAllocator {
                             if seq > durable_seq {
                                 break;
                             }
-                            if g.free_runs.reserve(1, GFP_KERNEL).is_err() {
+                            let Ok(off_res) = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)
+                            else {
                                 break;
-                            }
+                            };
+                            let Ok(len_res) =
+                                RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL)
+                            else {
+                                break;
+                            };
                             let _ = g.heap_pop();
-                            let _ = g.free_range_raw(start, n);
+                            g.free_range_raw_with_res(start, n, off_res, len_res);
                             freed_cnt += n;
                             if !discard_bdev.is_null() {
                                 let _ = to_discard.push((start, n), GFP_KERNEL);
@@ -786,10 +956,10 @@ impl ExtentAllocator {
         for ag in self.groups.iter() {
             let mut runs: KVec<(u64, u64)> = KVec::new();
             let cap_res = ag.with_lock(|g| -> Result {
-                for r in g.free_runs.iter() {
-                    if r.len >= min_blks {
-                        let rs = r.start * BLOCK_SIZE_U64;
-                        let re = (r.start + r.len) * BLOCK_SIZE_U64;
+                for (&r_start, &r_len) in g.free_by_offset.iter() {
+                    if r_len >= min_blks {
+                        let rs = r_start * BLOCK_SIZE_U64;
+                        let re = (r_start + r_len) * BLOCK_SIZE_U64;
                         let cs = rs.max(start_byte);
                         let ce = re.min(end_byte);
                         if ce > cs && (ce - cs) >= minlen_bytes.max(BLOCK_SIZE_U64) {

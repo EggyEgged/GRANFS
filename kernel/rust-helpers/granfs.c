@@ -7,6 +7,7 @@
 #include <linux/bio.h>
 #include <linux/blkdev.h>
 #include <linux/capability.h>
+#include <linux/completion.h>
 #include <linux/crc32.h>
 #include <linux/cred.h>
 #include <linux/dcache.h>
@@ -101,6 +102,16 @@ void rust_helper_granfs_inode_lock_shared(struct inode *inode)
 void rust_helper_granfs_inode_unlock_shared(struct inode *inode)
 {
 	inode_unlock_shared(inode);
+}
+
+bool rust_helper_granfs_inode_trylock_shared(struct inode *inode)
+{
+	return inode_trylock_shared(inode) != 0;
+}
+
+void rust_helper_granfs_inode_dio_wait(struct inode *inode)
+{
+	inode_dio_wait(inode);
 }
 
 void rust_helper_granfs_inode_init_owner(struct mnt_idmap *idmap,
@@ -215,6 +226,21 @@ bool rust_helper_granfs_kiocb_is_direct(const struct kiocb *iocb)
 	return (iocb->ki_flags & IOCB_DIRECT) != 0;
 }
 
+bool rust_helper_granfs_kiocb_is_nowait(const struct kiocb *iocb)
+{
+	return (iocb->ki_flags & IOCB_NOWAIT) != 0;
+}
+
+bool rust_helper_granfs_kiocb_is_append(const struct kiocb *iocb)
+{
+	return (iocb->ki_flags & IOCB_APPEND) != 0;
+}
+
+void *rust_helper_granfs_iomap_iter_private(const struct iomap *iomap)
+{
+	return container_of(iomap, struct iomap_iter, iomap)->private;
+}
+
 size_t rust_helper_granfs_iov_iter_count(const struct iov_iter *i)
 {
 	return iov_iter_count(i);
@@ -326,6 +352,128 @@ int rust_helper_granfs_bdev_write(struct block_device *bdev, u64 byte_offset,
 {
 	blk_opf_t opf = REQ_OP_WRITE | (sync_fua ? (REQ_SYNC | REQ_FUA) : 0);
 	return granfs_bdev_rw_pages(bdev, byte_offset, (void *)buf, len, opf);
+}
+
+struct granfs_plug_batch {
+	atomic_t remaining;
+	atomic_t err;
+	struct completion done;
+};
+
+struct granfs_plug_ctx {
+	struct granfs_plug_batch *batch;
+	int *seg_err;
+};
+
+static void granfs_plug_bio_end_io(struct bio *bio)
+{
+	struct granfs_plug_ctx *ctx = bio->bi_private;
+	struct granfs_plug_batch *batch = ctx->batch;
+	int err = blk_status_to_errno(bio->bi_status);
+
+	if (err) {
+		cmpxchg(ctx->seg_err, 0, err);
+		atomic_cmpxchg(&batch->err, 0, err);
+	}
+	bio_put(bio);
+	if (atomic_dec_and_test(&batch->remaining))
+		complete(&batch->done);
+}
+
+#define GRANFS_MAX_PLUG_SEGS 16
+
+int rust_helper_granfs_bdev_write_segs(struct block_device *bdev,
+				       const u64 *disk_offsets,
+				       const void *const *bufs,
+				       const size_t *lens,
+				       int *out_errs,
+				       size_t count,
+				       bool sync_fua)
+{
+	blk_opf_t opf = REQ_OP_WRITE | (sync_fua ? (REQ_SYNC | REQ_FUA) : 0);
+	size_t base = 0;
+
+	if (count == 0)
+		return 0;
+	if (count == 1) {
+		out_errs[0] = granfs_bdev_rw_pages(bdev, disk_offsets[0],
+						   (void *)bufs[0], lens[0], opf);
+		return out_errs[0];
+	}
+
+	while (base < count) {
+		size_t n = min_t(size_t, count - base, GRANFS_MAX_PLUG_SEGS);
+		struct granfs_plug_batch batch;
+		struct granfs_plug_ctx ctxs[GRANFS_MAX_PLUG_SEGS];
+		struct blk_plug plug;
+		size_t i;
+
+		atomic_set(&batch.remaining, 1);
+		atomic_set(&batch.err, 0);
+		init_completion(&batch.done);
+
+		blk_start_plug(&plug);
+		for (i = 0; i < n; i++) {
+			size_t idx = base + i;
+			const void *buf = bufs[idx];
+			u64 byte_offset = disk_offsets[idx];
+			size_t len = lens[idx];
+			size_t done = 0;
+			bool is_vm = is_vmalloc_addr(buf);
+
+			out_errs[idx] = 0;
+			ctxs[i].batch = &batch;
+			ctxs[i].seg_err = &out_errs[idx];
+
+			while (done < len) {
+				size_t chunk = min_t(size_t, len - done, 1024 * 1024);
+				unsigned long start_addr = (unsigned long)buf + done;
+				unsigned int nr_vecs = DIV_ROUND_UP(chunk + offset_in_page(start_addr), PAGE_SIZE);
+				struct bio *bio = bio_alloc(bdev, min_t(unsigned int, nr_vecs, BIO_MAX_VECS), opf, GFP_NOIO);
+				size_t added = 0;
+
+				if (!bio) {
+					cmpxchg(&out_errs[idx], 0, -ENOMEM);
+					atomic_cmpxchg(&batch.err, 0, -ENOMEM);
+					while (++i < n)
+						out_errs[base + i] = -ENOMEM;
+					goto finish_plug;
+				}
+
+				bio->bi_iter.bi_sector = (byte_offset + done) >> SECTOR_SHIFT;
+				bio->bi_private = &ctxs[i];
+				bio->bi_end_io = granfs_plug_bio_end_io;
+
+				while (added < chunk) {
+					unsigned long addr = start_addr + added;
+					unsigned int pg_off = offset_in_page(addr);
+					unsigned int seg = min_t(size_t, chunk - added, PAGE_SIZE - pg_off);
+					struct page *page = is_vm ? vmalloc_to_page((void *)addr) : virt_to_page((void *)addr);
+
+					if (bio_add_page(bio, page, seg, pg_off) != seg)
+						break;
+					added += seg;
+				}
+
+				atomic_inc(&batch.remaining);
+				submit_bio(bio);
+				done += added;
+			}
+		}
+finish_plug:
+		blk_finish_plug(&plug);
+		if (atomic_dec_and_test(&batch.remaining))
+			complete(&batch.done);
+		wait_for_completion_io(&batch.done);
+
+		if (atomic_read(&batch.err) != 0) {
+			for (i = base + n; i < count; i++)
+				out_errs[i] = -EIO;
+			return atomic_read(&batch.err);
+		}
+		base += n;
+	}
+	return 0;
 }
 
 int rust_helper_granfs_bdev_flush(struct block_device *bdev)

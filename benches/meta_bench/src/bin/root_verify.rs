@@ -556,5 +556,171 @@ fn main() {
         println!("[OK] H7 open-unlinked file I/O + evict_inode reclaim verified ({free_while_open} -> {free_after_close} free blocks)");
     }
 
+    // 16. Concurrent multi-threaded O_DIRECT CoW overwrite + CRC32C integrity check
+    {
+        const BLK: usize = 4096;
+        const TOTAL_BLKS: usize = 128; // 512 KiB
+        const HOT_BLKS: usize = 16;
+        const DISJOINT_THREADS: usize = 4;
+        const DISJOINT_BLKS_PER_T: usize = 16;
+
+        let p = base.join("concurrent_dio_cow.bin");
+        {
+            let mut f = File::create(&p).unwrap();
+            f.write_all(&vec![0xAAu8; TOTAL_BLKS * BLK]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Aligned page-sized buffer allocator helper (no extra crate needed)
+        let alloc_aligned = |nbytes: usize, fill: u8| -> (Vec<u8>, usize) {
+            let v = vec![fill; nbytes + BLK];
+            let mis = (v.as_ptr() as usize) & (BLK - 1);
+            let off = if mis == 0 { 0 } else { BLK - mis };
+            (v, off)
+        };
+
+        std::thread::scope(|s| {
+            // 4 threads hammering the SAME 16 hot 4 KiB blocks concurrently (H2 non-torn + CRC32C)
+            for tid in 0..4u8 {
+                let p_ref = &p;
+                s.spawn(move || {
+                    let fd = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(libc::O_DIRECT)
+                        .open(p_ref)
+                        .unwrap();
+                    let tag = 0x10u8 + tid;
+                    let (buf, off) = alloc_aligned(BLK, tag);
+                    for iter in 0..64usize {
+                        let blk = (iter * 7 + tid as usize) % HOT_BLKS;
+                        let pos = (blk * BLK) as libc::loff_t;
+                        let nw = unsafe {
+                            libc::pwrite(
+                                fd.as_raw_fd(),
+                                buf[off..off + BLK].as_ptr().cast(),
+                                BLK,
+                                pos,
+                            )
+                        };
+                        assert_eq!(nw, BLK as isize, "concurrent hot DIO pwrite failed: {}", std::io::Error::last_os_error());
+                    }
+                    // Multi-block 16 KiB aligned overwrite across hot boundary
+                    let (mbuf, moff) = alloc_aligned(4 * BLK, tag);
+                    let mpos = (((tid as usize) % 3) * 4 * BLK) as libc::loff_t;
+                    let nw = unsafe {
+                        libc::pwrite(
+                            fd.as_raw_fd(),
+                            mbuf[moff..moff + 4 * BLK].as_ptr().cast(),
+                            4 * BLK,
+                            mpos,
+                        )
+                    };
+                    assert_eq!(nw, (4 * BLK) as isize, "concurrent multi-block DIO pwrite failed");
+                });
+            }
+
+            // 4 threads writing DISJOINT 16-block regions concurrently
+            for dt in 0..DISJOINT_THREADS {
+                let p_ref = &p;
+                s.spawn(move || {
+                    let fd = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(libc::O_DIRECT)
+                        .open(p_ref)
+                        .unwrap();
+                    let base_blk = HOT_BLKS + dt * DISJOINT_BLKS_PER_T;
+                    for b in 0..DISJOINT_BLKS_PER_T {
+                        let tag = 0x50u8 + ((dt as u8) << 4) + (b as u8);
+                        let (buf, off) = alloc_aligned(BLK, tag);
+                        let pos = ((base_blk + b) * BLK) as libc::loff_t;
+                        let nw = unsafe {
+                            libc::pwrite(
+                                fd.as_raw_fd(),
+                                buf[off..off + BLK].as_ptr().cast(),
+                                BLK,
+                                pos,
+                            )
+                        };
+                        assert_eq!(nw, BLK as isize, "concurrent disjoint DIO pwrite failed");
+                    }
+                });
+            }
+        });
+
+        let sync_f = OpenOptions::new().read(true).write(true).open(&p).unwrap();
+        sync_f.sync_all().unwrap();
+        drop(sync_f);
+
+        // Read back via BOTH buffered I/O (triggers per-4K CRC32C verification) AND O_DIRECT
+        let buf_data = std::fs::read(&p).unwrap();
+        assert_eq!(buf_data.len(), TOTAL_BLKS * BLK);
+
+        let dio_r = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&p)
+            .unwrap();
+        let (mut rback, roff) = alloc_aligned(TOTAL_BLKS * BLK, 0);
+        let mut rdone = 0usize;
+        while rdone < TOTAL_BLKS * BLK {
+            let nr = unsafe {
+                libc::pread(
+                    dio_r.as_raw_fd(),
+                    rback[roff + rdone..].as_mut_ptr().cast(),
+                    TOTAL_BLKS * BLK - rdone,
+                    rdone as libc::loff_t,
+                )
+            };
+            assert!(nr > 0, "concurrent DIO pread failed: {}", std::io::Error::last_os_error());
+            rdone += nr as usize;
+        }
+        assert_eq!(
+            &buf_data[..],
+            &rback[roff..roff + TOTAL_BLKS * BLK],
+            "buffered CRC-verified read diverged from O_DIRECT read!"
+        );
+
+        // Hot blocks [0..HOT_BLKS): each 4 KiB block must be strictly non-torn (uniform valid tag)
+        for blk in 0..HOT_BLKS {
+            let slice = &buf_data[blk * BLK..(blk + 1) * BLK];
+            let first = slice[0];
+            assert!(
+                (0x10..=0x13).contains(&first) || first == 0xAA,
+                "unexpected tag {first:#x} in hot block {blk}"
+            );
+            assert!(
+                slice.iter().all(|&b| b == first),
+                "TORN 4 KiB BLOCK detected in concurrent O_DIRECT block {blk}!"
+            );
+        }
+
+        // Disjoint blocks: exact deterministic pattern
+        for dt in 0..DISJOINT_THREADS {
+            let base_blk = HOT_BLKS + dt * DISJOINT_BLKS_PER_T;
+            for b in 0..DISJOINT_BLKS_PER_T {
+                let expected = 0x50u8 + ((dt as u8) << 4) + (b as u8);
+                let slice = &buf_data[(base_blk + b) * BLK..(base_blk + b + 1) * BLK];
+                assert!(
+                    slice.iter().all(|&byte| byte == expected),
+                    "disjoint DIO block {} mismatch (got {:#x}, expected {expected:#x})",
+                    base_blk + b,
+                    slice[0]
+                );
+            }
+        }
+
+        // Untouched tail [80..128): still 0xAA
+        let untouched_start = (HOT_BLKS + DISJOINT_THREADS * DISJOINT_BLKS_PER_T) * BLK;
+        assert!(
+            buf_data[untouched_start..].iter().all(|&b| b == 0xAA),
+            "concurrent DIO corrupted untouched tail blocks!"
+        );
+
+        std::fs::remove_file(&p).unwrap();
+        println!("[OK] Concurrent 8-thread O_DIRECT CoW overwrite + CRC32C + non-torn 4K verified");
+    }
+
     println!("ALL ROOT_VERIFY SECURITY & POSIX CHECKS PASSED!");
 }
