@@ -21,13 +21,7 @@ pub struct CheckpointData {
 /// `sb` is only updated once the new superblock is durable: on any error (including
 /// `FsError::NoSpace` when the checkpoint does not fit its slot) `*sb` is left untouched, so the
 /// in-memory superblock never runs ahead of what is on disk.
-pub fn write_checkpoint(
-    dev: &BlockDevice,
-    sb: &mut Superblock,
-    data: &CheckpointData,
-    new_wal_head_seq: u64,
-    wal_epoch: u64,
-) -> FsResult<()> {
+pub fn encode_checkpoint_payload(data: &CheckpointData) -> Vec<u8> {
     let mut w = BinWriter::with_capacity(data.inodes.len() * 128 + 1024);
     w.write_u64(data.next_ino);
     w.write_u32(data.inodes.len() as u32);
@@ -38,8 +32,17 @@ pub fn write_checkpoint(
     for snap in &data.snapshots {
         snap.encode(&mut w);
     }
+    w.into_vec()
+}
 
-    let raw = w.into_vec();
+pub fn write_checkpoint(
+    dev: &BlockDevice,
+    sb: &mut Superblock,
+    data: &CheckpointData,
+    new_wal_head_seq: u64,
+    wal_epoch: u64,
+) -> FsResult<()> {
+    let raw = encode_checkpoint_payload(data);
     let compressed = lz4_flex::block::compress(&raw);
     let total_len = CHECKPOINT_HEADER_LEN + compressed.len();
     let aligned_len = align_up(total_len, BLOCK_SIZE_USIZE);

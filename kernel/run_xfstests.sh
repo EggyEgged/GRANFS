@@ -128,7 +128,8 @@ if [ "$USE_LOCKDEP" -eq 1 ]; then
         "$ROOT_DIR/kernel/apply_kernel_patch.sh" >/dev/null
         make -C "$KDIR" -j"$(nproc)" LLVM=1 bzImage
         cp -f "$KDIR/arch/x86/boot/bzImage" "$LOCKDEP_BZ"
-        cp -p "$LOCKDEP_OUT/saved.config" "$KDIR/.config"
+        cp -f "$LOCKDEP_OUT/saved.config" "$KDIR/.config"
+        touch "$KDIR/.config"
         make -C "$KDIR" LLVM=1 olddefconfig >/dev/null
         make -C "$KDIR" -j"$(nproc)" LLVM=1 bzImage
         trap - EXIT

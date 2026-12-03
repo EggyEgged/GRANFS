@@ -5,7 +5,8 @@
 use crate::format::{NofsGuard, BLOCK_SIZE_U64};
 use crate::wal::KernelWal;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use kernel::alloc::KVec;
 use kernel::bindings;
 use kernel::prelude::*;
@@ -592,13 +593,33 @@ impl AllocGroup {
     }
 }
 
-/// Sharded Allocation Group extent allocator with O(log N) CoW refcounts and H1 deferred-free queues.
+pub const MAX_ALLOC_GROUPS: usize = 64;
+
+/// Pre-allocated, rollback-safe online grow plan built under `GFP_NOFS` before mutating state.
+pub struct GrowPlan {
+    pub new_total_data_blocks: u64,
+    pub added_blocks: u64,
+    pub old_groups: usize,
+    pub new_groups: usize,
+    extend_last: Option<(
+        u64,
+        u64,
+        RBTreeNodeReservation<u64, u64>,
+        RBTreeNodeReservation<(u64, u64), ()>,
+    )>,
+    new_ags: KVec<(u64, KBox<AllocGroup>)>,
+}
+
+/// Sharded Allocation Group extent allocator with O(log N) CoW refcounts, H1 deferred-free queues,
+/// and lock-free-safe online expansion up to `MAX_ALLOC_GROUPS` (64).
 pub struct ExtentAllocator {
     data_start_block: u64,
-    total_data_blocks: u64,
+    total_data_blocks: AtomicU64,
     ag_size_blocks: u64,
-    groups: KVec<AllocGroup>,
-    group_min_seq: KVec<AtomicU64>,
+    active_groups: AtomicUsize,
+    groups: [AtomicPtr<AllocGroup>; MAX_ALLOC_GROUPS],
+    ag_starts: [AtomicU64; MAX_ALLOC_GROUPS],
+    group_min_seq: [AtomicU64; MAX_ALLOC_GROUPS],
     free_blocks_total: AtomicU64,
     deferred_blocks: AtomicU64,
     global_min_seq: AtomicU64,
@@ -609,14 +630,40 @@ pub struct ExtentAllocator {
 unsafe impl Send for ExtentAllocator {}
 unsafe impl Sync for ExtentAllocator {}
 
+impl Drop for ExtentAllocator {
+    fn drop(&mut self) {
+        for slot in self.groups.iter() {
+            let ptr = slot.swap(ptr::null_mut(), Ordering::AcqRel);
+            if !ptr.is_null() {
+                // SAFETY: Every non-null slot in `self.groups` was allocated via `KBox::into_raw`
+                // and is owned exclusively by this `ExtentAllocator`.
+                drop(unsafe { KBox::from_raw(ptr) });
+            }
+        }
+    }
+}
+
 impl ExtentAllocator {
     pub fn new(data_start_block: u64, total_blocks: u64, num_groups: u32) -> Result<Self> {
         let total_data_blocks = total_blocks.saturating_sub(data_start_block);
-        let num_groups = (num_groups as usize).clamp(1, 64);
+        let num_groups = (num_groups as usize).clamp(1, MAX_ALLOC_GROUPS);
         let ag_size = (total_data_blocks / num_groups as u64).max(1);
 
-        let mut groups = KVec::with_capacity(num_groups, GFP_KERNEL)?;
-        let mut group_min_seq = KVec::with_capacity(num_groups, GFP_KERNEL)?;
+        let alloc = Self {
+            data_start_block,
+            total_data_blocks: AtomicU64::new(total_data_blocks),
+            ag_size_blocks: ag_size,
+            active_groups: AtomicUsize::new(num_groups),
+            groups: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ALLOC_GROUPS],
+            ag_starts: [const { AtomicU64::new(0) }; MAX_ALLOC_GROUPS],
+            group_min_seq: [const { AtomicU64::new(u64::MAX) }; MAX_ALLOC_GROUPS],
+            free_blocks_total: AtomicU64::new(total_data_blocks),
+            deferred_blocks: AtomicU64::new(0),
+            global_min_seq: AtomicU64::new(u64::MAX),
+            defer_gen: AtomicU64::new(0),
+            reap_mutex: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+        };
+
         let mut cur = data_start_block;
         for i in 0..num_groups {
             let rem = (data_start_block + total_data_blocks).saturating_sub(cur);
@@ -625,27 +672,23 @@ impl ExtentAllocator {
             } else {
                 ag_size.min(rem)
             };
-            groups.push(AllocGroup::new(cur, len)?, GFP_KERNEL)?;
-            group_min_seq.push(AtomicU64::new(u64::MAX), GFP_KERNEL)?;
+            let ag = KBox::new(AllocGroup::new(cur, len)?, GFP_KERNEL)?;
+            // SAFETY: `ag` is heap-pinned in `KBox` and will never move; `ag.lock` is initialized in-place.
+            unsafe { bindings::granfs_mutex_init_class(ag.lock.get(), 0) };
+            alloc.ag_starts[i].store(cur, Ordering::Relaxed);
+            alloc.groups[i].store(KBox::into_raw(ag), Ordering::Release);
             cur += len;
         }
-        // `groups` heap buffer will never reallocate; initialize per-AG mutexes in-place.
-        for ag in groups.iter() {
-            unsafe { bindings::granfs_mutex_init_class(ag.lock.get(), 0) };
-        }
 
-        Ok(Self {
-            data_start_block,
-            total_data_blocks,
-            ag_size_blocks: ag_size,
-            groups,
-            group_min_seq,
-            free_blocks_total: AtomicU64::new(total_data_blocks),
-            deferred_blocks: AtomicU64::new(0),
-            global_min_seq: AtomicU64::new(u64::MAX),
-            defer_gen: AtomicU64::new(0),
-            reap_mutex: UnsafeCell::new(unsafe { core::mem::zeroed() }),
-        })
+        Ok(alloc)
+    }
+
+    #[inline]
+    fn group(&self, idx: usize) -> &AllocGroup {
+        let ptr = self.groups[idx].load(Ordering::Acquire);
+        // SAFETY: `idx < active_groups` (or published prior to `active_groups` Release store)
+        // and the `AllocGroup` lives until `ExtentAllocator::drop`.
+        unsafe { &*ptr }
     }
 
     /// Initialize `reap_mutex` in-place after `ExtentAllocator` is pinned in `GranfsSb`.
@@ -655,12 +698,12 @@ impl ExtentAllocator {
 
     #[inline]
     pub fn total_data_blocks(&self) -> u64 {
-        self.total_data_blocks
+        self.total_data_blocks.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn free_blocks(&self) -> u64 {
-        self.free_blocks_total.load(Ordering::Relaxed)
+        self.free_blocks_total.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -668,12 +711,95 @@ impl ExtentAllocator {
         self.deferred_blocks.load(Ordering::Relaxed)
     }
 
+    /// Pre-allocate all new `AllocGroup`s and RBTree node reservations required to expand
+    /// the data region to `new_total_data_blocks` without mutating any live state.
+    pub fn prepare_grow(&self, new_total_data_blocks: u64) -> Result<GrowPlan> {
+        let _nofs = NofsGuard::new();
+        let old_total_data = self.total_data_blocks.load(Ordering::Acquire);
+        if new_total_data_blocks <= old_total_data {
+            return Err(EINVAL);
+        }
+        let added_blocks = new_total_data_blocks - old_total_data;
+        let old_groups = self.active_groups.load(Ordering::Acquire);
+        let mut cur = self.data_start_block.checked_add(old_total_data).ok_or(EINVAL)?;
+        let target_end = self
+            .data_start_block
+            .checked_add(new_total_data_blocks)
+            .ok_or(EINVAL)?;
+
+        let mut new_ags: KVec<(u64, KBox<AllocGroup>)> = KVec::new();
+        while old_groups + new_ags.len() < MAX_ALLOC_GROUPS {
+            let rem = target_end.saturating_sub(cur);
+            if rem < self.ag_size_blocks {
+                break;
+            }
+            let is_last_possible = old_groups + new_ags.len() + 1 == MAX_ALLOC_GROUPS;
+            let len = if is_last_possible || rem < self.ag_size_blocks.saturating_mul(2) {
+                rem
+            } else {
+                self.ag_size_blocks
+            };
+            let ag = KBox::new(AllocGroup::new(cur, len)?, GFP_KERNEL)?;
+            // SAFETY: `ag` is heap-pinned in `KBox`; initialize `ag.lock` before publishing.
+            unsafe { bindings::granfs_mutex_init_class(ag.lock.get(), 0) };
+            new_ags.push((cur, ag), GFP_KERNEL)?;
+            cur += len;
+        }
+
+        let extend_last = if cur < target_end {
+            let ext_len = target_end - cur;
+            let off_res = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?;
+            let len_res = RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL)?;
+            Some((cur, ext_len, off_res, len_res))
+        } else {
+            None
+        };
+
+        let new_groups = old_groups + new_ags.len();
+        Ok(GrowPlan {
+            new_total_data_blocks,
+            added_blocks,
+            old_groups,
+            new_groups,
+            extend_last,
+            new_ags,
+        })
+    }
+
+    /// Infallibly expose a prepared grow plan to live allocators, `statfs`, and `FITRIM`.
+    /// Must be called ONLY after the expanded superblock + checkpoint are durable on disk.
+    pub fn commit_grow(&self, plan: GrowPlan) {
+        let mut idx = plan.old_groups;
+        for (start, ag) in plan.new_ags {
+            self.ag_starts[idx].store(start, Ordering::Relaxed);
+            self.group_min_seq[idx].store(u64::MAX, Ordering::Relaxed);
+            self.groups[idx].store(KBox::into_raw(ag), Ordering::Release);
+            idx += 1;
+        }
+
+        // Publish total_data_blocks and free_blocks_total BEFORE extending the old final AG or
+        // bumping active_groups so concurrent allocators never underflow `free_blocks_total`.
+        self.total_data_blocks
+            .store(plan.new_total_data_blocks, Ordering::Release);
+        self.free_blocks_total
+            .fetch_add(plan.added_blocks, Ordering::Release);
+
+        if let Some((ext_start, ext_len, off_res, len_res)) = plan.extend_last {
+            self.group(plan.old_groups - 1).with_lock(|g| {
+                g.total_blocks += ext_len;
+                g.free_range_raw_with_res(ext_start, ext_len, off_res, len_res);
+            });
+        }
+
+        self.active_groups.store(plan.new_groups, Ordering::Release);
+    }
+
     /// H5: Reject any `[phys_block, phys_block + count)` not wholly inside `[data_start, data_end)`.
     #[inline]
     pub fn check_range(&self, phys_block: u64, count: u64) -> Result {
         let data_end = self
             .data_start_block
-            .checked_add(self.total_data_blocks)
+            .checked_add(self.total_data_blocks.load(Ordering::Acquire))
             .ok_or(EINVAL)?;
         match phys_block.checked_add(count) {
             Some(end) if phys_block >= self.data_start_block && end <= data_end => Ok(()),
@@ -683,20 +809,27 @@ impl ExtentAllocator {
 
     #[inline]
     fn ag_index(&self, block: u64) -> usize {
+        let n = self.active_groups.load(Ordering::Acquire);
         let rel = block.saturating_sub(self.data_start_block);
-        let idx = (rel / self.ag_size_blocks) as usize;
-        idx.min(self.groups.len() - 1)
+        let mut idx = ((rel / self.ag_size_blocks) as usize).min(n - 1);
+        while idx > 0 && block < self.ag_starts[idx].load(Ordering::Acquire) {
+            idx -= 1;
+        }
+        while idx + 1 < n && block >= self.ag_starts[idx + 1].load(Ordering::Acquire) {
+            idx += 1;
+        }
+        idx
     }
 
     pub fn alloc_contiguous(&self, hint: u64, count: u64) -> Result<u64> {
         if count == 0 {
             return Err(EINVAL);
         }
-        let n = self.groups.len();
+        let n = self.active_groups.load(Ordering::Acquire);
         let start_ag = (hint as usize) % n;
         for pass in 0..2 {
             for i in 0..n {
-                let ag = &self.groups[(start_ag + i) % n];
+                let ag = self.group((start_ag + i) % n);
                 let res_opt = if pass == 0 {
                     ag.try_with_lock(|g| g.alloc_contiguous(count))
                 } else {
@@ -744,7 +877,7 @@ impl ExtentAllocator {
         let end = phys_block + count;
         while cur < end {
             let idx = self.ag_index(cur);
-            let (ok, next_cur) = self.groups[idx].with_lock(|g| {
+            let (ok, next_cur) = self.group(idx).with_lock(|g| {
                 let ag_end = g.start_block + g.total_blocks;
                 let seg_end = end.min(ag_end);
                 let ok = seg_end > cur && g.is_exclusive_range(cur, seg_end - cur);
@@ -764,13 +897,15 @@ impl ExtentAllocator {
             return (false, max_blks.max(1));
         }
         let first_shared = !self.is_exclusive(phys_block, 1);
-        let data_end = self.data_start_block.saturating_add(self.total_data_blocks);
+        let data_end = self
+            .data_start_block
+            .saturating_add(self.total_data_blocks.load(Ordering::Acquire));
         let cap = max_blks.min(data_end.saturating_sub(phys_block));
         let mut run = 1u64;
         while run < cap {
             let cur = phys_block + run;
             let idx = self.ag_index(cur);
-            let step = self.groups[idx].with_lock(|g| {
+            let step = self.group(idx).with_lock(|g| {
                 let ag_end = g.start_block + g.total_blocks;
                 if let Some((r_start, r_run)) = rb_find_le(&mut g.ref_runs, cur) {
                     let r_end = (r_start + r_run.len).min(ag_end);
@@ -806,7 +941,7 @@ impl ExtentAllocator {
         let end = phys_block + count;
         while cur < end {
             let idx = self.ag_index(cur);
-            let (delta, next_cur) = self.groups[idx].with_lock(|g| -> Result<(u64, u64)> {
+            let (delta, next_cur) = self.group(idx).with_lock(|g| -> Result<(u64, u64)> {
                 let ag_end = g.start_block + g.total_blocks;
                 let seg_end = end.min(ag_end);
                 if seg_end <= cur {
@@ -834,7 +969,7 @@ impl ExtentAllocator {
         let end = phys_block + count;
         while cur < end {
             let idx = self.ag_index(cur);
-            let next_cur = self.groups[idx].with_lock(|g| -> Result<u64> {
+            let next_cur = self.group(idx).with_lock(|g| -> Result<u64> {
                 let ag_end = g.start_block + g.total_blocks;
                 let seg_end = end.min(ag_end);
                 if seg_end <= cur {
@@ -878,10 +1013,11 @@ impl ExtentAllocator {
             let gen_before = self.defer_gen.load(Ordering::SeqCst);
             let mut next_global = u64::MAX;
 
-            for idx in 0..self.groups.len() {
+            let n = self.active_groups.load(Ordering::Acquire);
+            for idx in 0..n {
                 let gmin = self.group_min_seq[idx].load(Ordering::Acquire);
                 if gmin <= durable_seq {
-                    let (freed_cnt, new_gmin) = self.groups[idx].with_lock(|g| {
+                    let (freed_cnt, new_gmin) = self.group(idx).with_lock(|g| {
                         let mut freed_cnt = 0u64;
                         while let Some((seq, start, n)) = g.heap_peek() {
                             if seq > durable_seq {
@@ -954,7 +1090,7 @@ impl ExtentAllocator {
         let end = phys_block + count;
         while cur < end {
             let idx = self.ag_index(cur);
-            let (delta, next_cur) = self.groups[idx].with_lock(|g| -> Result<(u64, u64)> {
+            let (delta, next_cur) = self.group(idx).with_lock(|g| -> Result<(u64, u64)> {
                 let ag_end = g.start_block + g.total_blocks;
                 let seg_end = end.min(ag_end);
                 if seg_end <= cur {
@@ -983,7 +1119,10 @@ impl ExtentAllocator {
         if !unsafe { bindings::granfs_bdev_discard_supported(bdev) } {
             return Err(Error::from_errno(-(bindings::EOPNOTSUPP as c_int)));
         }
-        let data_bytes = self.total_data_blocks.saturating_mul(BLOCK_SIZE_U64);
+        let data_bytes = self
+            .total_data_blocks
+            .load(Ordering::Acquire)
+            .saturating_mul(BLOCK_SIZE_U64);
         if start_byte >= data_bytes || len_bytes < BLOCK_SIZE_U64 {
             return Err(EINVAL);
         }
@@ -996,7 +1135,9 @@ impl ExtentAllocator {
         let eff_minlen = minlen_bytes.max(BLOCK_SIZE_U64);
         let mut trimmed_bytes = 0u64;
 
-        for ag in self.groups.iter() {
+        let n = self.active_groups.load(Ordering::Acquire);
+        for idx in 0..n {
+            let ag = self.group(idx);
             let mut runs: KVec<(u64, u64)> = KVec::new();
             let cap_res = ag.with_lock(|g| -> Result {
                 for (&r_start, &r_len) in g.free_by_offset.iter() {

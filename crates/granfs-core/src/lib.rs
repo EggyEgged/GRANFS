@@ -5,6 +5,7 @@ pub mod compress;
 pub mod error;
 pub mod format;
 pub mod fs;
+pub mod fsck_common;
 pub mod inode;
 pub mod kernel_fsck;
 pub mod wal;
@@ -15,9 +16,10 @@ pub use format::{
     INLINE_MAX_SIZE, ROOT_INO, Superblock, SyncMode,
 };
 pub use fs::{
-    DirEntryInfo, FsStats, FsckReport, GranFs, MAX_REAL_INO, MAX_SNAPSHOT_ID, MkfsOptions,
-    MountOptions, PosixLock, SetAttrReq, StatFsInfo,
+    DirEntryInfo, FsStats, GranFs, MAX_REAL_INO, MAX_SNAPSHOT_ID, MkfsOptions, MountOptions,
+    PosixLock, SetAttrReq, StatFsInfo,
 };
+pub use fsck_common::{FsckMode, FsckOptions, FsckReport};
 pub use inode::{FileAttr, Timestamp};
 
 #[cfg(test)]

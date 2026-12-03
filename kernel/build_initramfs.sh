@@ -44,6 +44,7 @@ copy_bin_with_libs() {
 
 # 2. Copy filesystem formatters & benchmark binaries
 copy_bin_with_libs "$ROOT_DIR/target/release/mkfs-granfs" "$STAGE/usr/bin"
+copy_bin_with_libs "$ROOT_DIR/target/release/granfs" "$STAGE/usr/bin"
 copy_bin_with_libs "$ROOT_DIR/target/release/fsck-granfs" "$STAGE/usr/sbin"
 ln -sf fsck-granfs "$STAGE/usr/sbin/fsck.granfs"
 copy_bin_with_libs "$ROOT_DIR/target/release/meta-bench" "$STAGE/usr/bin"

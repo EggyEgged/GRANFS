@@ -69,10 +69,18 @@ const SNAP_ID_SHIFT: u32 = 40;
 const SNAP_INO_MASK: u64 = (1u64 << 40) - 1;
 
 // Linux ioctl numbers (FITRIM = _IOWR('X', 121, struct fstrim_range),
-// FS_IOC_SHUTDOWN = _IOR('X', 125, __u32), FS_IOC_GETVERSION = _IOR('v', 1, long))
+// FS_IOC_SHUTDOWN = _IOR('X', 125, __u32), FS_IOC_GETVERSION = _IOR('v', 1, long),
+// GRANFS_IOC_RESIZE_FS = _IOW('G', 0x01, GranfsResizeArgs))
 const GRANFS_FITRIM_IOCTL: c_uint = 0xC018_5879;
 const GRANFS_FS_IOC_SHUTDOWN: c_uint = 0x8004_587d;
 const GRANFS_FS_IOC_GETVERSION: c_uint = 0x8008_7601;
+const GRANFS_IOC_RESIZE_FS: c_uint = 0x4010_4701;
+
+#[repr(C)]
+struct GranfsResizeArgs {
+    new_total_blocks: u64,
+    flags: u64,
+}
 
 const GRANFS_SHUTDOWN_DEFAULT: u32 = 0;
 const GRANFS_SHUTDOWN_LOGFLUSH: u32 = 1;
@@ -795,6 +803,10 @@ impl GranfsSb {
     }
 
     fn write_checkpoint_locked(&self) -> Result {
+        self.write_checkpoint_locked_with_resize(None)
+    }
+
+    fn write_checkpoint_locked_with_resize(&self, resize_sb: Option<(u64, u32)>) -> Result {
         if self.wal.has_pending_to_flush() {
             let _ = self.wal.flush_all(false);
         }
@@ -931,6 +943,10 @@ impl GranfsSb {
 
             // Build new superblock in a copy so `*sb` never runs ahead of disk on failure (C2).
             let mut new_sb = sb.clone();
+            if let Some((new_total_blocks, new_num_groups)) = resize_sb {
+                new_sb.total_blocks = new_total_blocks;
+                new_sb.num_alloc_groups = new_num_groups;
+            }
             new_sb.generation = new_gen;
             new_sb.wal_head_seq = wal_seq;
             new_sb.wal_epoch = self.wal.epoch();
@@ -972,6 +988,51 @@ impl GranfsSb {
         self.last_ckpt_jiffies.store(unsafe { bindings::granfs_jiffies() } as u64, Ordering::Release);
         self.checkpoints.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Online filesystem grow (`GRANFS_IOC_RESIZE_FS`): pre-allocates new AGs under `GFP_NOFS`,
+    /// writes a durable ping-pong `GKC2` checkpoint + primary/mirror superblock flip BEFORE
+    /// exposing new blocks to live allocators, then atomically commits the allocator growth.
+    fn resize_online(&self, requested_blocks: u64) -> Result {
+        if self.is_shutdown() {
+            return Err(EIO);
+        }
+        // SAFETY: `self.sb_meta_lock` serializes all superblock/checkpoint mutations and preserves
+        // the `sb_meta_lock -> checkpoint_quiesce` lock order.
+        unsafe { bindings::granfs_mutex_lock(self.sb_meta_lock.get()) };
+        let res = (|| -> Result {
+            // SAFETY: `self.bdev` is open and pinned for the lifetime of this superblock.
+            let bdev_bytes = unsafe { bindings::granfs_bdev_nr_bytes(self.bdev) };
+            let bdev_blocks = bdev_bytes / BLOCK_SIZE_U64;
+            // SAFETY: `self.sb_meta_lock` is held exclusively.
+            let sb = unsafe { &*self.sb_disk.get() };
+            let cur_total = sb.total_blocks;
+            let data_start = sb.data_start_block;
+            let target = if requested_blocks == 0 {
+                bdev_blocks
+            } else {
+                requested_blocks
+            };
+            if target == cur_total {
+                return Ok(());
+            }
+            if target < cur_total {
+                return Err(Error::from_errno(-(bindings::EOPNOTSUPP as c_int)));
+            }
+            if target > bdev_blocks || target <= data_start {
+                return Err(EINVAL);
+            }
+            let new_data_blocks = target.checked_sub(data_start).ok_or(EINVAL)?;
+            let plan = self.allocator.prepare_grow(new_data_blocks)?;
+            let new_num_groups = u32::try_from(plan.new_groups).map_err(|_| EINVAL)?;
+            self.write_checkpoint_locked_with_resize(Some((target, new_num_groups)))?;
+            self.cp_latch.store(0, Ordering::Release);
+            self.allocator.commit_grow(plan);
+            Ok(())
+        })();
+        // SAFETY: Balances `granfs_mutex_lock` above.
+        unsafe { bindings::granfs_mutex_unlock(self.sb_meta_lock.get()) };
+        res
     }
 
     fn rollback_snapshot_entries(&self, entries: &[SnapEntry]) {
@@ -1191,6 +1252,16 @@ unsafe fn read_vfs_times(vfs_ino: *mut bindings::inode) -> (Timestamp, Timestamp
         Timestamp { sec: msec, nsec: mnsec },
         Timestamp { sec: csec, nsec: cnsec },
     )
+}
+
+#[inline]
+unsafe fn set_vfs_mtime_ctime_exact(vfs_ino: *mut bindings::inode, ts: Timestamp) {
+    let (atime, _, _) = unsafe { read_vfs_times(vfs_ino) };
+    unsafe {
+        bindings::granfs_inode_set_times(
+            vfs_ino, atime.sec, atime.nsec, ts.sec, ts.nsec, ts.sec, ts.nsec,
+        );
+    }
 }
 
 #[inline]
@@ -5015,6 +5086,41 @@ unsafe extern "C" fn granfs_ioctl(
                 0
             }
         }
+        GRANFS_IOC_RESIZE_FS => {
+            if gsb.is_shutdown() {
+                return EIO.to_errno() as c_long;
+            }
+            // SAFETY: Capability and read-only checks follow standard kernel VFS helpers.
+            if !unsafe { bindings::granfs_capable_sys_admin() } {
+                return EPERM.to_errno() as c_long;
+            }
+            // SAFETY: `sb` is valid for an open file on this mount.
+            if unsafe { bindings::granfs_sb_rdonly(sb) } || gsb.norecovery.load(Ordering::Acquire) {
+                return EROFS.to_errno() as c_long;
+            }
+            let mut req = GranfsResizeArgs {
+                new_total_blocks: 0,
+                flags: 0,
+            };
+            // SAFETY: Copies `GranfsResizeArgs` from user pointer `arg`.
+            let rem = unsafe {
+                bindings::granfs_copy_from_user(
+                    (&mut req as *mut GranfsResizeArgs).cast(),
+                    arg as *const c_void,
+                    core::mem::size_of::<GranfsResizeArgs>(),
+                )
+            };
+            if rem != 0 {
+                return EFAULT.to_errno() as c_long;
+            }
+            if req.flags != 0 {
+                return EINVAL.to_errno() as c_long;
+            }
+            match gsb.resize_online(req.new_total_blocks) {
+                Ok(()) => 0,
+                Err(e) => e.to_errno() as c_long,
+            }
+        }
         _ => ENOTTY.to_errno() as c_long,
     }
 }
@@ -5795,8 +5901,7 @@ unsafe fn granfs_create_common(
         }
         // Release our local creation ref (table + vfs_child each hold their own ref!)
         GranfsInode::dec_ref(child_gi);
-        bindings::granfs_inode_touch_mtime_ctime(dir);
-        let _ = sync_vfs_times_to_gi(dir, dir_gi);
+        set_vfs_mtime_ctime_exact(dir, now);
         bindings::d_instantiate(dentry, vfs_child);
     }
 
@@ -5993,10 +6098,9 @@ unsafe extern "C" fn granfs_link(
                     bindings::granfs_inc_nlink(target);
                     bindings::ihold(target);
                     bindings::granfs_inode_touch_ctime(target);
-                    bindings::granfs_inode_touch_mtime_ctime(dir);
+                    set_vfs_mtime_ctime_exact(dir, now);
                     bindings::d_instantiate(dentry, target);
                 }
-                let _ = unsafe { sync_vfs_times_to_gi(dir, dir_gi) };
                 let _ = unsafe { sync_vfs_times_to_gi(target, target_gi) };
                 Ok(())
             }
@@ -6086,9 +6190,8 @@ unsafe extern "C" fn granfs_unlink(
     unsafe {
         bindings::granfs_drop_nlink(child);
         bindings::granfs_inode_touch_ctime(child);
-        bindings::granfs_inode_touch_mtime_ctime(dir);
+        set_vfs_mtime_ctime_exact(dir, now);
     }
-    let _ = unsafe { sync_vfs_times_to_gi(dir, dir_gi) };
     let _ = unsafe { sync_vfs_times_to_gi(child, child_gi) };
     let _ = gsb.finish_mutation(q);
     0
@@ -6183,9 +6286,8 @@ unsafe extern "C" fn granfs_rmdir(
         bindings::granfs_clear_nlink(child);
         bindings::granfs_inode_set_dead(child);
         bindings::granfs_inode_touch_ctime(child);
-        bindings::granfs_inode_touch_mtime_ctime(dir);
+        set_vfs_mtime_ctime_exact(dir, now);
     }
-    let _ = unsafe { sync_vfs_times_to_gi(dir, dir_gi) };
     let _ = unsafe { sync_vfs_times_to_gi(child, child_gi) };
     let _ = gsb.finish_mutation(q);
     0
@@ -6402,16 +6504,12 @@ unsafe extern "C" fn granfs_rename(
                         bindings::granfs_drop_nlink(new_dir);
                     }
                 }
-                bindings::granfs_inode_touch_mtime_ctime(old_dir);
+                set_vfs_mtime_ctime_exact(old_dir, now);
                 if !same_dir {
-                    bindings::granfs_inode_touch_mtime_ctime(new_dir);
+                    set_vfs_mtime_ctime_exact(new_dir, now);
                 }
                 bindings::granfs_inode_touch_ctime(src_inode);
                 bindings::granfs_inode_touch_ctime(dst_inode);
-                let _ = sync_vfs_times_to_gi(old_dir, old_gi);
-                if !same_dir {
-                    let _ = sync_vfs_times_to_gi(new_dir, new_gi);
-                }
                 let _ = sync_vfs_times_to_gi(src_inode, src_gi);
                 let _ = sync_vfs_times_to_gi(dst_inode, dst_gi);
             }
@@ -6648,13 +6746,9 @@ unsafe extern "C" fn granfs_rename(
             bindings::granfs_inc_nlink(new_dir);
         }
         bindings::granfs_inode_touch_ctime(src_inode);
-        bindings::granfs_inode_touch_mtime_ctime(old_dir);
+        set_vfs_mtime_ctime_exact(old_dir, now);
         if !same_dir {
-            bindings::granfs_inode_touch_mtime_ctime(new_dir);
-        }
-        let _ = sync_vfs_times_to_gi(old_dir, old_gi);
-        if !same_dir {
-            let _ = sync_vfs_times_to_gi(new_dir, new_gi);
+            set_vfs_mtime_ctime_exact(new_dir, now);
         }
         let (_, _, src_ctime) = read_vfs_times(src_inode);
         src_gi.write(|m| m.ctime = src_ctime);
@@ -7843,12 +7937,22 @@ unsafe fn load_or_init_checkpoint(
         return Err(Error::from_errno(rc));
     }
     let b = buf.as_slice();
-    // Fresh `mkfs-granfs` images carry placeholder "GCKP" at generation == 1.
-    // All v2 kernel checkpoints must use `GKC2` with matching generation and bounded LZ4 expansion.
+    // Fresh `mkfs-granfs` images carry placeholder "GCKP" at generation == 1 (or > 1 after
+    // offline grow/repair before first kernel mount, when `wal_head_seq == 0 && next_ino == 2`).
+    // All populated v2 kernel checkpoints must use `GKC2` with matching generation and bounded LZ4 expansion.
+    let mut is_empty_gckp = false;
     let is_v2 = if &b[0..4] == KERNEL_CKPT_MAGIC_V2 {
         true
-    } else if &b[0..4] == b"GCKP" && sb.generation == 1 {
-        return Ok(());
+    } else if &b[0..4] == b"GCKP" {
+        if sb.generation == 1 {
+            return Ok(());
+        }
+        if sb.wal_head_seq == 0 && sb.next_ino == ROOT_INO + 1 {
+            is_empty_gckp = true;
+            false
+        } else {
+            return Err(EINVAL);
+        }
     } else {
         return Err(EINVAL);
     };
@@ -7885,6 +7989,12 @@ unsafe fn load_or_init_checkpoint(
     }
     let mut r = BinReader::new(raw.as_slice());
     *next_ino = r.read_u64()?.max(ROOT_INO + 1);
+    if is_empty_gckp {
+        if *next_ino != ROOT_INO + 1 {
+            return Err(EINVAL);
+        }
+        return Ok(());
+    }
     let count = r.read_u32()? as usize;
     if count.saturating_mul(16) > r.remaining() {
         return Err(EINVAL);
@@ -8091,6 +8201,7 @@ unsafe extern "C" fn granfs_fill_super(
                                 let _ = (*p).write(|m| -> Result {
                                     m.dir.insert(name, child_ino, bindings::DT_UNKNOWN as u8)?;
                                     m.mtime = mtime;
+                                    m.ctime = mtime;
                                     Ok(())
                                 });
                                 GranfsInode::dec_ref(p);
@@ -8106,6 +8217,7 @@ unsafe extern "C" fn granfs_fill_super(
                                 (*p).write(|m| {
                                     m.dir.remove(name);
                                     m.mtime = mtime;
+                                    m.ctime = mtime;
                                 });
                                 GranfsInode::dec_ref(p);
                             }
@@ -8121,6 +8233,8 @@ unsafe extern "C" fn granfs_fill_super(
                                 let _ = (*p).write(|m| -> Result {
                                     m.is_inline = true;
                                     (*p).is_inline_atomic.store(true, Ordering::Release);
+                                    m.extents.clear();
+                                    m.block_crcs.clear();
                                     m.inline_data.clear();
                                     m.inline_data.extend_from_slice(data, GFP_KERNEL)?;
                                     m.size = size;
@@ -8150,8 +8264,11 @@ unsafe extern "C" fn granfs_fill_super(
                         if let Some(p) = shards[GranfsSb::shard_idx(ino)].get(ino) {
                             unsafe {
                                 let _ = (*p).write(|m| -> Result {
-                                    m.is_inline = false;
-                                    (*p).is_inline_atomic.store(false, Ordering::Release);
+                                    if m.is_inline {
+                                        m.is_inline = false;
+                                        m.inline_data.clear();
+                                        (*p).is_inline_atomic.store(false, Ordering::Release);
+                                    }
                                     m.extents.splice_range(loff, loff + llen, Some(ext))?;
                                     m.size = m.size.max(size);
                                     m.mtime = mtime;

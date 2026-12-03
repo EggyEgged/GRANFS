@@ -1,20 +1,27 @@
 use crate::allocator::ExtentAllocator;
 use crate::checksum::{block_crc32c, compute_checksum, verify_checksum};
-use crate::checkpoint::{CheckpointData, load_checkpoint, write_checkpoint};
+use crate::checkpoint::{CheckpointData, encode_checkpoint_payload, load_checkpoint, write_checkpoint};
 use crate::compress::{maybe_compress_extent, with_decompressed_extent};
 use crate::error::{FsError, FsResult};
 use crate::format::{
-    BLOCK_SIZE, BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, ChecksumMode, CompressionMode, GRANFS_MAGIC,
-    GRANFS_VERSION, INLINE_MAX_SIZE, MAX_COMPRESSED_CHUNK, MAX_RAW_EXTENT, ROOT_INO, Superblock,
-    SyncMode, VIRTUAL_CONTROL_INO_BASE, VIRTUAL_CTL_INO, VIRTUAL_GRANFS_DIR_INO,
+    BLOCK_SIZE, BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, BinReader, ChecksumMode, CompressionMode,
+    GRANFS_MAGIC, GRANFS_VERSION, INLINE_MAX_SIZE, MAX_COMPRESSED_CHUNK, MAX_RAW_EXTENT, ROOT_INO,
+    Superblock, SyncMode, VIRTUAL_CONTROL_INO_BASE, VIRTUAL_CTL_INO, VIRTUAL_GRANFS_DIR_INO,
     VIRTUAL_SNAPSHOTS_DIR_INO, VIRTUAL_STATS_INO,
 };
+use crate::fsck_common::{
+    FsckMode, FsckOptions, FsckReport, RepairNode, V2WalScan, inspect_superblock_pair,
+    mode_to_dtype, repair_namespace_graph, scan_v2_wal_ring, write_ping_pong_and_flip,
+};
 use crate::inode::{Extent, FileAttr, FileContent, Inode, InodeKind, Snapshot, Timestamp};
-use crate::wal::{CKPT_NONE, CKPT_PENDING, CKPT_PERSISTING, WalManager, WalRecord, recover_records};
+use crate::wal::{
+    CKPT_NONE, CKPT_PENDING, CKPT_PERSISTING, WAL_FRAME_HEADER_LEN, WalManager, WalRecord,
+    recover_records,
+};
 use granfs_io::{AlignedBuf, BlockDevice, ReadSliceOp, WriteSliceOp, align_down, align_up};
 use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::FxHashMap;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -158,17 +165,6 @@ pub struct FsStats {
     pub checkpoints: AtomicU64,
     pub wal_replayed_records: AtomicU64,
     pub orphans_reaped: AtomicU64,
-}
-
-#[derive(Clone, Debug)]
-pub struct FsckReport {
-    pub superblock_gen: u64,
-    pub wal_records_replayed: usize,
-    pub live_inodes: usize,
-    pub snapshots: usize,
-    pub total_extents: usize,
-    pub extents_scrubbed: usize,
-    pub errors: Vec<String>,
 }
 
 pub struct GranFs {
@@ -5009,91 +5005,951 @@ impl GranFs {
     }
 
     // -------------------------------------------------------------------------
-    // Offline Consistency Checker & Data Checksum Scrubber (`fsck.granfs`)
+    // Offline Consistency Checker, Scrubber & Crash-Safe Repair (`fsck.granfs`)
     // -------------------------------------------------------------------------
 
     pub fn fsck(dev: Arc<BlockDevice>, scrub_data: bool) -> FsResult<FsckReport> {
-        let sb_probe = Self::read_superblock(&dev)?;
-        if crate::kernel_fsck::is_kernel_volume(&dev, &sb_probe)? {
-            return crate::kernel_fsck::fsck_kernel_volume(&dev, &sb_probe, scrub_data);
+        Self::fsck_with_options(
+            dev,
+            FsckOptions {
+                mode: FsckMode::CheckOnly,
+                scrub_data,
+                zero_corrupt_data: false,
+            },
+        )
+    }
+
+    pub fn fsck_with_options(dev: Arc<BlockDevice>, opts: FsckOptions) -> FsResult<FsckReport> {
+        let sb_pair = inspect_superblock_pair(&dev)?;
+        if crate::kernel_fsck::is_kernel_volume(&dev, &sb_pair.sb)? {
+            return crate::kernel_fsck::fsck_kernel_volume_with_options(&dev, sb_pair, opts);
+        }
+        Self::fsck_userspace_volume(dev, sb_pair, opts)
+    }
+
+    fn fsck_userspace_volume(
+        dev: Arc<BlockDevice>,
+        sb_pair: crate::fsck_common::SuperblockPair,
+        opts: FsckOptions,
+    ) -> FsResult<FsckReport> {
+        let apply_fixes = opts.mode != FsckMode::CheckOnly;
+        let mut sb = sb_pair.sb;
+        let mut issues = sb_pair.issues;
+        let mut uncorrected_errors = Vec::new();
+        let mut needs_commit = sb_pair.sb_needs_rewrite;
+
+        if sb.version != GRANFS_VERSION {
+            uncorrected_errors.push(format!(
+                "unsupported userspace superblock version {}",
+                sb.version
+            ));
+            return Ok(FsckReport {
+                superblock_gen: sb.generation,
+                wal_records_replayed: 0,
+                live_inodes: 0,
+                snapshots: 0,
+                total_extents: 0,
+                extents_scrubbed: 0,
+                repairs: Vec::new(),
+                errors: uncorrected_errors,
+            });
         }
 
-        let fs = Self::mount(
-            dev,
-            MountOptions {
-                compression_override: None,
-                sync_mode: SyncMode::Strict,
-                relatime: true,
-                enable_discard: false,
-                reap_orphans: false, // fsck never writes
-            },
-        )?;
-
-        let sb = fs.superblock();
-        let mut errors = Vec::new();
-        let mut total_extents = 0usize;
-        let mut extents_scrubbed = 0usize;
-
-        for shard in &fs.shards {
-            let map = shard.read();
-            for (&ino, arc) in map.iter() {
-                let g = arc.read();
-                if g.ino != ino {
-                    errors.push(format!("inode key mismatch: map key {ino} vs inode.ino {}", g.ino));
+        // Pass 2: Load active checkpoint (with fallback to alternate superblock copy if corrupt)
+        let cp = match load_checkpoint(&dev, &sb) {
+            Ok(c) => c,
+            Err(primary_err) => {
+                if let Some(alt_sb) = sb_pair.alt {
+                    match load_checkpoint(&dev, &alt_sb) {
+                        Ok(c) => {
+                            issues.push(format!(
+                                "primary checkpoint invalid ({primary_err}); fell back to alternate SB gen {}",
+                                alt_sb.generation
+                            ));
+                            sb = alt_sb;
+                            needs_commit = true;
+                            c
+                        }
+                        Err(alt_err) => {
+                            return Err(FsError::Corrupt(format!(
+                                "{primary_err}; fallback failed: {alt_err}"
+                            )));
+                        }
+                    }
+                } else {
+                    return Err(primary_err);
                 }
-                match &g.kind {
-                    InodeKind::Directory(dir) => {
-                        for (name, child_ino) in dir.iter() {
-                            if fs.get_inode(child_ino).is_err() {
-                                errors.push(format!(
-                                    "dangling dirent {:?} in dir {} -> missing ino {}",
-                                    String::from_utf8_lossy(name),
-                                    ino,
-                                    child_ino
-                                ));
-                            }
-                        }
-                    }
-                    InodeKind::Regular(FileContent::Extents(exts)) => {
-                        for ext in exts.values() {
-                            total_extents += 1;
-                            if ext.phys_block < sb.data_start_block
-                                || ext.phys_block + ext.phys_blocks as u64 > sb.total_blocks
-                            {
-                                errors.push(format!(
-                                    "inode {ino} extent out of bounds: phys_block={} len={}",
-                                    ext.phys_block, ext.phys_blocks
-                                ));
-                                continue;
-                            }
-                            if scrub_data {
-                                let mut tmp = vec![0u8; ext.logical_len as usize];
-                                match fs.read_from_extent(ext, ext.logical_offset, &mut tmp) {
-                                    Ok(()) => extents_scrubbed += 1,
-                                    Err(e) => errors.push(format!(
-                                        "inode {ino} extent at logical {} failed scrub: {e}",
-                                        ext.logical_offset
-                                    )),
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
+            }
+        };
+
+        let mut inodes: BTreeMap<u64, Inode> = BTreeMap::new();
+        let mut next_ino = cp.next_ino.max(ROOT_INO + 1);
+        for inode in cp.inodes {
+            if inode.ino == 0 || inode.ino > MAX_REAL_INO {
+                issues.push(format!("checkpoint inode {} out of range", inode.ino));
+                if apply_fixes {
+                    needs_commit = true;
+                }
+                continue;
+            }
+            next_ino = next_ino.max(inode.ino.saturating_add(1));
+            if inodes.insert(inode.ino, inode).is_some() {
+                issues.push("duplicate checkpoint inode entry".into());
+                if apply_fixes {
+                    needs_commit = true;
                 }
             }
         }
 
-        let report = FsckReport {
-            superblock_gen: sb.generation,
-            wal_records_replayed: fs.stats.wal_replayed_records.load(Ordering::Relaxed) as usize,
-            live_inodes: fs.inode_count.load(Ordering::Relaxed) as usize,
-            snapshots: fs.snapshots.read().len(),
+        let mut snap_map: BTreeMap<String, Snapshot> = BTreeMap::new();
+        let mut snap_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut max_snap_id = 1u64;
+        for snap in cp.snapshots {
+            if snap.id == 0 || snap.id > MAX_SNAPSHOT_ID || !snap_ids.insert(snap.id) {
+                issues.push(format!("snapshot id {} invalid or duplicated", snap.id));
+                if apply_fixes {
+                    needs_commit = true;
+                }
+                continue;
+            }
+            max_snap_id = max_snap_id.max(snap.id.saturating_add(1));
+            snap_map.insert(snap.name.clone(), snap);
+        }
+
+        // Ensure root exists before WAL replay
+        inodes
+            .entry(ROOT_INO)
+            .or_insert_with(|| Inode::new_dir(ROOT_INO, ROOT_INO, 0o755, 0, 0, 1));
+
+        // Scan and replay strict WAL prefix
+        let V2WalScan {
+            raw: wal_raw,
+            chain,
+            mut corrupt_header_blocks,
+            max_epoch_seen,
+            max_seq_seen,
+            issues: wal_issues,
+            needs_truncation,
+        } = scan_v2_wal_ring(&dev, &sb)?;
+
+        if !wal_issues.is_empty() {
+            issues.extend(wal_issues);
+        }
+        if needs_truncation {
+            needs_commit = true;
+        }
+        let new_wal_epoch = max_epoch_seen.saturating_add(1);
+        let mut new_wal_head_seq = max_seq_seen;
+        let mut wal_records_replayed = 0usize;
+
+        for (ci_pos, c) in chain.iter().enumerate() {
+            let p_start = c.start * BLOCK_SIZE_USIZE + WAL_FRAME_HEADER_LEN;
+            let p_len = c.hdr.payload_len as usize;
+            let mut r = BinReader::new(&wal_raw[p_start..p_start + p_len]);
+            let mut decoded: Vec<WalRecord> = Vec::new();
+            let mut frame_bad = false;
+            while r.remaining() > 0 {
+                let Ok(rec_len) = r.read_u32() else {
+                    frame_bad = true;
+                    break;
+                };
+                let Ok(rec_bytes) = r.read_bytes(rec_len as usize) else {
+                    frame_bad = true;
+                    break;
+                };
+                let mut rr = BinReader::new(rec_bytes);
+                match WalRecord::decode(&mut rr).and_then(|rec| {
+                    Self::check_wal_record(&rec)?;
+                    Ok(rec)
+                }) {
+                    Ok(rec) => decoded.push(rec),
+                    Err(_) => {
+                        frame_bad = true;
+                        break;
+                    }
+                }
+            }
+            if frame_bad {
+                issues.push(format!(
+                    "WAL frame at wal_block {} contains malformed record; truncating tail",
+                    c.start
+                ));
+                needs_commit = true;
+                for tail in &chain[ci_pos..] {
+                    corrupt_header_blocks.push(tail.start as u64);
+                }
+                break;
+            }
+            for rec in decoded {
+                Self::apply_wal_record_to_maps(
+                    &mut inodes,
+                    &mut snap_map,
+                    &mut snap_ids,
+                    &mut next_ino,
+                    &mut max_snap_id,
+                    rec,
+                );
+                wal_records_replayed += 1;
+            }
+            new_wal_head_seq = new_wal_head_seq.max(c.hdr.batch_seq);
+        }
+
+        // Pass 3: Sanitize inode extents (bounds, overlaps, CoW-aware physical collisions)
+        let ino_keys: Vec<u64> = inodes.keys().copied().collect();
+        for ino in ino_keys {
+            if let Some(inode) = inodes.get_mut(&ino) {
+                sanitize_userspace_inode_extents(
+                    &sb,
+                    inode,
+                    &mut issues,
+                    &mut needs_commit,
+                    apply_fixes,
+                );
+            }
+        }
+        for snap in snap_map.values_mut() {
+            snap.inodes.retain(|&k, v| {
+                let keep = k == v.ino && v.ino != 0 && v.ino <= MAX_REAL_INO;
+                if !keep {
+                    issues.push(format!("snapshot {} mis-keyed inode {k}", snap.id));
+                    if apply_fixes {
+                        needs_commit = true;
+                    }
+                }
+                keep
+            });
+            for inode in snap.inodes.values_mut() {
+                sanitize_userspace_inode_extents(
+                    &sb,
+                    inode,
+                    &mut issues,
+                    &mut needs_commit,
+                    apply_fixes,
+                );
+            }
+        }
+
+        check_userspace_cow_collisions(
+            &dev,
+            sb.checksum_mode,
+            &mut inodes,
+            opts.mode,
+            &mut issues,
+            &mut uncorrected_errors,
+            &mut needs_commit,
+        )?;
+
+        // Pass 4: Directory graph, cycle/multi-parent break, orphan reap, /lost+found, nlink recount
+        let graph_res = repair_namespace_graph(&mut inodes, &mut next_ino, apply_fixes);
+        issues.extend(graph_res.issues);
+        if apply_fixes {
+            for o in &graph_res.reaped_orphans {
+                issues.push(format!("reaped orphan inode {o} (nlink=0)"));
+            }
+            if graph_res.mutated {
+                needs_commit = true;
+            }
+        }
+
+        // Optional `--scrub` verification (and opt-in `--zero-corrupt`)
+        let mut total_extents = 0usize;
+        let mut extents_scrubbed = 0usize;
+        let scrub_inos: Vec<u64> = inodes.keys().copied().collect();
+        for ino in scrub_inos {
+            let Some(inode) = inodes.get_mut(&ino) else {
+                continue;
+            };
+            let InodeKind::Regular(FileContent::Extents(exts)) = &mut inode.kind else {
+                continue;
+            };
+            let keys: Vec<u64> = exts.keys().copied().collect();
+            for loff in keys {
+                let Some(ext) = exts.get(&loff).cloned() else {
+                    continue;
+                };
+                total_extents += 1;
+                if ext.phys_block < sb.data_start_block
+                    || ext
+                        .phys_block
+                        .checked_add(ext.phys_blocks as u64)
+                        .is_none_or(|e| e > sb.total_blocks)
+                {
+                    continue;
+                }
+                if opts.scrub_data {
+                    match scrub_userspace_extent(&dev, sb.checksum_mode, &ext) {
+                        Ok(()) => extents_scrubbed += 1,
+                        Err(e) => {
+                            if opts.zero_corrupt_data && opts.mode == FsckMode::YesRepair {
+                                exts.remove(&loff);
+                                issues.push(format!(
+                                    "dropped corrupt extent at logical {loff} in inode {ino}: {e}"
+                                ));
+                                needs_commit = true;
+                            } else {
+                                uncorrected_errors.push(format!(
+                                    "inode {ino} extent at logical {loff} failed scrub: {e}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 5: Atomic ping-pong GCKP checkpoint + primary/mirror SB rewrite
+        let mut repairs = Vec::new();
+        let mut final_gen = sb.generation;
+        if apply_fixes && needs_commit {
+            let cp_data = CheckpointData {
+                next_ino,
+                inodes: inodes.into_values().collect(),
+                snapshots: snap_map.into_values().collect(),
+            };
+            let live_inodes = cp_data.inodes.len();
+            let snap_count = cp_data.snapshots.len();
+            let raw_cp = encode_checkpoint_payload(&cp_data);
+            let new_sb = write_ping_pong_and_flip(
+                &dev,
+                &sb,
+                *b"GCKP",
+                &raw_cp,
+                new_wal_head_seq,
+                new_wal_epoch,
+                next_ino,
+                &corrupt_header_blocks,
+            )?;
+            final_gen = new_sb.generation;
+            repairs = issues;
+            return Ok(FsckReport {
+                superblock_gen: final_gen,
+                wal_records_replayed,
+                live_inodes,
+                snapshots: snap_count,
+                total_extents,
+                extents_scrubbed,
+                repairs,
+                errors: uncorrected_errors,
+            });
+        } else {
+            uncorrected_errors.extend(issues);
+        }
+
+        Ok(FsckReport {
+            superblock_gen: final_gen,
+            wal_records_replayed,
+            live_inodes: inodes.len(),
+            snapshots: snap_map.len(),
             total_extents,
             extents_scrubbed,
-            errors,
-        };
-        Ok(report)
+            repairs,
+            errors: uncorrected_errors,
+        })
     }
+
+    fn apply_wal_record_to_maps(
+        inodes: &mut BTreeMap<u64, Inode>,
+        snap_map: &mut BTreeMap<String, Snapshot>,
+        snap_ids: &mut std::collections::HashSet<u64>,
+        max_ino: &mut u64,
+        max_snap_id: &mut u64,
+        rec: WalRecord,
+    ) {
+        match rec {
+            WalRecord::CreateInode { inode } => {
+                *max_ino = (*max_ino).max(inode.ino.saturating_add(1));
+                inodes.insert(inode.ino, inode);
+            }
+            WalRecord::DeleteInode { ino } => {
+                inodes.remove(&ino);
+            }
+            WalRecord::UpdateAttr {
+                ino,
+                mode,
+                uid,
+                gid,
+                nlink,
+                size,
+                atime,
+                mtime,
+                ctime,
+            } => {
+                if let Some(g) = inodes.get_mut(&ino) {
+                    g.mode = mode;
+                    g.uid = uid;
+                    g.gid = gid;
+                    g.nlink = nlink;
+                    g.size = size;
+                    g.atime = atime;
+                    g.mtime = mtime;
+                    g.ctime = ctime;
+                }
+            }
+            WalRecord::DirInsert {
+                dir_ino,
+                name,
+                child_ino,
+                dir_mtime,
+            } => {
+                if let Some(g) = inodes.get_mut(&dir_ino) {
+                    if let InodeKind::Directory(dir) = &mut g.kind {
+                        dir.insert(&name, child_ino);
+                        g.mtime = dir_mtime;
+                        g.ctime = dir_mtime;
+                    }
+                }
+            }
+            WalRecord::DirRemove {
+                dir_ino,
+                name,
+                dir_mtime,
+            } => {
+                if let Some(g) = inodes.get_mut(&dir_ino) {
+                    if let InodeKind::Directory(dir) = &mut g.kind {
+                        dir.remove(&name);
+                        g.mtime = dir_mtime;
+                        g.ctime = dir_mtime;
+                    }
+                }
+            }
+            WalRecord::SetInlineData {
+                ino,
+                data,
+                size,
+                mtime,
+            } => {
+                if let Some(g) = inodes.get_mut(&ino) {
+                    g.kind = InodeKind::Regular(FileContent::Inline(data));
+                    g.size = size;
+                    g.mtime = mtime;
+                    g.ctime = mtime;
+                }
+            }
+            WalRecord::ReplaceExtents {
+                ino,
+                range_start,
+                range_end,
+                new_extents,
+                size,
+                mtime,
+            } => {
+                if let Some(g) = inodes.get_mut(&ino) {
+                    if !matches!(g.kind, InodeKind::Regular(FileContent::Extents(_))) {
+                        g.kind = InodeKind::Regular(FileContent::Extents(BTreeMap::new()));
+                    }
+                    if let InodeKind::Regular(FileContent::Extents(map)) = &mut g.kind {
+                        let _ = Self::splice_extents_in_map(map, range_start, range_end, new_extents);
+                    }
+                    g.size = size;
+                    g.mtime = mtime;
+                    g.ctime = mtime;
+                }
+            }
+            WalRecord::SetXattr {
+                ino,
+                name,
+                value,
+                ctime,
+            } => {
+                if let Some(g) = inodes.get_mut(&ino) {
+                    let map = g.xattrs.get_or_insert_with(|| Box::new(FxHashMap::default()));
+                    map.insert(name.into_boxed_slice(), value.into_boxed_slice());
+                    g.ctime = ctime;
+                }
+            }
+            WalRecord::RemoveXattr { ino, name, ctime } => {
+                if let Some(g) = inodes.get_mut(&ino) {
+                    if let Some(map) = &mut g.xattrs {
+                        map.remove(name.as_slice());
+                    }
+                    g.ctime = ctime;
+                }
+            }
+            WalRecord::SaveSnapshot { snapshot } => {
+                *max_snap_id = (*max_snap_id).max(snapshot.id.saturating_add(1));
+                snap_ids.insert(snapshot.id);
+                snap_map.insert(snapshot.name.clone(), snapshot);
+            }
+            WalRecord::CreateSnapshot {
+                id,
+                name,
+                created_at,
+            } => {
+                *max_snap_id = (*max_snap_id).max(id.saturating_add(1));
+                if !snap_ids.contains(&id) && !snap_map.contains_key(&name) {
+                    let mut snap_inodes = FxHashMap::default();
+                    for (&ino, node) in inodes.iter() {
+                        snap_inodes.insert(ino, node.clone());
+                    }
+                    snap_ids.insert(id);
+                    snap_map.insert(
+                        name.clone(),
+                        Snapshot {
+                            id,
+                            name,
+                            created_at,
+                            root_ino: ROOT_INO,
+                            inodes: snap_inodes,
+                        },
+                    );
+                }
+            }
+            WalRecord::DeleteSnapshot { name } => {
+                if let Some(old) = snap_map.remove(&name) {
+                    snap_ids.remove(&old.id);
+                }
+            }
+            WalRecord::UpdateBlockCrcs {
+                ino,
+                logical_offset,
+                crcs,
+                mtime,
+            } => {
+                if let Some(g) = inodes.get_mut(&ino) {
+                    if let InodeKind::Regular(FileContent::Extents(map)) = &mut g.kind {
+                        if let Some((_, ext)) = map.range_mut(..=logical_offset).next_back() {
+                            if !ext.compressed
+                                && logical_offset >= ext.logical_offset
+                                && logical_offset < ext.logical_offset + ext.logical_len as u64
+                            {
+                                let start_blk =
+                                    ((logical_offset - ext.logical_offset) / BLOCK_SIZE_U64) as usize;
+                                for (i, &c) in crcs.iter().enumerate() {
+                                    if let Some(slot) = ext.block_crcs.get_mut(start_blk + i) {
+                                        *slot = c;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    g.mtime = mtime;
+                    g.ctime = mtime;
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Offline Filesystem Grow (`granfs resize <device>`)
+    // -------------------------------------------------------------------------
+
+    /// Crash-safely grow an unmounted v2 GRANFS volume (`GCKP` or `GKC2`) up to `target_blocks`
+    /// (or the full backing device capacity when `target_blocks` is `None`).
+    ///
+    /// Copies the active checkpoint to the inactive ping-pong slot at `generation + 1` with
+    /// updated header generation & recomputed CRC32C, `fdatasync`s it, and then atomically
+    /// writes primary & mirror superblocks while preserving `wal_head_seq` & `wal_epoch`.
+    pub fn resize_offline(dev: Arc<BlockDevice>, target_blocks: Option<u64>) -> FsResult<Superblock> {
+        let sb_pair = inspect_superblock_pair(&dev)?;
+        let sb = sb_pair.sb;
+        if sb.version < GRANFS_VERSION {
+            return Err(FsError::InvalidArg(
+                "offline resize requires GRANFS v2 format",
+            ));
+        }
+
+        let dev_blocks = dev.total_blocks();
+        let target = target_blocks.unwrap_or(dev_blocks);
+        if target < sb.total_blocks {
+            return Err(FsError::InvalidArg(
+                "shrinking a GRANFS volume is not supported",
+            ));
+        }
+        if target > dev_blocks || target <= sb.data_start_block {
+            return Err(FsError::InvalidArg(
+                "target size exceeds backing device or is smaller than metadata region",
+            ));
+        }
+        if target == sb.total_blocks && !sb_pair.sb_needs_rewrite {
+            return Ok(sb);
+        }
+
+        let old_data = sb.total_blocks.saturating_sub(sb.data_start_block);
+        let old_groups = (sb.num_alloc_groups as usize).clamp(1, 64);
+        let ag_size = (old_data / old_groups as u64).max(1);
+        let mut cur = sb.total_blocks;
+        let mut new_groups = old_groups;
+        while new_groups < 64 {
+            let rem = target.saturating_sub(cur);
+            if rem < ag_size {
+                break;
+            }
+            let is_last = new_groups + 1 == 64;
+            let len = if is_last || rem < ag_size.saturating_mul(2) {
+                rem
+            } else {
+                ag_size
+            };
+            cur = cur.saturating_add(len);
+            new_groups += 1;
+        }
+
+        const CKPT_HDR_LEN: usize = 32;
+        let (cp_blk, cp_bytes) = sb.active_checkpoint_location();
+        if cp_bytes < CKPT_HDR_LEN as u64
+            || cp_bytes > sb.checkpoint_max_blocks.saturating_mul(BLOCK_SIZE_U64)
+        {
+            return Err(FsError::Corrupt(
+                "active checkpoint length out of range for offline resize".into(),
+            ));
+        }
+        let nblks = align_up(cp_bytes as usize, BLOCK_SIZE_USIZE) / BLOCK_SIZE_USIZE;
+        let old_cp = dev.read_blocks(cp_blk, nblks)?;
+        let magic = &old_cp[0..4];
+        if magic != b"GCKP" && magic != b"GKC2" {
+            return Err(FsError::Corrupt(
+                "unsupported checkpoint magic for offline resize".into(),
+            ));
+        }
+        let expected_csum = u32::from_le_bytes(old_cp[4..8].try_into().unwrap());
+        let cp_gen = u64::from_le_bytes(old_cp[8..16].try_into().unwrap());
+        let comp_len = u64::from_le_bytes(old_cp[24..32].try_into().unwrap()) as usize;
+        if cp_gen != sb.generation {
+            return Err(FsError::Corrupt(format!(
+                "checkpoint generation {cp_gen} != superblock generation {}",
+                sb.generation
+            )));
+        }
+        if CKPT_HDR_LEN
+            .checked_add(comp_len)
+            .is_none_or(|end| end > cp_bytes as usize || end > old_cp.len())
+        {
+            return Err(FsError::Corrupt("checkpoint payload truncated".into()));
+        }
+        let comp_slice = &old_cp[CKPT_HDR_LEN..CKPT_HDR_LEN + comp_len];
+        if crc32c::crc32c(comp_slice) != expected_csum {
+            return Err(FsError::Corrupt(
+                "active checkpoint CRC32C mismatch before resize".into(),
+            ));
+        }
+
+        let new_gen = sb
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| FsError::Corrupt("superblock generation overflow".into()))?;
+        let new_csum = crc32c::crc32c(comp_slice);
+
+        let aligned_len = align_up(cp_bytes as usize, BLOCK_SIZE_USIZE);
+        let mut new_cp_buf = dev.alloc_buf(aligned_len);
+        new_cp_buf[..cp_bytes as usize].copy_from_slice(&old_cp[..cp_bytes as usize]);
+        new_cp_buf[4..8].copy_from_slice(&new_csum.to_le_bytes());
+        new_cp_buf[8..16].copy_from_slice(&new_gen.to_le_bytes());
+        new_cp_buf.zero_tail(cp_bytes as usize, aligned_len);
+
+        let target_cp_blk = sb.inactive_checkpoint_block();
+        dev.write_aligned(target_cp_blk * BLOCK_SIZE_U64, &new_cp_buf)?;
+        dev.fdatasync()?;
+
+        let mut new_sb = sb.clone();
+        new_sb.generation = new_gen;
+        new_sb.total_blocks = target;
+        new_sb.num_alloc_groups = new_groups as u32;
+        if new_sb.active_checkpoint == 0 {
+            new_sb.active_checkpoint = 1;
+            new_sb.checkpoint_b_bytes = cp_bytes;
+        } else {
+            new_sb.active_checkpoint = 0;
+            new_sb.checkpoint_a_bytes = cp_bytes;
+        }
+
+        let sb_bytes = new_sb.encode();
+        let mut sb_buf = dev.alloc_buf(BLOCK_SIZE_USIZE);
+        sb_buf[..BLOCK_SIZE_USIZE].copy_from_slice(&sb_bytes);
+        dev.write_batch_slices(&[
+            WriteSliceOp {
+                offset: 0,
+                src: &sb_buf[..],
+            },
+            WriteSliceOp {
+                offset: BLOCK_SIZE_U64,
+                src: &sb_buf[..],
+            },
+        ])?;
+        dev.fdatasync()?;
+
+        Ok(new_sb)
+    }
+}
+
+impl RepairNode for Inode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn mode(&self) -> u32 {
+        self.mode
+    }
+    fn set_mode(&mut self, mode: u32) {
+        self.mode = mode;
+        if (mode & libc::S_IFMT) == libc::S_IFDIR && !matches!(self.kind, InodeKind::Directory(_)) {
+            self.kind = InodeKind::Directory(crate::inode::FastDir::new());
+        }
+    }
+    fn nlink(&self) -> u32 {
+        self.nlink
+    }
+    fn set_nlink(&mut self, nlink: u32) {
+        self.nlink = nlink;
+    }
+    fn is_dir(&self) -> bool {
+        matches!(self.kind, InodeKind::Directory(_))
+    }
+    fn dir_entries(&self) -> Vec<(Vec<u8>, u64, u8)> {
+        match &self.kind {
+            InodeKind::Directory(d) => d
+                .iter()
+                .map(|(n, ino)| (n.to_vec(), ino, libc::DT_UNKNOWN as u8))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    fn remove_dir_entry(&mut self, name: &[u8]) -> bool {
+        match &mut self.kind {
+            InodeKind::Directory(d) => d.remove(name).is_some(),
+            _ => false,
+        }
+    }
+    fn insert_dir_entry(&mut self, name: &[u8], child_ino: u64, _d_type: u8) {
+        if let InodeKind::Directory(d) = &mut self.kind {
+            d.insert(name, child_ino);
+        }
+    }
+    fn set_dir_entry_dtype(&mut self, _name: &[u8], _d_type: u8) -> bool {
+        false
+    }
+    fn clear_dir_entries(&mut self) {
+        if let InodeKind::Directory(d) = &mut self.kind {
+            *d = crate::inode::FastDir::new();
+        }
+    }
+    fn new_dir(ino: u64, mode: u32) -> Self {
+        let mut d = Inode::new_dir(ino, ROOT_INO, mode & 0o7777, 0, 0, 1);
+        d.mode = mode;
+        d
+    }
+}
+
+fn sanitize_userspace_inode_extents(
+    sb: &Superblock,
+    inode: &mut Inode,
+    issues: &mut Vec<String>,
+    needs_commit: &mut bool,
+    apply_fixes: bool,
+) {
+    let InodeKind::Regular(FileContent::Extents(map)) = &mut inode.kind else {
+        return;
+    };
+    let mut dirty = false;
+    let mut valid_exts: Vec<Extent> = Vec::with_capacity(map.len());
+    for (&key, e) in map.iter() {
+        let phys_bytes = e.phys_blocks as u64 * BLOCK_SIZE_U64;
+        let bad_bounds = e.logical_len == 0
+            || e.phys_blocks == 0
+            || e.logical_offset.checked_add(e.logical_len as u64).is_none()
+            || e.phys_block < sb.data_start_block
+            || e.phys_block
+                .checked_add(e.phys_blocks as u64)
+                .is_none_or(|end| end > sb.total_blocks);
+        let bad_sizes = if e.compressed {
+            e.stored_len == 0
+                || e.stored_len as u64 > phys_bytes
+                || e.logical_len as usize > MAX_RAW_EXTENT
+        } else {
+            e.logical_len as u64 > phys_bytes || e.block_crcs.len() as u64 > e.phys_blocks as u64
+        };
+        if key != e.logical_offset {
+            issues.push(format!(
+                "inode {} mis-keyed extent ({key} != {})",
+                inode.ino, e.logical_offset
+            ));
+            dirty = true;
+        }
+        if bad_bounds || bad_sizes {
+            issues.push(format!(
+                "inode {} invalid/out-of-bounds extent: phys_block={} len={}",
+                inode.ino, e.phys_block, e.phys_blocks
+            ));
+            dirty = true;
+            continue;
+        }
+        valid_exts.push(e.clone());
+    }
+    valid_exts.sort_unstable_by_key(|e| (e.logical_offset, e.phys_block));
+
+    let mut clean_map: BTreeMap<u64, Extent> = BTreeMap::new();
+    let mut prev_end = 0u64;
+    for e in valid_exts {
+        if e.logical_offset < prev_end {
+            issues.push(format!(
+                "inode {} overlapping extent at logical_offset {}",
+                inode.ino, e.logical_offset
+            ));
+            dirty = true;
+            continue;
+        }
+        prev_end = e.logical_offset + e.logical_len as u64;
+        clean_map.insert(e.logical_offset, e);
+    }
+
+    if apply_fixes && dirty {
+        *map = clean_map;
+        *needs_commit = true;
+    }
+}
+
+fn check_userspace_cow_collisions(
+    dev: &BlockDevice,
+    checksum_mode: ChecksumMode,
+    inodes: &mut BTreeMap<u64, Inode>,
+    mode: FsckMode,
+    issues: &mut Vec<String>,
+    uncorrected_errors: &mut Vec<String>,
+    needs_commit: &mut bool,
+) -> FsResult<()> {
+    let apply_fixes = mode != FsckMode::CheckOnly;
+    let mut owners: HashMap<u64, (u64, u64, u32, bool, u64)> = HashMap::new();
+    let mut drop_extents: Vec<(u64, u64)> = Vec::new();
+
+    let ino_list: Vec<u64> = inodes.keys().copied().collect();
+    for ino in ino_list {
+        let Some(inode) = inodes.get(&ino) else {
+            continue;
+        };
+        let InodeKind::Regular(FileContent::Extents(exts)) = &inode.kind else {
+            continue;
+        };
+        for (&loff, ext) in exts {
+            for b in 0..ext.phys_blocks as usize {
+                let pblk = ext.phys_block + b as u64;
+                let crc = if !ext.compressed {
+                    ext.block_crcs.get(b).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                if let Some(&(o_ino, o_loff, o_crc, o_comp, o_csum)) = owners.get(&pblk) {
+                    if o_ino == ino && o_loff == loff {
+                        continue;
+                    }
+                    if ext.compressed || o_comp {
+                        if !(ext.compressed && o_comp && ext.extent_checksum == o_csum) {
+                            issues.push(format!(
+                                "phys_block {pblk} compressed/uncompressed collision between inode {o_ino} and {ino}"
+                            ));
+                            if apply_fixes {
+                                if let Some(o_ext) = inodes.get(&o_ino).and_then(|n| match &n.kind {
+                                    InodeKind::Regular(FileContent::Extents(m)) => m.get(&o_loff),
+                                    _ => None,
+                                }) {
+                                    let o_ok =
+                                        scrub_userspace_extent(dev, checksum_mode, o_ext).is_ok();
+                                    let c_ok =
+                                        scrub_userspace_extent(dev, checksum_mode, ext).is_ok();
+                                    if o_ok && !c_ok {
+                                        drop_extents.push((ino, loff));
+                                    } else if c_ok && !o_ok {
+                                        drop_extents.push((o_ino, o_loff));
+                                        owners.insert(
+                                            pblk,
+                                            (ino, loff, crc, ext.compressed, ext.extent_checksum),
+                                        );
+                                    } else if mode == FsckMode::YesRepair {
+                                        drop_extents.push((ino, loff));
+                                    } else {
+                                        uncorrected_errors.push(format!(
+                                            "ambiguous collision on phys_block {pblk} (pass -y to resolve)"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if crc != 0 && o_crc != 0 && crc != o_crc {
+                        let raw = dev.read_blocks(pblk, 1)?;
+                        let actual = block_crc32c(&raw);
+                        if o_crc == actual && crc != actual {
+                            issues.push(format!(
+                                "phys_block {pblk} claimed by inodes {o_ino} and {ino}; dropping mismatching extent on inode {ino}"
+                            ));
+                            drop_extents.push((ino, loff));
+                        } else if crc == actual && o_crc != actual {
+                            issues.push(format!(
+                                "phys_block {pblk} claimed by inodes {o_ino} and {ino}; dropping mismatching extent on inode {o_ino}"
+                            ));
+                            drop_extents.push((o_ino, o_loff));
+                            owners.insert(pblk, (ino, loff, crc, false, 0));
+                        } else if mode == FsckMode::YesRepair {
+                            issues.push(format!(
+                                "phys_block {pblk} CRC-conflicted across inodes {o_ino} and {ino}; dropping extent on inode {ino}"
+                            ));
+                            drop_extents.push((ino, loff));
+                        } else {
+                            let msg = format!(
+                                "phys_block {pblk} CRC-conflicted across inodes {o_ino} and {ino} (pass -y to resolve)"
+                            );
+                            if apply_fixes {
+                                uncorrected_errors.push(msg);
+                            } else {
+                                issues.push(msg);
+                            }
+                        }
+                    }
+                } else {
+                    owners.insert(pblk, (ino, loff, crc, ext.compressed, ext.extent_checksum));
+                }
+            }
+        }
+    }
+
+    if apply_fixes && !drop_extents.is_empty() {
+        for (ino, loff) in drop_extents {
+            if let Some(inode) = inodes.get_mut(&ino) {
+                if let InodeKind::Regular(FileContent::Extents(exts)) = &mut inode.kind {
+                    if exts.remove(&loff).is_some() {
+                        *needs_commit = true;
+                    }
+                }
+            }
+        }
+    }
+    let _ = mode_to_dtype(0);
+    Ok(())
+}
+
+fn scrub_userspace_extent(
+    dev: &BlockDevice,
+    checksum_mode: ChecksumMode,
+    ext: &Extent,
+) -> FsResult<()> {
+    let phys_bytes = ext.phys_blocks as usize * BLOCK_SIZE_USIZE;
+    let raw_buf = dev.read_blocks(ext.phys_block, ext.phys_blocks as usize)?;
+    if ext.compressed {
+        if ext.stored_len == 0
+            || ext.stored_len as usize > phys_bytes
+            || ext.logical_len as usize > MAX_RAW_EXTENT
+        {
+            return Err(FsError::Corrupt("compressed extent sizes inconsistent".into()));
+        }
+        let stored = &raw_buf[..ext.stored_len as usize];
+        if !verify_checksum(checksum_mode, stored, ext.extent_checksum) {
+            return Err(FsError::Corrupt(format!(
+                "compressed extent checksum mismatch at phys_block {}",
+                ext.phys_block
+            )));
+        }
+        with_decompressed_extent(stored, ext.logical_len as usize, |_| Ok(()))?;
+    } else {
+        for (b, &expected_crc) in ext.block_crcs.iter().enumerate().take(ext.phys_blocks as usize) {
+            let slice = &raw_buf[b * BLOCK_SIZE_USIZE..(b + 1) * BLOCK_SIZE_USIZE];
+            let actual = block_crc32c(slice);
+            if actual != expected_crc {
+                return Err(FsError::Corrupt(format!(
+                    "data block CRC32C mismatch at phys_block {} (expected {expected_crc:#x}, got {actual:#x})",
+                    ext.phys_block + b as u64
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Drop for GranFs {

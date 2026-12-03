@@ -47,6 +47,7 @@ copy_bin_with_libs() {
 }
 
 copy_bin_with_libs "$ROOT_DIR/target/release/mkfs-granfs" "$STAGE/usr/bin"
+copy_bin_with_libs "$ROOT_DIR/target/release/granfs" "$STAGE/usr/bin"
 copy_bin_with_libs "$ROOT_DIR/target/release/fsck-granfs" "$STAGE/usr/sbin"
 ln -sf fsck-granfs "$STAGE/usr/sbin/fsck.granfs"
 copy_bin_with_libs "$ROOT_DIR/target/release/root_verify" "$STAGE/usr/bin"
@@ -75,8 +76,17 @@ echo "  $(uname -a)"
 echo "================================================================"
 mount | grep "on / type granfs" || { echo "FAIL: / is not granfs!"; halt_vm; }
 
+if [ -f /etc/phase3_post_grow ]; then
+    echo "=== [ROOT STAGE D] Verifying Repaired Superblock + Post-Grow Reboot Persistence ==="
+    fsck-granfs -a /dev/vda || { echo "FAIL: fsck-granfs -a failed after repair & reboot!"; halt_vm; }
+    /usr/bin/root_verify --mode verify_grow --dir /var/tmp/granfs_verify || { echo "FAIL: post-grow reboot verification failed!"; halt_vm; }
+    dmesg | grep -iE "BUG:|Oops:|WARNING:|Kernel panic" && { echo "FAIL: kernel warnings in dmesg"; halt_vm; } || true
+    echo "=== [ROOT STAGE D] COMPLETE! ALL ROOT-FS, GROW, REPAIR & SECURITY CHECKS PASSED! ==="
+    halt_vm
+fi
+
 if [ -f /etc/phase2_bitrot ]; then
-    echo "=== [ROOT STAGE C] Post-Reboot Persistence + Hardware CRC32C Bit-Rot Test ==="
+    echo "=== [ROOT STAGE C] Post-Reboot Persistence + Hardware CRC32C Bit-Rot + Live Online Grow Test ==="
     # 1. Verify persisted files & security xattrs & mknod survived clean remount/reboot
     [ -e /var/tmp/granfs_verify/cap_test ] || { echo "FAIL: cap_test missing after reboot"; halt_vm; }
     [ -c /var/tmp/granfs_verify/null_dev ] || { echo "FAIL: mknod S_IFCHR device lost after reboot"; halt_vm; }
@@ -85,9 +95,9 @@ if [ -f /etc/phase2_bitrot ]; then
     [ "$(cat /etc/persist_check.txt)" = "GRANFS_ROOT_PERSIST_OK" ] || { echo "FAIL: persist_check mismatch"; halt_vm; }
     echo "[OK] reboot persistence verified (xattrs, mknod char/fifo, linked O_TMPFILE, files)"
 
-    # 2. Verify metadata fsck is CLEAN (0 errors)!
-    fsck-granfs -a /dev/vda || { echo "FAIL: fsck-granfs -a found metadata errors!"; halt_vm; }
-    echo "[OK] fsck-granfs -a metadata check CLEAN (0 errors)"
+    # 2. Verify metadata fsck is CLEAN (0 errors)! (Use -n because / is mounted rw in Stage C)
+    fsck-granfs -n /dev/vda || { echo "FAIL: fsck-granfs -n found metadata errors!"; halt_vm; }
+    echo "[OK] fsck-granfs -n metadata check CLEAN (0 errors)"
 
     # 3. Verify kernel hardware CRC32C detects bit-rot on read -> EIO!
     /usr/bin/root_verify --mode corrupt_read --dir /var/tmp/granfs_verify || { echo "FAIL: kernel did not catch bit-rot!"; halt_vm; }
@@ -97,8 +107,14 @@ if [ -f /etc/phase2_bitrot ]; then
     echo "$SCRUB_OUT"
     echo "$SCRUB_OUT" | grep -q "Status:.*CORRUPT (1 errors)" || { echo "FAIL: expected exactly 1 scrub error!"; halt_vm; }
     echo "[OK] fsck-granfs --scrub detected injected bit-rot cleanly (1 error)"
+
+    # 5. Live online grow 512 MiB -> 768 MiB on mounted rw / + write & verify past 512 MiB!
+    /usr/bin/granfs resize / || { echo "FAIL: live granfs resize / failed!"; halt_vm; }
+    /usr/bin/root_verify --mode post_grow --dir /var/tmp/granfs_verify || { echo "FAIL: post_grow verification failed!"; halt_vm; }
+    touch /etc/phase3_post_grow
+    mount -o remount,ro / || { echo "FAIL: remount,ro after online grow failed!"; halt_vm; }
     dmesg | grep -iE "BUG:|Oops:|WARNING:|Kernel panic" && { echo "FAIL: kernel warnings in dmesg"; halt_vm; } || true
-    echo "=== [ROOT STAGE C] COMPLETE! ALL ROOT-FS + SECURITY CHECKS PASSED! ==="
+    echo "=== [ROOT STAGE C] COMPLETE! ==="
     halt_vm
 fi
 
@@ -189,14 +205,15 @@ qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
     -drive "file=$IMG,format=raw,if=virtio,cache=none,aio=io_uring"
 
 echo ""
-echo ">>> Injecting 1-bit disk corruption into victim_crc.bin inside kvm_root.img ..."
+echo ">>> Growing kvm_root.img 512M -> 768M and injecting 1-bit disk corruption into victim_crc.bin ..."
+truncate -s 768M "$IMG"
 python3 - "$IMG" <<'PYEOF'
 import sys
 path = sys.argv[1]
 pat = b"\x5a" * 4096
 with open(path, "r+b") as f:
     data = f.read()
-    # Search after metadata blocks (>= 64 MiB offset) for the 64 KiB 0x5A extent
+    # Search after metadata blocks (>= 32 MiB offset) for the 64 KiB 0x5A extent
     idx = data.find(pat, 32 * 1024 * 1024)
     assert idx > 0, "Could not locate victim_crc.bin 0x5A extent in disk image!"
     f.seek(idx + 512)
@@ -207,12 +224,35 @@ with open(path, "r+b") as f:
 PYEOF
 
 echo ""
-echo ">>> Stage C: Rebooting root=/dev/vda rootfstype=granfs rw for Persistence + Bit-Rot Detection ..."
+echo ">>> Stage C: Rebooting root=/dev/vda rootfstype=granfs rw for Persistence + Bit-Rot + Live Online Grow ..."
 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
     -kernel "$BZIMAGE" \
     -append "console=ttyS0 loglevel=4 root=/dev/vda rootfstype=granfs rw init=/sbin/init" \
     -drive "file=$IMG,format=raw,if=virtio,cache=none,aio=io_uring"
+
+echo ""
+echo ">>> Injecting primary superblock corruption & verifying offline fsck-granfs -a repair (exit 1 -> exit 0) ..."
+python3 - "$IMG" <<'PYEOF'
+import sys
+with open(sys.argv[1], "r+b") as f:
+    f.seek(0)
+    f.write(b"\x00" * 64)
+PYEOF
+set +e
+"$ROOT_DIR/target/release/fsck-granfs" -a "$IMG"
+FSCK_RC1=$?
+set -e
+echo "Injected-corruption fsck-granfs -a exit code: $FSCK_RC1"
+[ "$FSCK_RC1" -eq 1 ] || { echo "FAIL: expected fsck-granfs -a exit code 1, got $FSCK_RC1"; exit 1; }
+"$ROOT_DIR/target/release/fsck-granfs" -a "$IMG"
+
+echo ""
+echo ">>> Stage D: Rebooting repaired 768M root=/dev/vda rootfstype=granfs ro ..."
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
+    -kernel "$BZIMAGE" \
+    -append "console=ttyS0 loglevel=4 root=/dev/vda rootfstype=granfs ro init=/sbin/init" \
+    -drive "file=$IMG,format=raw,if=virtio,cache=none,aio=io_uring"
 } | tee "$LOG"
 
-grep -q "ALL ROOT-FS + SECURITY CHECKS PASSED!" "$LOG"
-echo "VERIFIED: Full Linux root (/) boot + all security & bit-rot checks passed!"
+grep -q "ALL ROOT-FS, GROW, REPAIR & SECURITY CHECKS PASSED!" "$LOG"
+echo "VERIFIED: Full Linux root (/) boot + live grow + offline fsck repair + security checks passed!"

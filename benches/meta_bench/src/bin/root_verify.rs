@@ -18,6 +18,8 @@ struct Args {
 const FS_IOC_GETFLAGS: libc::Ioctl = 0x8008_6601u32 as libc::Ioctl;
 const FS_IOC_SETFLAGS: libc::Ioctl = 0x4008_6602u32 as libc::Ioctl;
 const FITRIM: libc::Ioctl = 0xC018_5879u32 as libc::Ioctl;
+const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660Bu32 as libc::Ioctl;
+const GRANFS_IOC_RESIZE_FS: libc::Ioctl = 0x4010_4701u32 as libc::Ioctl;
 const FS_IMMUTABLE_FL: libc::c_long = 0x0000_0010;
 const FS_APPEND_FL: libc::c_long = 0x0000_0020;
 
@@ -26,6 +28,57 @@ struct FstrimRange {
     start: u64,
     len: u64,
     minlen: u64,
+}
+
+#[repr(C)]
+struct GranfsResizeArgs {
+    new_total_blocks: u64,
+    flags: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FiemapExtent {
+    fe_logical: u64,
+    fe_physical: u64,
+    fe_length: u64,
+    fe_reserved64: [u64; 2],
+    fe_flags: u32,
+    fe_reserved: [u32; 3],
+}
+
+#[repr(C)]
+struct FiemapWithExtents<const N: usize> {
+    fm_start: u64,
+    fm_length: u64,
+    fm_flags: u32,
+    fm_mapped_extents: u32,
+    fm_extent_count: u32,
+    fm_reserved: u32,
+    fm_extents: [FiemapExtent; N],
+}
+
+fn first_fiemap_phys(f: &File) -> u64 {
+    let mut fm = FiemapWithExtents {
+        fm_start: 0,
+        fm_length: u64::MAX,
+        fm_flags: 0,
+        fm_mapped_extents: 0,
+        fm_extent_count: 8,
+        fm_reserved: 0,
+        fm_extents: [FiemapExtent {
+            fe_logical: 0,
+            fe_physical: 0,
+            fe_length: 0,
+            fe_reserved64: [0; 2],
+            fe_flags: 0,
+            fe_reserved: [0; 3],
+        }; 8],
+    };
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_FIEMAP, &mut fm as *mut _ ) };
+    assert!(rc >= 0, "FS_IOC_FIEMAP failed: {}", std::io::Error::last_os_error());
+    assert!(fm.fm_mapped_extents >= 1, "expected >= 1 mapped extent");
+    fm.fm_extents[0].fe_physical
 }
 
 fn cstr(s: &str) -> CString {
@@ -39,6 +92,78 @@ fn check(rc: libc::c_int, msg: &str) {
 fn main() {
     let args = Args::parse();
     let base = Path::new(&args.dir);
+
+    if args.mode == "post_grow" {
+        let root_fd = File::open("/").expect("open /");
+        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+        check(unsafe { libc::fstatfs(root_fd.as_raw_fd(), &mut sfs) }, "fstatfs /");
+        // Original volume was 512 MiB (131072 total blocks, <131072 data blocks).
+        // After 512 MiB -> 768 MiB grow, total data blocks must exceed 160,000.
+        assert!(
+            sfs.f_blocks > 160_000,
+            "expected grown statfs f_blocks > 160000, got {}",
+            sfs.f_blocks
+        );
+
+        // Verify ioctl validation (bad flags -> EINVAL, shrink -> EOPNOTSUPP, oversize -> EINVAL)
+        let bad_flags = GranfsResizeArgs { new_total_blocks: 0, flags: 1 };
+        let rc = unsafe { libc::ioctl(root_fd.as_raw_fd(), GRANFS_IOC_RESIZE_FS, &bad_flags) };
+        assert!(rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL));
+
+        let shrink = GranfsResizeArgs { new_total_blocks: 1024, flags: 0 };
+        let rc = unsafe { libc::ioctl(root_fd.as_raw_fd(), GRANFS_IOC_RESIZE_FS, &shrink) };
+        assert!(rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP));
+
+        let oversize = GranfsResizeArgs { new_total_blocks: 10_000_000, flags: 0 };
+        let rc = unsafe { libc::ioctl(root_fd.as_raw_fd(), GRANFS_IOC_RESIZE_FS, &oversize) };
+        assert!(rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL));
+
+        // Allocate 1 MiB files until one lands past the original 512 MiB boundary, then keep it!
+        let old_limit_bytes = 512u64 * 1024 * 1024;
+        let payload = vec![0xD7u8; 1024 * 1024];
+        let mut kept_idx: Option<usize> = None;
+        let mut created = Vec::new();
+        for i in 0..96usize {
+            let p = base.join(format!("grow_probe_{i}.bin"));
+            let mut f = File::create(&p).expect("create grow_probe");
+            f.write_all(&payload).expect("write grow_probe");
+            f.sync_all().expect("sync grow_probe");
+            let phys = first_fiemap_phys(&f);
+            created.push(p.clone());
+            if phys >= old_limit_bytes {
+                std::fs::rename(&p, base.join("post_grow_high.bin")).expect("rename high file");
+                kept_idx = Some(i);
+                println!("[OK] Allocated & synced 1 MiB file in grown region at phys_byte={phys} (>= 512 MiB)");
+                break;
+            }
+        }
+        for (i, p) in created.iter().enumerate() {
+            if Some(i) != kept_idx {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        assert!(kept_idx.is_some(), "failed to allocate file past original 512 MiB boundary");
+        println!("[OK] Online grow statfs & ioctl validation passed (f_blocks={})", sfs.f_blocks);
+        return;
+    }
+
+    if args.mode == "verify_grow" {
+        let root_fd = File::open("/").expect("open /");
+        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+        check(unsafe { libc::fstatfs(root_fd.as_raw_fd(), &mut sfs) }, "fstatfs /");
+        assert!(sfs.f_blocks > 160_000, "grown size lost after reboot: {}", sfs.f_blocks);
+
+        let high_p = base.join("post_grow_high.bin");
+        let f = File::open(&high_p).expect("open post_grow_high.bin");
+        let phys = first_fiemap_phys(&f);
+        assert!(phys >= 512u64 * 1024 * 1024, "unexpected phys offset {phys}");
+        drop(f);
+        let data = std::fs::read(&high_p).expect("read post_grow_high.bin");
+        assert_eq!(data.len(), 1024 * 1024);
+        assert!(data.iter().all(|&b| b == 0xD7), "post_grow_high.bin payload corrupted");
+        println!("[OK] Post-grow reboot persistence verified (f_blocks={}, high_phys={phys})", sfs.f_blocks);
+        return;
+    }
 
     if args.mode == "corrupt_read" {
         let p = base.join("victim_crc.bin");
