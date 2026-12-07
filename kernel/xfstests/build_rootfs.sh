@@ -57,14 +57,6 @@ for ldso in /lib64/ld-linux-x86-64.so.2 /usr/lib/ld-linux-x86-64.so.2; do
     [ -e "$ldso" ] && cp -L "$ldso" "$STAGE/usr/lib/ld-linux-x86-64.so.2" && break
 done
 
-cp /usr/bin/busybox.static "$STAGE/bin/busybox"
-chmod +x "$STAGE/bin/busybox"
-for app in sh ash mount umount ls cat mkdir rmdir rm cp mv ln dd sync \
-           chmod chown chroot tar xz unxz ip ifconfig route grep awk sed \
-           echo printf sleep touch uname; do
-    ln -sf busybox "$STAGE/bin/$app"
-done
-
 copy_bin_with_libs() {
     local SRC="$1"
     local DST_DIR="$2"
@@ -77,6 +69,23 @@ copy_bin_with_libs() {
         fi
     done
 }
+
+if [ -x /usr/bin/busybox.static ]; then
+    cp /usr/bin/busybox.static "$STAGE/bin/busybox"
+    chmod +x "$STAGE/bin/busybox"
+else
+    copy_bin_with_libs /usr/lib/initcpio/busybox "$STAGE/bin"
+fi
+for app in sh ash mount umount ls cat mkdir rmdir rm cp mv ln dd sync \
+           chmod chown chroot tar xz unxz ip ifconfig route grep awk sed \
+           echo printf sleep touch uname; do
+    if "$STAGE/bin/busybox" --list 2>/dev/null | grep -qx "$app"; then
+        ln -sf busybox "$STAGE/bin/$app"
+    else
+        HOST_APP="$(command -v "$app" || true)"
+        [ -n "$HOST_APP" ] && copy_bin_with_libs "$HOST_APP" "$STAGE/bin"
+    fi
+done
 copy_bin_with_libs "$(command -v mkfs.ext4)" "$STAGE/usr/sbin"
 
 cat > "$XFT_DIR/provision.env" <<EOF

@@ -102,13 +102,29 @@ fn parse_size_to_blocks(spec: &str) -> Result<Option<u64>> {
     }
 
     let lower = s.to_ascii_lowercase();
-    let (digits, mult): (&str, u64) = if let Some(n) = lower.strip_suffix("tib").or_else(|| lower.strip_suffix("tb")).or_else(|| lower.strip_suffix('t')) {
+    let (digits, mult): (&str, u64) = if let Some(n) = lower
+        .strip_suffix("tib")
+        .or_else(|| lower.strip_suffix("tb"))
+        .or_else(|| lower.strip_suffix('t'))
+    {
         (n, 1024u64 * 1024 * 1024 * 1024)
-    } else if let Some(n) = lower.strip_suffix("gib").or_else(|| lower.strip_suffix("gb")).or_else(|| lower.strip_suffix('g')) {
+    } else if let Some(n) = lower
+        .strip_suffix("gib")
+        .or_else(|| lower.strip_suffix("gb"))
+        .or_else(|| lower.strip_suffix('g'))
+    {
         (n, 1024u64 * 1024 * 1024)
-    } else if let Some(n) = lower.strip_suffix("mib").or_else(|| lower.strip_suffix("mb")).or_else(|| lower.strip_suffix('m')) {
+    } else if let Some(n) = lower
+        .strip_suffix("mib")
+        .or_else(|| lower.strip_suffix("mb"))
+        .or_else(|| lower.strip_suffix('m'))
+    {
         (n, 1024u64 * 1024)
-    } else if let Some(n) = lower.strip_suffix("kib").or_else(|| lower.strip_suffix("kb")).or_else(|| lower.strip_suffix('k')) {
+    } else if let Some(n) = lower
+        .strip_suffix("kib")
+        .or_else(|| lower.strip_suffix("kb"))
+        .or_else(|| lower.strip_suffix('k'))
+    {
         (n, 1024u64)
     } else {
         (lower.as_str(), 1u64)
@@ -171,12 +187,38 @@ fn main() -> Result<()> {
             println!("  Label:        {}", sb.label_str());
             println!("  Version:      {}", sb.version);
             println!("  Generation:   {}", sb.generation);
-            println!("  Total Size:   {:.2} MiB ({} blocks)", total_mb, sb.total_blocks);
+            println!(
+                "  Total Size:   {:.2} MiB ({} blocks)",
+                total_mb, sb.total_blocks
+            );
             println!("  Compression:  {:?}", sb.compression_mode);
             println!("  Checksum:     {:?}", sb.checksum_mode);
             println!("  Alloc Groups: {}", sb.num_alloc_groups);
             println!("  WAL Head Seq: {}", sb.wal_head_seq);
-            println!("  Active Ckpt:  {}", if sb.active_checkpoint == 0 { "A" } else { "B" });
+            if sb.version >= 3 {
+                println!(
+                    "  MetaTree:     root={} (height={})",
+                    sb.meta_root_block, sb.meta_tree_height
+                );
+                println!(
+                    "  AllocTree:    root={} (height={})",
+                    sb.alloc_root_block, sb.alloc_tree_height
+                );
+                println!(
+                    "  SnapTree:     root={} (height={}, active={})",
+                    sb.snap_root_block, sb.snap_tree_height, sb.active_snap_count
+                );
+                println!(
+                    "  Live Inodes:  {} (orphans={})",
+                    sb.live_inode_count, sb.orphan_count
+                );
+                println!("  Free Hint:    {} blocks", sb.free_blocks_hint);
+            } else {
+                println!(
+                    "  Active Ckpt:  {}",
+                    if sb.active_checkpoint == 0 { "A" } else { "B" }
+                );
+            }
         }
         Commands::Stats { mountpoint } => {
             let stats_file = mountpoint.join(".granfs").join("stats");
@@ -185,8 +227,9 @@ fn main() -> Result<()> {
             print!("{content}");
         }
         Commands::Checkpoint { mountpoint } => {
-            let ctl = ctl_path(&mountpoint)
-                .with_context(|| format!("{} is not a mounted GRANFS volume", mountpoint.display()))?;
+            let ctl = ctl_path(&mountpoint).with_context(|| {
+                format!("{} is not a mounted GRANFS volume", mountpoint.display())
+            })?;
             send_ctl(&ctl, "checkpoint\n")?;
             println!("Checkpoint completed.");
         }
@@ -195,8 +238,8 @@ fn main() -> Result<()> {
                 Some(spec) => parse_size_to_blocks(spec)?,
                 None => None,
             };
-            let meta = std::fs::metadata(&target)
-                .with_context(|| format!("stat {}", target.display()))?;
+            let meta =
+                std::fs::metadata(&target).with_context(|| format!("stat {}", target.display()))?;
             if meta.is_dir() {
                 let dir = std::fs::File::open(&target)
                     .with_context(|| format!("opening mountpoint {}", target.display()))?;
@@ -257,7 +300,10 @@ fn main() -> Result<()> {
             SnapAction::Create { target, name } => {
                 if let Some(ctl) = ctl_path(&target) {
                     send_ctl(&ctl, &format!("snapshot create {name}\n"))?;
-                    println!("Created live snapshot '{name}' at {}/.granfs/snapshots/{name}", target.display());
+                    println!(
+                        "Created live snapshot '{name}' at {}/.granfs/snapshots/{name}",
+                        target.display()
+                    );
                 } else {
                     let dev = BlockDevice::open(&target, true)?;
                     let fs = GranFs::mount(dev, MountOptions::default())?;

@@ -3,17 +3,17 @@
 
 use crate::error::{FsError, FsResult};
 use crate::format::{
-    BinReader, BinWriter, Superblock, BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, INLINE_MAX_SIZE,
-    MAX_CHECKPOINT_RAW_BYTES, MIN_ENCODED_INODE_BYTES, ROOT_INO,
+    BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, BinReader, BinWriter, INLINE_MAX_SIZE,
+    MAX_CHECKPOINT_RAW_BYTES, MIN_ENCODED_INODE_BYTES, ROOT_INO, Superblock,
 };
 use crate::fs::{MAX_REAL_INO, MAX_SNAPSHOT_ID};
 use crate::fsck_common::{
-    inspect_superblock_pair, scan_v2_wal_ring, write_ping_pong_and_flip, FsckMode, FsckOptions,
-    FsckReport, RepairNode, SuperblockPair, V2WalScan,
+    FsckMode, FsckOptions, FsckReport, RepairNode, SuperblockPair, V2WalScan,
+    inspect_superblock_pair, scan_v2_wal_ring, write_ping_pong_and_flip,
 };
 use crate::inode::Timestamp;
-use crate::wal::{parse_frame_header, WAL_FRAME_HEADER_LEN};
-use granfs_io::{align_up, BlockDevice};
+use crate::wal::{WAL_FRAME_HEADER_LEN, parse_frame_header};
+use granfs_io::{BlockDevice, align_up};
 use std::collections::{BTreeMap, HashMap};
 
 const KERNEL_CKPT_MAGIC_V1: [u8; 4] = *b"GKCP";
@@ -34,37 +34,45 @@ const KERNEL_SUPPORTED_FS_FLAGS: u32 = 0x0000_0008 // FS_SYNC_FL
     | 0x0000_0080; // FS_NOATIME_FL
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct KExtent {
-    logical_offset: u64,
-    logical_len: u64,
-    phys_block: u64,
-    phys_blocks: u64,
+pub(crate) struct KExtent {
+    pub(crate) logical_offset: u64,
+    pub(crate) logical_len: u64,
+    pub(crate) phys_block: u64,
+    pub(crate) phys_blocks: u64,
+    pub(crate) birth_gen: u64,
 }
 
 #[derive(Clone)]
-struct KInode {
-    ino: u64,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    nlink: u32,
-    rdev: u32,
-    fs_flags: u32,
-    size: u64,
-    atime: Timestamp,
-    mtime: Timestamp,
-    ctime: Timestamp,
-    is_inline: bool,
-    inline_data: Vec<u8>,
-    extents: Vec<KExtent>,
-    block_crcs: BTreeMap<u64, u32>,
-    entries: BTreeMap<Vec<u8>, (u64, u8)>,
-    symlink: Vec<u8>,
-    xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+pub(crate) struct KInode {
+    pub(crate) ino: u64,
+    pub(crate) mode: u32,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) nlink: u32,
+    pub(crate) rdev: u32,
+    pub(crate) fs_flags: u32,
+    pub(crate) size: u64,
+    pub(crate) atime: Timestamp,
+    pub(crate) mtime: Timestamp,
+    pub(crate) ctime: Timestamp,
+    pub(crate) is_inline: bool,
+    pub(crate) inline_data: Vec<u8>,
+    pub(crate) extents: Vec<KExtent>,
+    pub(crate) block_crcs: BTreeMap<u64, u32>,
+    pub(crate) entries: BTreeMap<Vec<u8>, (u64, u8)>,
+    pub(crate) symlink: Vec<u8>,
+    pub(crate) xattrs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl KInode {
-    fn new_empty(ino: u64, mode: u32, uid: u32, gid: u32, nlink: u32, rdev: u32) -> Self {
+    pub(crate) fn new_empty(
+        ino: u64,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        nlink: u32,
+        rdev: u32,
+    ) -> Self {
         let now = Timestamp::now();
         let is_reg = (mode & libc::S_IFMT) == libc::S_IFREG;
         Self {
@@ -187,25 +195,25 @@ impl RepairNode for KInode {
 }
 
 #[derive(Clone)]
-struct KSnapEntry {
-    ino: u64,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    rdev: u32,
-    size: u64,
-    is_inline: bool,
-    inline_data: Vec<u8>,
-    extents: Vec<KExtent>,
-    entries: BTreeMap<Vec<u8>, (u64, u8)>,
-    symlink: Vec<u8>,
+pub(crate) struct KSnapEntry {
+    pub(crate) ino: u64,
+    pub(crate) mode: u32,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) rdev: u32,
+    pub(crate) size: u64,
+    pub(crate) is_inline: bool,
+    pub(crate) inline_data: Vec<u8>,
+    pub(crate) extents: Vec<KExtent>,
+    pub(crate) entries: BTreeMap<Vec<u8>, (u64, u8)>,
+    pub(crate) symlink: Vec<u8>,
 }
 
 #[derive(Clone)]
-struct KSnapshot {
-    id: u64,
-    name: Vec<u8>,
-    entries: Vec<KSnapEntry>,
+pub(crate) struct KSnapshot {
+    pub(crate) id: u64,
+    pub(crate) name: Vec<u8>,
+    pub(crate) entries: Vec<KSnapEntry>,
 }
 
 impl KSnapshot {
@@ -234,6 +242,7 @@ impl KSnapshot {
                     logical_len: r.read_u64()?,
                     phys_block: r.read_u64()?,
                     phys_blocks: r.read_u64()?,
+                    birth_gen: 0,
                 });
             }
             let dir_n = r.read_u32()? as usize;
@@ -295,12 +304,8 @@ impl KSnapshot {
 }
 
 #[inline]
-fn nonzero_crc(crc: u32) -> u32 {
-    if crc == 0 {
-        1
-    } else {
-        crc
-    }
+pub(crate) fn nonzero_crc(crc: u32) -> u32 {
+    if crc == 0 { 1 } else { crc }
 }
 
 pub fn is_kernel_volume(dev: &BlockDevice, sb: &Superblock) -> FsResult<bool> {
@@ -962,7 +967,7 @@ pub fn fsck_kernel_volume_with_options(
     })
 }
 
-fn sanitize_kernel_extents(
+pub(crate) fn sanitize_kernel_extents(
     ino: u64,
     extents: &[KExtent],
     block_crcs: &mut BTreeMap<u64, u32>,
@@ -1033,7 +1038,7 @@ fn sanitize_kernel_extents(
     (clean, issues)
 }
 
-fn check_kernel_cow_collisions(
+pub(crate) fn check_kernel_cow_collisions(
     dev: &BlockDevice,
     inodes: &mut BTreeMap<u64, KInode>,
     mode: FsckMode,
@@ -1123,7 +1128,7 @@ fn check_kernel_cow_collisions(
     Ok(false)
 }
 
-fn splice_kextent(
+pub(crate) fn splice_kextent(
     extents: &mut Vec<KExtent>,
     range_start: u64,
     range_end: u64,
@@ -1145,6 +1150,7 @@ fn splice_kextent(
                     logical_len: left_blks * BLOCK_SIZE_U64,
                     phys_block: ext.phys_block,
                     phys_blocks: left_blks,
+                    birth_gen: ext.birth_gen,
                 });
             }
         }
@@ -1157,6 +1163,7 @@ fn splice_kextent(
                     logical_len: right_blks * BLOCK_SIZE_U64,
                     phys_block: ext.phys_block + skip_blks,
                     phys_blocks: right_blks,
+                    birth_gen: ext.birth_gen,
                 });
             }
         }
@@ -1196,6 +1203,7 @@ fn decode_kernel_inode(r: &mut BinReader<'_>, is_v2: bool) -> FsResult<KInode> {
             logical_len: r.read_u64()?,
             phys_block: r.read_u64()?,
             phys_blocks: r.read_u64()?,
+            birth_gen: 0,
         });
     }
     let mut block_crcs = BTreeMap::new();
@@ -1255,7 +1263,7 @@ fn decode_kernel_inode(r: &mut BinReader<'_>, is_v2: bool) -> FsResult<KInode> {
     })
 }
 
-fn validate_wal_record(tag: u8, r: &mut BinReader<'_>) -> FsResult<()> {
+pub(crate) fn validate_wal_record(tag: u8, r: &mut BinReader<'_>) -> FsResult<()> {
     match tag {
         1 => {
             let ino = r.read_u64()?;
@@ -1305,7 +1313,7 @@ fn validate_wal_record(tag: u8, r: &mut BinReader<'_>) -> FsResult<()> {
             let _ = r.read_u64()?;
             let _ = Timestamp::decode(r)?;
         }
-        7 => {
+        7 | 18 => {
             let _ = (
                 r.read_u64()?,
                 r.read_u64()?,
@@ -1393,7 +1401,7 @@ fn validate_wal_record(tag: u8, r: &mut BinReader<'_>) -> FsResult<()> {
     Ok(())
 }
 
-fn apply_wal_record(
+pub(crate) fn apply_wal_record(
     tag: u8,
     r: &mut BinReader<'_>,
     inodes: &mut BTreeMap<u64, KInode>,
@@ -1477,7 +1485,7 @@ fn apply_wal_record(
                 ki.ctime = mtime;
             }
         }
-        7 => {
+        7 | 18 => {
             let ino = r.read_u64()?;
             let loff = r.read_u64()?;
             let llen = r.read_u64()?;
@@ -1497,6 +1505,7 @@ fn apply_wal_record(
                         logical_len: llen,
                         phys_block: pblk,
                         phys_blocks: pblks,
+                        birth_gen: 0,
                     }),
                 );
                 ki.size = ki.size.max(size);

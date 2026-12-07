@@ -1,11 +1,13 @@
 pub mod allocator;
-pub mod checksum;
+pub mod btree_v3;
 pub mod checkpoint;
+pub mod checksum;
 pub mod compress;
 pub mod error;
 pub mod format;
 pub mod fs;
 pub mod fsck_common;
+pub mod fsck_v3;
 pub mod inode;
 pub mod kernel_fsck;
 pub mod wal;
@@ -13,7 +15,7 @@ pub mod wal;
 pub use error::{FsError, FsResult};
 pub use format::{
     BLOCK_SIZE, BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, ChecksumMode, CompressionMode, GRANFS_MAGIC,
-    INLINE_MAX_SIZE, ROOT_INO, Superblock, SyncMode,
+    GRANFS_VERSION, GRANFS_VERSION_V3, INLINE_MAX_SIZE, ROOT_INO, Superblock, SyncMode,
 };
 pub use fs::{
     DirEntryInfo, FsStats, GranFs, MAX_REAL_INO, MAX_SNAPSHOT_ID, MkfsOptions, MountOptions,
@@ -51,31 +53,53 @@ mod tests {
         let fs = GranFs::mount(dev.clone(), MountOptions::default()).expect("mount");
 
         // 1. Inline small file test (<= 3.5 KiB)
-        let f1 = fs.create_file(ROOT_INO, b"small.txt", 0o644, 1000, 1000).unwrap();
+        let f1 = fs
+            .create_file(ROOT_INO, b"small.txt", 0o644, 1000, 1000)
+            .unwrap();
         let small_msg = b"Hello from Granola Filesystem (GRANFS)!";
         fs.write(f1.ino, 0, small_msg).unwrap();
         assert_eq!(fs.read(f1.ino, 0, 1024).unwrap(), small_msg);
-        assert_eq!(fs.stats.inline_writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            fs.stats
+                .inline_writes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
 
         // 2. Large compressible file promotion (> 3.5 KiB -> LZ4 compressed extents)
-        let f2 = fs.create_file(ROOT_INO, b"big.log", 0o644, 1000, 1000).unwrap();
+        let f2 = fs
+            .create_file(ROOT_INO, b"big.log", 0o644, 1000, 1000)
+            .unwrap();
         let mut compressible = Vec::with_capacity(256 * 1024);
         for i in 0..8192 {
             compressible.extend_from_slice(format!("GRANFS log entry #{i:06}\n").as_bytes());
         }
         fs.write(f2.ino, 0, &compressible).unwrap();
-        assert_eq!(fs.read(f2.ino, 0, compressible.len()).unwrap(), compressible);
-        assert!(fs.stats.extents_compressed.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        assert_eq!(
+            fs.read(f2.ino, 0, compressible.len()).unwrap(),
+            compressible
+        );
+        assert!(
+            fs.stats
+                .extents_compressed
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+        );
 
         // 3. O(1) CoW Reflink test + CoW mutation isolation
-        let f3 = fs.create_file(ROOT_INO, b"big_clone.log", 0o644, 1000, 1000).unwrap();
+        let f3 = fs
+            .create_file(ROOT_INO, b"big_clone.log", 0o644, 1000, 1000)
+            .unwrap();
         let free_before = fs.statfs().bfree;
         let copied = fs
             .copy_file_range(f2.ino, 0, f3.ino, 0, compressible.len() as u64)
             .unwrap();
         assert_eq!(copied as usize, compressible.len());
         let free_after = fs.statfs().bfree;
-        assert_eq!(free_before, free_after, "reflink should consume 0 extra blocks!");
+        assert_eq!(
+            free_before, free_after,
+            "reflink should consume 0 extra blocks!"
+        );
 
         // Mutate clone and verify original is untouched!
         fs.write(f3.ino, 0, b"MUTATED_CLONE_HEADER!").unwrap();
@@ -102,7 +126,12 @@ mod tests {
 
         // 6. Remount -> WAL crash recovery must restore all committed files & snapshots!
         let fs2 = GranFs::mount(dev.clone(), MountOptions::default()).expect("remount after crash");
-        assert!(fs2.stats.wal_replayed_records.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        assert!(
+            fs2.stats
+                .wal_replayed_records
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+        );
         let recovered_f2 = fs2.lookup(ROOT_INO, b"big.log").unwrap();
         assert_eq!(
             fs2.read(recovered_f2.ino, 0, compressible.len()).unwrap(),
@@ -140,7 +169,9 @@ mod tests {
         .unwrap();
 
         let fs = GranFs::mount(dev.clone(), MountOptions::default()).unwrap();
-        let f = fs.create_file(ROOT_INO, b"victim.bin", 0o644, 0, 0).unwrap();
+        let f = fs
+            .create_file(ROOT_INO, b"victim.bin", 0o644, 0, 0)
+            .unwrap();
         let data = vec![0x5Au8; 16384];
         fs.write(f.ino, 0, &data).unwrap();
         fs.unmount().unwrap();
@@ -152,7 +183,8 @@ mod tests {
         for blk in sb.data_start_block..sb.total_blocks {
             let buf = dev.read_blocks(blk, 1).unwrap();
             if buf[0] == 0x5A && buf[1] == 0x5A {
-                dev.write_all_at(blk * BLOCK_SIZE_U64 + 100, &[0xFF]).unwrap();
+                dev.write_all_at(blk * BLOCK_SIZE_U64 + 100, &[0xFF])
+                    .unwrap();
                 corrupted = true;
                 break;
             }
@@ -189,7 +221,9 @@ mod tests {
         .unwrap();
 
         let fs = GranFs::mount(dev.clone(), MountOptions::default()).unwrap();
-        let f = fs.create_file(ROOT_INO, b"comp_b3.bin", 0o644, 0, 0).unwrap();
+        let f = fs
+            .create_file(ROOT_INO, b"comp_b3.bin", 0o644, 0, 0)
+            .unwrap();
         let data = vec![0x3Cu8; 32768];
         fs.write(f.ino, 0, &data).unwrap();
         assert_eq!(fs.read(f.ino, 0, 32768).unwrap(), data);
@@ -213,8 +247,10 @@ mod tests {
         drop(fs_chk);
         let blk = phys.expect("failed to locate compressed data block");
         let mut byte = [0u8; 1];
-        dev.read_exact_at(blk * BLOCK_SIZE_U64 + 8, &mut byte).unwrap();
-        dev.write_all_at(blk * BLOCK_SIZE_U64 + 8, &[byte[0] ^ 0xFF]).unwrap();
+        dev.read_exact_at(blk * BLOCK_SIZE_U64 + 8, &mut byte)
+            .unwrap();
+        dev.write_all_at(blk * BLOCK_SIZE_U64 + 8, &[byte[0] ^ 0xFF])
+            .unwrap();
 
         let fs2 = GranFs::mount(dev.clone(), MountOptions::default()).unwrap();
         let f2 = fs2.lookup(ROOT_INO, b"comp_b3.bin").unwrap();
@@ -256,7 +292,11 @@ mod tests {
         let n = fs.read_into(f.ino, 0, &mut big).unwrap();
         assert_eq!(n, 11 * 8192 + 4096);
         for i in 0..12usize {
-            assert!(big[i * 8192..i * 8192 + 4096].iter().all(|&b| b == (i + 1) as u8));
+            assert!(
+                big[i * 8192..i * 8192 + 4096]
+                    .iter()
+                    .all(|&b| b == (i + 1) as u8)
+            );
             if i < 11 {
                 assert!(big[i * 8192 + 4096..(i + 1) * 8192].iter().all(|&b| b == 0));
             }
@@ -268,7 +308,10 @@ mod tests {
         let huge_data: Vec<u8> = (0..huge_len).map(|i| (i * 13 + 7) as u8).collect();
         fs.write(f.ino, huge_off, &huge_data).unwrap();
         let mut huge_out = granfs_io::AlignedBuf::new_unpooled(huge_len);
-        assert_eq!(fs.read_into(f.ino, huge_off, &mut huge_out).unwrap(), huge_len);
+        assert_eq!(
+            fs.read_into(f.ino, huge_off, &mut huge_out).unwrap(),
+            huge_len
+        );
         assert_eq!(&huge_out[..], &huge_data[..]);
 
         fs.unmount().unwrap();
@@ -315,7 +358,10 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        let ckpts = fs.stats.checkpoints.load(std::sync::atomic::Ordering::Relaxed);
+        let ckpts = fs
+            .stats
+            .checkpoints
+            .load(std::sync::atomic::Ordering::Relaxed);
         assert!(
             ckpts >= 2,
             "expected >= 2 automatic live checkpoints, got ckpts={ckpts}"

@@ -33,7 +33,11 @@ impl WakeFd {
     fn notify(&self) {
         let val: u64 = 1;
         unsafe {
-            let _ = libc::write(self.0, (&val as *const u64).cast(), std::mem::size_of::<u64>());
+            let _ = libc::write(
+                self.0,
+                (&val as *const u64).cast(),
+                std::mem::size_of::<u64>(),
+            );
         }
     }
 }
@@ -249,12 +253,8 @@ pub fn run_uring_transport(
     for _ in 0..num_cpus {
         mailboxes.push(QueueMailbox::new()?);
     }
-    let all_wakes: Arc<Vec<Arc<WakeFd>>> = Arc::new(
-        mailboxes
-            .iter()
-            .map(|mb| Arc::clone(&mb.wake_fd))
-            .collect(),
-    );
+    let all_wakes: Arc<Vec<Arc<WakeFd>>> =
+        Arc::new(mailboxes.iter().map(|mb| Arc::clone(&mb.wake_fd)).collect());
 
     // With FUSE_OVER_IO_URING the kernel still delivers FORGET / BATCH_FORGET / INTERRUPT through
     // plain reads of /dev/fuse (only regular requests use the ring). Keep one reader on the fd so
@@ -283,9 +283,9 @@ pub fn run_uring_transport(
             .name(format!("granfs-uring-{qid}"))
             .spawn(move || {
                 pin_thread_to_cpu(qid);
-                if let Err(e) =
-                    run_uring_queue(dev_fd, qid as u16, fs_c, caps, shutdown_c, pool_c, mb_c, wakes_c)
-                {
+                if let Err(e) = run_uring_queue(
+                    dev_fd, qid as u16, fs_c, caps, shutdown_c, pool_c, mb_c, wakes_c,
+                ) {
                     eprintln!("[granfs-uring-{qid}] queue exited with error: {e}");
                     failed_c.fetch_add(1, Ordering::Relaxed);
                 }
@@ -326,8 +326,7 @@ fn commit_slot_zero_body(
         error: reply_err,
         unique,
     };
-    slot.header.in_out[..std::mem::size_of::<FuseOutHeader>()]
-        .copy_from_slice(as_bytes(&out_hdr));
+    slot.header.in_out[..std::mem::size_of::<FuseOutHeader>()].copy_from_slice(as_bytes(&out_hdr));
     slot.header.ring_ent_in_out.payload_sz = 0;
     slot.header.ring_ent_in_out.flags = 0;
 
@@ -576,13 +575,11 @@ fn run_uring_queue(
                 qid,
                 padding: [0; 6],
             };
-            let sqe = opcode::UringCmd80::new(
-                types::Fd(dev_fd),
-                FUSE_IO_URING_CMD_COMMIT_AND_FETCH,
-            )
-            .cmd(build_cmd_80(&cmd_req))
-            .build()
-            .user_data(slot_idx as u64);
+            let sqe =
+                opcode::UringCmd80::new(types::Fd(dev_fd), FUSE_IO_URING_CMD_COMMIT_AND_FETCH)
+                    .cmd(build_cmd_80(&cmd_req))
+                    .build()
+                    .user_data(slot_idx as u64);
 
             unsafe {
                 ring.submission()
@@ -634,10 +631,8 @@ mod tests {
 
     #[test]
     fn sync_offload_pool_delivers_completions_via_eventfd_and_iouring_and_shuts_down_cleanly() {
-        let img = std::env::temp_dir().join(format!(
-            "granfs_uring_offload_{}.img",
-            std::process::id()
-        ));
+        let img =
+            std::env::temp_dir().join(format!("granfs_uring_offload_{}.img", std::process::id()));
         let _ = std::fs::remove_file(&img);
         let dev = BlockDevice::create_image(&img, 16 << 20, true).unwrap();
         GranFs::mkfs(
@@ -696,7 +691,10 @@ mod tests {
         let mut wake_events = 0usize;
         let deadline = Instant::now() + Duration::from_secs(10);
         while collected.len() < jobs.len() {
-            assert!(Instant::now() < deadline, "timed out waiting for offload completions");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for offload completions"
+            );
             if let Some(ring) = ring_opt.as_mut() {
                 if !wake_armed {
                     arm_wake_read(ring, mailbox.wake_fd.0, &mut wake_buf).unwrap();
@@ -738,10 +736,30 @@ mod tests {
         assert_eq!(
             collected,
             vec![
-                OffloadResult { slot_idx: 0, unique: 101, commit_id: 1001, error: 0 },
-                OffloadResult { slot_idx: 1, unique: 102, commit_id: 1002, error: 0 },
-                OffloadResult { slot_idx: 2, unique: 103, commit_id: 1003, error: 0 },
-                OffloadResult { slot_idx: 3, unique: 104, commit_id: 1004, error: 0 },
+                OffloadResult {
+                    slot_idx: 0,
+                    unique: 101,
+                    commit_id: 1001,
+                    error: 0
+                },
+                OffloadResult {
+                    slot_idx: 1,
+                    unique: 102,
+                    commit_id: 1002,
+                    error: 0
+                },
+                OffloadResult {
+                    slot_idx: 2,
+                    unique: 103,
+                    commit_id: 1003,
+                    error: 0
+                },
+                OffloadResult {
+                    slot_idx: 3,
+                    unique: 104,
+                    commit_id: 1004,
+                    error: 0
+                },
             ]
         );
 

@@ -8,8 +8,23 @@ pub const GRANFS_MAGIC: [u8; 8] = *b"GRANFS01";
 /// * v2: authenticated/chained WAL frames (`volume_uuid`, `ring_epoch`, `prev_seq` in a 64-byte
 ///   header) and `Superblock::wal_epoch`. Userspace `mount` requires v2.
 pub const GRANFS_VERSION: u32 = 2;
+/// v3 on-disk format: paged CoW B+trees (`MetaTree`, `AllocTree`, `SnapTree`) + incremental checkpoints.
+pub const GRANFS_VERSION_V3: u32 = 3;
 /// Oldest superblock version `Superblock::decode` accepts.
 pub const GRANFS_MIN_DECODE_VERSION: u32 = 1;
+/// Newest superblock version `Superblock::decode` accepts.
+pub const GRANFS_MAX_DECODE_VERSION: u32 = GRANFS_VERSION_V3;
+
+pub const GBT3_MAGIC: [u8; 4] = *b"GBT3";
+pub const BTREE_NODE_HEADER_LEN: usize = 64;
+pub const BTREE_CHILD_LEN: usize = 33;
+pub const BTREE_LEAF_SLOT_LEN: usize = 21;
+pub const MAX_BTREE_HEIGHT: u8 = 8;
+pub const MAX_BTREE_ITEM_PAYLOAD: usize =
+    BLOCK_SIZE_USIZE - BTREE_NODE_HEADER_LEN - BTREE_LEAF_SLOT_LEN;
+pub const NODE_TYPE_META: u8 = 1;
+pub const NODE_TYPE_ALLOC: u8 = 2;
+pub const NODE_TYPE_SNAP: u8 = 3;
 pub const BLOCK_SIZE: u32 = 4096;
 pub const BLOCK_SIZE_U64: u64 = 4096;
 pub const BLOCK_SIZE_USIZE: usize = 4096;
@@ -111,12 +126,27 @@ pub struct Superblock {
     /// Ring epoch in force when the active checkpoint was written (v2+; 0 for v1 images).
     /// WAL frames with a smaller epoch are never replayed.
     pub wal_epoch: u64,
+    // ---- v3 Paged On-Disk CoW B+Tree Fields (bytes 216..312, zero for v1/v2) ----
+    pub meta_root_block: u64,
+    pub alloc_root_block: u64,
+    pub snap_root_block: u64,
+    pub meta_tree_height: u8,
+    pub alloc_tree_height: u8,
+    pub snap_tree_height: u8,
+    pub node_size_shift: u8,
+    pub active_snap_count: u32,
+    pub live_inode_count: u64,
+    pub free_blocks_hint: u64,
+    pub last_snap_gen: u64,
+    pub next_snap_id: u64,
+    pub orphan_count: u64,
+    pub ag_size_blocks: u64,
 }
 
 impl Superblock {
     pub fn encode(&self) -> [u8; BLOCK_SIZE_USIZE] {
         let mut buf = [0u8; BLOCK_SIZE_USIZE];
-        let mut w = BinWriter::with_capacity(256);
+        let mut w = BinWriter::with_capacity(320);
         w.write_bytes(&self.magic);
         w.write_u32(self.version);
         w.write_u32(self.block_size);
@@ -143,6 +173,23 @@ impl Superblock {
         if self.version >= 2 {
             w.write_u64(self.wal_epoch);
         }
+        if self.version >= 3 {
+            w.write_u64(self.meta_root_block);
+            w.write_u64(self.alloc_root_block);
+            w.write_u64(self.snap_root_block);
+            w.write_u8(self.meta_tree_height);
+            w.write_u8(self.alloc_tree_height);
+            w.write_u8(self.snap_tree_height);
+            w.write_u8(self.node_size_shift);
+            w.write_u32(self.active_snap_count);
+            w.write_u64(self.live_inode_count);
+            w.write_u64(self.free_blocks_hint);
+            w.write_u64(self.last_snap_gen);
+            w.write_u64(self.next_snap_id);
+            w.write_u64(self.orphan_count);
+            w.write_u64(self.ag_size_blocks);
+            w.write_bytes(&[0u8; 16]);
+        }
 
         let body = w.into_vec();
         let csum = crc32c::crc32c(&body);
@@ -153,7 +200,9 @@ impl Superblock {
 
     pub fn decode(raw: &[u8]) -> FsResult<Self> {
         if raw.len() < BLOCK_SIZE_USIZE {
-            return Err(FsError::Corrupt("superblock shorter than 4096 bytes".into()));
+            return Err(FsError::Corrupt(
+                "superblock shorter than 4096 bytes".into(),
+            ));
         }
         let mut r = BinReader::new(raw);
         let magic = r.read_fixed::<8>()?;
@@ -161,12 +210,16 @@ impl Superblock {
             return Err(FsError::Corrupt("invalid GRANFS superblock magic".into()));
         }
         let version = r.read_u32()?;
-        if !(GRANFS_MIN_DECODE_VERSION..=GRANFS_VERSION).contains(&version) {
-            return Err(FsError::Corrupt(format!("unsupported GRANFS version {version}")));
+        if !(GRANFS_MIN_DECODE_VERSION..=GRANFS_MAX_DECODE_VERSION).contains(&version) {
+            return Err(FsError::Corrupt(format!(
+                "unsupported GRANFS version {version}"
+            )));
         }
         let block_size = r.read_u32()?;
         if block_size != BLOCK_SIZE {
-            return Err(FsError::Corrupt(format!("unsupported block size {block_size}")));
+            return Err(FsError::Corrupt(format!(
+                "unsupported block size {block_size}"
+            )));
         }
         let total_blocks = r.read_u64()?;
         let generation = r.read_u64()?;
@@ -189,6 +242,43 @@ impl Superblock {
         let uuid = r.read_fixed::<16>()?;
         let label = r.read_fixed::<64>()?;
         let wal_epoch = if version >= 2 { r.read_u64()? } else { 0 };
+        let (
+            meta_root_block,
+            alloc_root_block,
+            snap_root_block,
+            meta_tree_height,
+            alloc_tree_height,
+            snap_tree_height,
+            node_size_shift,
+            active_snap_count,
+            live_inode_count,
+            free_blocks_hint,
+            last_snap_gen,
+            next_snap_id,
+            orphan_count,
+            ag_size_blocks,
+        ) = if version >= 3 {
+            let mrb = r.read_u64()?;
+            let arb = r.read_u64()?;
+            let srb = r.read_u64()?;
+            let mth = r.read_u8()?;
+            let ath = r.read_u8()?;
+            let sth = r.read_u8()?;
+            let nss = r.read_u8()?;
+            let asc = r.read_u32()?;
+            let lic = r.read_u64()?;
+            let fbh = r.read_u64()?;
+            let lsg = r.read_u64()?;
+            let nsi = r.read_u64()?;
+            let oc = r.read_u64()?;
+            let ags = r.read_u64()?;
+            let _reserved = r.read_fixed::<16>()?;
+            (
+                mrb, arb, srb, mth, ath, sth, nss, asc, lic, fbh, lsg, nsi, oc, ags,
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        };
 
         let body_len = r.pos();
         let expected_csum = u32::from_le_bytes(
@@ -228,17 +318,32 @@ impl Superblock {
             uuid,
             label,
             wal_epoch,
+            meta_root_block,
+            alloc_root_block,
+            snap_root_block,
+            meta_tree_height,
+            alloc_tree_height,
+            snap_tree_height,
+            node_size_shift,
+            active_snap_count,
+            live_inode_count,
+            free_blocks_hint,
+            last_snap_gen,
+            next_snap_id,
+            orphan_count,
+            ag_size_blocks,
         })
     }
 
-    /// Validate the region layout against the real device before anything is allocated or read
-    /// based on it. Every region must lie inside the device, regions must be ordered and
-    /// non-overlapping, and every size must be within its hard upper bound.
-    ///
-    /// Layout (all in 4 KiB blocks): `[0,2)` superblocks, then WAL ring, checkpoint slot A,
-    /// checkpoint slot B (in any order but disjoint), then the data area up to `total_blocks`.
     pub fn validate_geometry(&self, device_blocks: u64) -> FsResult<()> {
-        let bad = |what: &str| Err(FsError::Corrupt(format!("invalid superblock geometry: {what}")));
+        if self.version >= 3 {
+            return self.validate_geometry_v3(device_blocks);
+        }
+        let bad = |what: &str| {
+            Err(FsError::Corrupt(format!(
+                "invalid superblock geometry: {what}"
+            )))
+        };
         if self.total_blocks < 16 || self.total_blocks > device_blocks {
             return bad("total_blocks does not fit the device");
         }
@@ -277,6 +382,70 @@ impl Superblock {
         }
         if self.data_start_block < next_free || self.data_start_block >= self.total_blocks {
             return bad("data area overlaps metadata or is empty");
+        }
+        Ok(())
+    }
+
+    pub fn validate_geometry_v3(&self, device_blocks: u64) -> FsResult<()> {
+        let bad = |what: &str| {
+            Err(FsError::Corrupt(format!(
+                "invalid v3 superblock geometry: {what}"
+            )))
+        };
+        if self.total_blocks < 64 || self.total_blocks > device_blocks {
+            return bad("total_blocks does not fit the device");
+        }
+        if self.root_ino != ROOT_INO || self.next_ino <= ROOT_INO {
+            return bad("invalid root_ino or next_ino");
+        }
+        if !(1..=64).contains(&self.num_alloc_groups) {
+            return bad("num_alloc_groups out of range");
+        }
+        if self.wal_start_block < 2
+            || self.wal_block_count < 16
+            || self.wal_block_count > MAX_WAL_BLOCKS
+        {
+            return bad("wal region out of range");
+        }
+        let Some(wal_end) = self.wal_start_block.checked_add(self.wal_block_count) else {
+            return bad("wal end overflows");
+        };
+        if self.data_start_block < wal_end || self.data_start_block >= self.total_blocks {
+            return bad("data_start_block overlaps WAL or is empty");
+        }
+        if self.node_size_shift != 12 {
+            return bad("unsupported node_size_shift (expected 12)");
+        }
+        if !(1..=MAX_BTREE_HEIGHT).contains(&self.meta_tree_height)
+            || self.meta_root_block < self.data_start_block
+            || self.meta_root_block >= self.total_blocks
+        {
+            return bad("invalid MetaTree root or height");
+        }
+        if !(1..=MAX_BTREE_HEIGHT).contains(&self.alloc_tree_height)
+            || self.alloc_root_block < self.data_start_block
+            || self.alloc_root_block >= self.total_blocks
+            || self.alloc_root_block == self.meta_root_block
+        {
+            return bad("invalid AllocTree root or height");
+        }
+        if self.active_snap_count > 256 {
+            return bad("active_snap_count exceeds MAX_SNAPSHOTS");
+        }
+        if self.snap_root_block == 0 {
+            if self.snap_tree_height != 0 || self.active_snap_count != 0 {
+                return bad("missing SnapTree root with non-zero height or snap count");
+            }
+        } else if !(1..=MAX_BTREE_HEIGHT).contains(&self.snap_tree_height)
+            || self.snap_root_block < self.data_start_block
+            || self.snap_root_block >= self.total_blocks
+            || self.snap_root_block == self.meta_root_block
+            || self.snap_root_block == self.alloc_root_block
+        {
+            return bad("invalid SnapTree root or height");
+        }
+        if self.ag_size_blocks == 0 {
+            return bad("ag_size_blocks must be non-zero");
         }
         Ok(())
     }
@@ -323,6 +492,11 @@ impl BinWriter {
     #[inline]
     pub fn write_u8(&mut self, v: u8) {
         self.buf.push(v);
+    }
+
+    #[inline]
+    pub fn write_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
     #[inline]
@@ -432,6 +606,11 @@ impl<'a> BinReader<'a> {
     #[inline]
     pub fn read_u8(&mut self) -> FsResult<u8> {
         Ok(self.read_bytes(1)?[0])
+    }
+
+    #[inline]
+    pub fn read_u16(&mut self) -> FsResult<u16> {
+        Ok(u16::from_le_bytes(self.read_fixed::<2>()?))
     }
 
     #[inline]

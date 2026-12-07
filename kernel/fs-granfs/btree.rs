@@ -21,6 +21,7 @@ const ZERO_EXTENT: Extent = Extent {
     logical_len: 0,
     phys_block: 0,
     phys_blocks: 0,
+    birth_gen: 0,
 };
 
 const NONE_CHILD: Option<KBox<BTreeNode>> = None;

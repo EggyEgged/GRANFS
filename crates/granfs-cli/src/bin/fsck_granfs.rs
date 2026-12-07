@@ -158,7 +158,10 @@ fn main() {
         );
         std::process::exit(1);
     } else {
-        println!("  Status:               CORRUPT ({} errors)", report.errors.len());
+        println!(
+            "  Status:               CORRUPT ({} errors)",
+            report.errors.len()
+        );
         for err in &report.errors {
             eprintln!("  [ERROR] {err}");
         }

@@ -8,7 +8,9 @@ use std::thread;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(about = "Head-to-head filesystem metadata, small-file, compressible, and reflink benchmark")]
+#[command(
+    about = "Head-to-head filesystem metadata, small-file, compressible, and reflink benchmark"
+)]
 struct Args {
     /// Mounted target directory to benchmark
     dir: PathBuf,
@@ -233,7 +235,11 @@ fn copy_file_range_all(src: &Path, dst: &Path, total: u64) {
                 0,
             )
         };
-        assert!(n > 0, "copy_file_range failed: {}", std::io::Error::last_os_error());
+        assert!(
+            n > 0,
+            "copy_file_range failed: {}",
+            std::io::Error::last_os_error()
+        );
         rem -= n as usize;
     }
 }

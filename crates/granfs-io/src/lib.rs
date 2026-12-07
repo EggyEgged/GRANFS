@@ -1,7 +1,9 @@
 pub mod device;
 pub mod slab;
 
-pub use device::{BlockDevice, IoError, IoResult, IoTraceEvent, OrderedWriteError, ReadSliceOp, WriteSliceOp};
+pub use device::{
+    BlockDevice, IoError, IoResult, IoTraceEvent, OrderedWriteError, ReadSliceOp, WriteSliceOp,
+};
 pub use slab::{ALIGNMENT, AlignedBuf, AlignedSlabPool, align_down, align_up};
 
 #[cfg(test)]
@@ -47,8 +49,14 @@ mod tests {
         s1.fill(0x11);
         s2.fill(0x22);
         dev.write_batch_slices(&[
-            WriteSliceOp { offset: 32768, src: &s1 },
-            WriteSliceOp { offset: 40960, src: &s2 },
+            WriteSliceOp {
+                offset: 32768,
+                src: &s1,
+            },
+            WriteSliceOp {
+                offset: 40960,
+                src: &s2,
+            },
         ])
         .expect("batch slice write");
         dev.note_data_write();
@@ -56,8 +64,14 @@ mod tests {
         let mut r1 = dev.alloc_buf(4096);
         let mut r2 = dev.alloc_buf(4096);
         dev.read_batch_slices(&mut [
-            ReadSliceOp { offset: 32768, dst: &mut r1 },
-            ReadSliceOp { offset: 40960, dst: &mut r2 },
+            ReadSliceOp {
+                offset: 32768,
+                dst: &mut r1,
+            },
+            ReadSliceOp {
+                offset: 40960,
+                dst: &mut r2,
+            },
         ])
         .expect("batch slice read");
         assert_eq!(&r1[..], &s1[..]);
@@ -73,7 +87,10 @@ mod tests {
             trace,
             vec![
                 IoTraceEvent::Fdatasync,
-                IoTraceEvent::Write { offset: 65536, len: 4096 },
+                IoTraceEvent::Write {
+                    offset: 65536,
+                    len: 4096
+                },
                 IoTraceEvent::Fdatasync,
             ]
         );

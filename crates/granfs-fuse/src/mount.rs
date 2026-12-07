@@ -107,7 +107,10 @@ impl FuseMount {
             return Err(io::Error::last_os_error());
         }
 
-        let mut opts = format!("fsname={},subtype=granfs,max_read={}", cfg.fs_name, cfg.max_read);
+        let mut opts = format!(
+            "fsname={},subtype=granfs,max_read={}",
+            cfg.fs_name, cfg.max_read
+        );
         if cfg.default_permissions {
             opts.push_str(",default_permissions");
         }
@@ -158,7 +161,10 @@ impl FuseMount {
             } else {
                 "fusermount"
             };
-            let _ = Command::new(helper).arg("-u").arg(&self.mountpoint).status();
+            let _ = Command::new(helper)
+                .arg("-u")
+                .arg(&self.mountpoint)
+                .status();
         }
     }
 }

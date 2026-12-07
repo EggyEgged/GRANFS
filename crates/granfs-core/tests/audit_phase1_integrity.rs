@@ -5,6 +5,8 @@
 //! again: everything that was only in memory (pending WAL records, deferred state) is lost exactly
 //! as in a power cut, while everything already written to the image survives.
 
+use granfs_core::format::{BLOCK_SIZE_USIZE, BinWriter};
+use granfs_core::inode::Inode;
 use granfs_core::wal::{
     WAL_FRAME_HEADER_LEN, WalManager, WalRecord, build_frame, parse_frame_header, recover_records,
 };
@@ -12,8 +14,6 @@ use granfs_core::{
     ChecksumMode, CompressionMode, FsError, GranFs, MkfsOptions, MountOptions, ROOT_INO,
     SetAttrReq, SyncMode, Timestamp,
 };
-use granfs_core::format::{BLOCK_SIZE_USIZE, BinWriter};
-use granfs_core::inode::Inode;
 use granfs_io::{BlockDevice, IoTraceEvent};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -105,7 +105,17 @@ fn c1_failed_wal_flush_keeps_records_and_fsync_keeps_failing() {
     let dev = BlockDevice::create_image(&path, 16 << 20, true).unwrap();
     let uuid = [7u8; 16];
     let (wal_start, wal_blocks) = (2u64, 128u64);
-    let wal = WalManager::new(dev.clone(), uuid, 1, wal_start, wal_blocks, 0, 0, Vec::new(), SyncMode::Strict);
+    let wal = WalManager::new(
+        dev.clone(),
+        uuid,
+        1,
+        wal_start,
+        wal_blocks,
+        0,
+        0,
+        Vec::new(),
+        SyncMode::Strict,
+    );
 
     let rec = WalRecord::SetXattr {
         ino: 1,
@@ -140,9 +150,14 @@ fn c1_failed_wal_flush_keeps_records_and_fsync_keeps_failing() {
 
     // Once a checkpoint reclaims ring space the very same record gets written and is recoverable.
     wal.mark_checkpointed(last_ok);
-    wal.sync_to(failing_seq).expect("sync after space was reclaimed");
+    wal.sync_to(failing_seq)
+        .expect("sync after space was reclaimed");
     let rec_out = recover_records(&dev, &uuid, wal_start, wal_blocks, last_ok, 1).unwrap();
-    assert_eq!(rec_out.records.len(), 1, "the record that failed to flush was lost");
+    assert_eq!(
+        rec_out.records.len(),
+        1,
+        "the record that failed to flush was lost"
+    );
     assert_eq!(rec_out.max_seq, failing_seq);
 }
 
@@ -157,7 +172,17 @@ fn c2_wal_ring_never_wraps_over_uncheckpointed_frames() {
     let dev = BlockDevice::create_image(&path, 16 << 20, true).unwrap();
     let uuid = [9u8; 16];
     let (wal_start, wal_blocks) = (2u64, 128u64);
-    let wal = WalManager::new(dev.clone(), uuid, 1, wal_start, wal_blocks, 0, 0, Vec::new(), SyncMode::Strict);
+    let wal = WalManager::new(
+        dev.clone(),
+        uuid,
+        1,
+        wal_start,
+        wal_blocks,
+        0,
+        0,
+        Vec::new(),
+        SyncMode::Strict,
+    );
     let rec = WalRecord::SetXattr {
         ino: 1,
         name: b"user.x".to_vec(),
@@ -174,10 +199,17 @@ fn c2_wal_ring_never_wraps_over_uncheckpointed_frames() {
             Err(e) => panic!("{e}"),
         }
     }
-    assert!(written >= 4 && written < 40, "ring never reported full ({written})");
+    assert!(
+        written >= 4 && written < 40,
+        "ring never reported full ({written})"
+    );
     // Everything written before the refusal is still intact and replayable from the checkpoint head.
     let r = recover_records(&dev, &uuid, wal_start, wal_blocks, 0, 1).unwrap();
-    assert_eq!(r.records.len(), written, "an un-checkpointed frame was overwritten");
+    assert_eq!(
+        r.records.len(),
+        written,
+        "an un-checkpointed frame was overwritten"
+    );
 }
 
 #[test]
@@ -191,7 +223,9 @@ fn c2_checkpoint_overflow_never_loses_acknowledged_data() {
     let mut st = 0x1234_5678_9abc_def1u64;
     let mut n = 0;
     loop {
-        let f = fs.create_file(ROOT_INO, format!("big{n}").as_bytes(), 0o644, 0, 0).unwrap();
+        let f = fs
+            .create_file(ROOT_INO, format!("big{n}").as_bytes(), 0o644, 0, 0)
+            .unwrap();
         fs.write(f.ino, 0, &rnd(&mut st, 3584)).unwrap();
         n += 1;
         if n % 20 == 0 && fs.checkpoint().is_err() {
@@ -201,7 +235,10 @@ fn c2_checkpoint_overflow_never_loses_acknowledged_data() {
     }
     // The failure is latched: the very next space-consuming mutation is refused up front.
     assert!(
-        matches!(fs.create_file(ROOT_INO, b"refused", 0o644, 0, 0), Err(FsError::NoSpace)),
+        matches!(
+            fs.create_file(ROOT_INO, b"refused", 0o644, 0, 0),
+            Err(FsError::NoSpace)
+        ),
         "mutation accepted although the last checkpoint failed"
     );
     assert!(!exists(&fs, "refused"));
@@ -221,7 +258,10 @@ fn c2_checkpoint_overflow_never_loses_acknowledged_data() {
         }
     }
     assert!(refused > 0, "overflowing filesystem kept accepting writes");
-    assert!(fs.unmount().is_err(), "unmount must report that the final checkpoint failed");
+    assert!(
+        fs.unmount().is_err(),
+        "unmount must report that the final checkpoint failed"
+    );
 
     let v = v.crash();
     for name in &acked {
@@ -246,11 +286,32 @@ fn c3_truncate_compressed_extent_preserves_prefix() {
     assert!(fs.stats.extents_compressed.load(Ordering::Relaxed) > 0);
 
     // aligned cut
-    fs.setattr(f.ino, SetAttrReq { size: Some(65536), ..Default::default() }).unwrap();
+    fs.setattr(
+        f.ino,
+        SetAttrReq {
+            size: Some(65536),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(fs.read(f.ino, 0, 65536).unwrap(), &data[..65536]);
     // unaligned cut inside a block, then re-extend: the tail must read as zeros
-    fs.setattr(f.ino, SetAttrReq { size: Some(40000), ..Default::default() }).unwrap();
-    fs.setattr(f.ino, SetAttrReq { size: Some(70000), ..Default::default() }).unwrap();
+    fs.setattr(
+        f.ino,
+        SetAttrReq {
+            size: Some(40000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs.setattr(
+        f.ino,
+        SetAttrReq {
+            size: Some(70000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let got = fs.read(f.ino, 0, 70000).unwrap();
     assert_eq!(&got[..40000], &data[..40000]);
     assert!(got[40000..].iter().all(|&b| b == 0));
@@ -270,11 +331,20 @@ fn c3_punch_hole_in_compressed_extent_preserves_neighbours() {
     let f = fs.create_file(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     let data = compressible(131072);
     fs.write(f.ino, 0, &data).unwrap();
-    fs.fallocate(f.ino, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 65536, 4096)
-        .unwrap();
+    fs.fallocate(
+        f.ino,
+        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+        65536,
+        4096,
+    )
+    .unwrap();
     let got = fs.read(f.ino, 0, data.len()).unwrap();
     for i in 0..data.len() {
-        let want = if (65536..69632).contains(&i) { 0 } else { data[i] };
+        let want = if (65536..69632).contains(&i) {
+            0
+        } else {
+            data[i]
+        };
         assert_eq!(got[i], want, "byte {i}");
     }
 }
@@ -296,7 +366,9 @@ fn h1_freed_block_not_reused_before_durable() {
     // Another file in the same allocation group tries to grab space and overwrite it.
     let mut k = 0;
     let b = loop {
-        let c = fs.create_file(ROOT_INO, format!("B{k}").as_bytes(), 0o644, 0, 0).unwrap();
+        let c = fs
+            .create_file(ROOT_INO, format!("B{k}").as_bytes(), 0o644, 0, 0)
+            .unwrap();
         if c.ino % 4 == a.ino % 4 {
             break c;
         }
@@ -307,7 +379,8 @@ fn h1_freed_block_not_reused_before_durable() {
     v.fs = GranFs::mount(v.dev.clone(), MountOptions::default()).unwrap();
     let a2 = v.fs.lookup(ROOT_INO, b"A").unwrap();
     assert_eq!(
-        v.fs.read(a2.ino, 0, 65536).expect("durable file A became unreadable"),
+        v.fs.read(a2.ino, 0, 65536)
+            .expect("durable file A became unreadable"),
         orig
     );
 }
@@ -324,7 +397,11 @@ fn h1_deferred_blocks_are_reclaimed_once_durable() {
     fs.write(a.ino, 100, b"x").unwrap(); // +1 new block, old block quarantined
     assert_eq!(fs.statfs().bfree, before - 1);
     fs.fsync(a.ino).unwrap(); // frame durable -> old block released
-    assert_eq!(fs.statfs().bfree, before, "freed block never came back (leak)");
+    assert_eq!(
+        fs.statfs().bfree,
+        before,
+        "freed block never came back (leak)"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -343,8 +420,13 @@ fn h2_overwrite_is_crash_atomic() {
     fs.write(a.ino, 4096, &vec![0x5Cu8; 4096]).unwrap(); // aligned overwrite, never fsynced
     let v = v.crash();
     let a2 = v.fs.lookup(ROOT_INO, b"A").unwrap();
-    let got = v.fs.read(a2.ino, 0, 16384).expect("block unreadable after crash");
-    assert_eq!(got, orig, "un-fsynced overwrite must leave the old data intact");
+    let got =
+        v.fs.read(a2.ino, 0, 16384)
+            .expect("block unreadable after crash");
+    assert_eq!(
+        got, orig,
+        "un-fsynced overwrite must leave the old data intact"
+    );
 }
 
 #[test]
@@ -397,12 +479,23 @@ fn h3_enospc_truncate_leaves_inode_untouched() {
     let before = fs.getattr(vic.ino).unwrap();
 
     // pure truncate
-    let r = fs.setattr(vic.ino, SetAttrReq { size: Some(1 << 20), ..Default::default() });
+    let r = fs.setattr(
+        vic.ino,
+        SetAttrReq {
+            size: Some(1 << 20),
+            ..Default::default()
+        },
+    );
     assert!(matches!(r, Err(FsError::NoSpace)), "{r:?}");
     // chmod + truncate in one call: neither may take effect
     let r = fs.setattr(
         vic.ino,
-        SetAttrReq { mode: Some(0o600), uid: Some(42), size: Some(1 << 20), ..Default::default() },
+        SetAttrReq {
+            mode: Some(0o600),
+            uid: Some(42),
+            size: Some(1 << 20),
+            ..Default::default()
+        },
     );
     assert!(matches!(r, Err(FsError::NoSpace)), "{r:?}");
 
@@ -429,8 +522,14 @@ fn h4_copy_file_range_does_not_clobber_destination_tail() {
     assert_eq!(fs.copy_file_range(s.ino, 0, d.ino, 0, 5000).unwrap(), 5000);
     let got = fs.read(d.ino, 0, 8192).unwrap();
     assert!(got[..5000].iter().all(|&b| b == 0x11));
-    assert!(got[5000..].iter().all(|&b| b == 0xAA), "destination bytes beyond the range were clobbered");
-    assert!(fs.stats.reflinks.load(Ordering::Relaxed) >= 1, "aligned middle should still be reflinked");
+    assert!(
+        got[5000..].iter().all(|&b| b == 0xAA),
+        "destination bytes beyond the range were clobbered"
+    );
+    assert!(
+        fs.stats.reflinks.load(Ordering::Relaxed) >= 1,
+        "aligned middle should still be reflinked"
+    );
 }
 
 #[test]
@@ -444,7 +543,10 @@ fn h4_aligned_copy_file_range_is_still_o1_and_isolated() {
     fs.write(d.ino, 0, &vec![0xAAu8; 12288]).unwrap();
     let free_before = fs.statfs().bfree;
     assert_eq!(fs.copy_file_range(s.ino, 0, d.ino, 0, 8192).unwrap(), 8192);
-    assert!(fs.statfs().bfree >= free_before, "reflink must not consume space");
+    assert!(
+        fs.statfs().bfree >= free_before,
+        "reflink must not consume space"
+    );
     let got = fs.read(d.ino, 0, 12288).unwrap();
     assert_eq!(&got[..8192], &sdata[..]);
     assert!(got[8192..].iter().all(|&b| b == 0xAA));
@@ -529,7 +631,11 @@ fn m2_enospc_write_does_not_leak_blocks() {
         assert!(fs.write(f.ino, 0, &vec![9u8; 2 << 20]).is_err());
     }
     assert_eq!(fs.statfs().bfree, before, "failed writes leaked blocks");
-    assert_eq!(fs.getattr(f.ino).unwrap().size, 0, "failed write changed the file");
+    assert_eq!(
+        fs.getattr(f.ino).unwrap().size,
+        0,
+        "failed write changed the file"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -561,7 +667,11 @@ fn m3_punch_hole_keep_size_in_unaligned_last_block_does_not_extend() {
     fs.write(f.ino, 0, &vec![0x42u8; 6000]).unwrap(); // size 6000: last block is partial
     let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
     fs.fallocate(f.ino, mode, 4196, 1 << 20).unwrap();
-    assert_eq!(fs.getattr(f.ino).unwrap().size, 6000, "zeroing the partial block grew the file");
+    assert_eq!(
+        fs.getattr(f.ino).unwrap().size,
+        6000,
+        "zeroing the partial block grew the file"
+    );
     let got = fs.read(f.ino, 0, 8192).unwrap();
     assert_eq!(got.len(), 6000);
     assert!(got[..4196].iter().all(|&b| b == 0x42));
@@ -574,7 +684,8 @@ fn m3_zero_range_without_keep_size_extends_with_zeros() {
     let fs = &v.fs;
     let f = fs.create_file(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.write(f.ino, 0, &vec![0x42u8; 8192]).unwrap();
-    fs.fallocate(f.ino, libc::FALLOC_FL_ZERO_RANGE, 6000, 20000).unwrap();
+    fs.fallocate(f.ino, libc::FALLOC_FL_ZERO_RANGE, 6000, 20000)
+        .unwrap();
     assert_eq!(fs.getattr(f.ino).unwrap().size, 26000);
     let got = fs.read(f.ino, 0, 26000).unwrap();
     assert!(got[..6000].iter().all(|&b| b == 0x42));
@@ -588,7 +699,10 @@ fn m3_zero_range_without_keep_size_extends_with_zeros() {
 /// Parsed view of the WAL ring: `(start_block, FrameHeader)` for every valid frame of this volume.
 fn ring_frames(v: &Vol) -> Vec<(u64, granfs_core::wal::FrameHeader)> {
     let sb = v.fs.superblock();
-    let raw = v.dev.read_blocks(sb.wal_start_block, sb.wal_block_count as usize).unwrap();
+    let raw = v
+        .dev
+        .read_blocks(sb.wal_start_block, sb.wal_block_count as usize)
+        .unwrap();
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < sb.wal_block_count as usize {
@@ -707,7 +821,9 @@ fn m4_frame_embedded_in_inline_file_data_is_inert() {
 fn m5_replay_stops_at_first_missing_frame() {
     let v = vol("m5", 16, 0, CompressionMode::Off);
     for i in 0..3 {
-        let f = v.fs.create_file(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0).unwrap();
+        let f =
+            v.fs.create_file(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0)
+                .unwrap();
         v.fs.fsync(f.ino).unwrap();
     }
     let sb = v.fs.superblock();
@@ -717,26 +833,39 @@ fn m5_replay_stops_at_first_missing_frame() {
     let (mid_start, _) = frames[1];
     let Vol { _img, dev, fs } = v;
     drop(fs);
-    dev.write_blocks(sb.wal_start_block + mid_start, &vec![0u8; BLOCK_SIZE_USIZE]).unwrap();
+    dev.write_blocks(sb.wal_start_block + mid_start, &vec![0u8; BLOCK_SIZE_USIZE])
+        .unwrap();
     dev.fdatasync().unwrap();
-    let v = Vol { _img, dev: dev.clone(), fs: GranFs::mount(dev, MountOptions::default()).unwrap() };
+    let v = Vol {
+        _img,
+        dev: dev.clone(),
+        fs: GranFs::mount(dev, MountOptions::default()).unwrap(),
+    };
     assert!(exists(&v.fs, "f0"));
     assert!(!exists(&v.fs, "f1"));
-    assert!(!exists(&v.fs, "f2"), "replay skipped a gap and applied a later frame");
+    assert!(
+        !exists(&v.fs, "f2"),
+        "replay skipped a gap and applied a later frame"
+    );
 }
 
 #[test]
 fn m5_intact_log_replays_completely() {
     let v = vol("m5b", 16, 0, CompressionMode::Off);
     for i in 0..5 {
-        let f = v.fs.create_file(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0).unwrap();
+        let f =
+            v.fs.create_file(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0)
+                .unwrap();
         v.fs.write(f.ino, 0, format!("data{i}").as_bytes()).unwrap();
         v.fs.fsync(f.ino).unwrap();
     }
     let v = v.crash();
     for i in 0..5 {
         let f = v.fs.lookup(ROOT_INO, format!("f{i}").as_bytes()).unwrap();
-        assert_eq!(v.fs.read(f.ino, 0, 16).unwrap(), format!("data{i}").as_bytes());
+        assert_eq!(
+            v.fs.read(f.ino, 0, 16).unwrap(),
+            format!("data{i}").as_bytes()
+        );
     }
     // and a second crash right after (replay is repeatable, new epoch chains correctly)
     let f = v.fs.create_file(ROOT_INO, b"after", 0o644, 0, 0).unwrap();
@@ -761,7 +890,9 @@ fn m6_data_barrier_precedes_wal_frames() {
     v.dev.start_trace();
     // Mix of fsync-driven flushes and size-driven auto-flushes (tiny ring => small flush limit).
     for i in 0..120 {
-        let f = fs.create_file(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0).unwrap();
+        let f = fs
+            .create_file(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0)
+            .unwrap();
         fs.write(f.ino, 0, &pattern(8192, i as u8)).unwrap();
         if i % 17 == 0 {
             fs.fsync(f.ino).unwrap();
@@ -780,7 +911,10 @@ fn m6_data_barrier_precedes_wal_frames() {
             }
             IoTraceEvent::Write { offset, .. } if wal.contains(&offset) => {
                 wal_writes += 1;
-                assert!(!dirty, "WAL frame written while data blocks were not yet flushed");
+                assert!(
+                    !dirty,
+                    "WAL frame written while data blocks were not yet flushed"
+                );
             }
             IoTraceEvent::Fdatasync => {
                 syncs += 1;
@@ -789,7 +923,10 @@ fn m6_data_barrier_precedes_wal_frames() {
             _ => {}
         }
     }
-    assert!(wal_writes > 1 && data_writes > 100 && syncs > 1, "trace too thin: {wal_writes}/{data_writes}/{syncs}");
+    assert!(
+        wal_writes > 1 && data_writes > 100 && syncs > 1,
+        "trace too thin: {wal_writes}/{data_writes}/{syncs}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -801,26 +938,34 @@ fn m8_snapshot_of_large_fs_fits_tiny_wal_and_survives_crash() {
     let v = vol("m8a", 64, 1, CompressionMode::Off); // 1 MiB WAL ring
     let fs = &v.fs;
     for i in 0..13000 {
-        fs.create_file(ROOT_INO, format!("pad{i:06}").as_bytes(), 0o644, 0, 0).unwrap();
+        fs.create_file(ROOT_INO, format!("pad{i:06}").as_bytes(), 0o644, 0, 0)
+            .unwrap();
     }
     fs.checkpoint().unwrap();
     let p = fs.create_file(ROOT_INO, b"precious", 0o644, 0, 0).unwrap();
     fs.write(p.ino, 0, b"committed data").unwrap();
     fs.create_snapshot("big").expect("snapshot");
-    let after = fs.create_file(ROOT_INO, b"after_snap", 0o644, 0, 0).unwrap();
-    fs.fsync(after.ino).expect("fsync must succeed: the snapshot record is compact");
+    let after = fs
+        .create_file(ROOT_INO, b"after_snap", 0o644, 0, 0)
+        .unwrap();
+    fs.fsync(after.ino)
+        .expect("fsync must succeed: the snapshot record is compact");
     let v = v.crash();
-    let p2 = v.fs.lookup(ROOT_INO, b"precious").expect("fsynced file lost");
+    let p2 =
+        v.fs.lookup(ROOT_INO, b"precious")
+            .expect("fsynced file lost");
     assert_eq!(v.fs.read(p2.ino, 0, 64).unwrap(), b"committed data");
     // the snapshot itself was rebuilt from the log
-    let snap_dir = v
-        .fs
-        .lookup(v.fs.lookup(ROOT_INO, b".granfs").unwrap().ino, b"snapshots")
-        .unwrap();
+    let snap_dir =
+        v.fs.lookup(v.fs.lookup(ROOT_INO, b".granfs").unwrap().ino, b"snapshots")
+            .unwrap();
     let snap_root = v.fs.lookup(snap_dir.ino, b"big").expect("snapshot lost");
     assert!(v.fs.lookup(snap_root.ino, b"pad012999").is_ok());
     assert!(v.fs.lookup(snap_root.ino, b"precious").is_ok());
-    assert!(v.fs.lookup(snap_root.ino, b"after_snap").is_err(), "snapshot must predate 'after_snap'");
+    assert!(
+        v.fs.lookup(snap_root.ino, b"after_snap").is_err(),
+        "snapshot must predate 'after_snap'"
+    );
     assert!(exists(&v.fs, "after_snap"));
 }
 
@@ -855,7 +1000,9 @@ fn m8_restore_snapshot_rolls_back_when_checkpoint_does_not_fit() {
     let mut st = 0x9e37_79b9_7f4a_7c15u64;
     let n = 200; // ~700 KiB of incompressible inline data: fits once, not twice
     for i in 0..n {
-        let f = fs.create_file(ROOT_INO, format!("big{i}").as_bytes(), 0o644, 0, 0).unwrap();
+        let f = fs
+            .create_file(ROOT_INO, format!("big{i}").as_bytes(), 0o644, 0, 0)
+            .unwrap();
         fs.write(f.ino, 0, &rnd(&mut st, 3584)).unwrap();
     }
     fs.create_snapshot("s").unwrap();
@@ -864,7 +1011,8 @@ fn m8_restore_snapshot_rolls_back_when_checkpoint_does_not_fit() {
     }
     let keep = fs.create_file(ROOT_INO, b"keep", 0o644, 0, 0).unwrap();
     fs.write(keep.ino, 0, b"survivor").unwrap();
-    fs.checkpoint().expect("live(small) + snapshot(big) must fit");
+    fs.checkpoint()
+        .expect("live(small) + snapshot(big) must fit");
     let free_before = fs.statfs().bfree;
 
     // live(big) + snapshot(big) does not fit in 1 MiB
@@ -872,8 +1020,15 @@ fn m8_restore_snapshot_rolls_back_when_checkpoint_does_not_fit() {
     assert!(matches!(r, Err(FsError::NoSpace)), "{r:?}");
 
     // in-memory state is exactly what it was before the call
-    assert!(!exists(fs, "big0"), "failed restore left the restored tree in memory");
-    assert_eq!(fs.read(fs.lookup(ROOT_INO, b"keep").unwrap().ino, 0, 16).unwrap(), b"survivor");
+    assert!(
+        !exists(fs, "big0"),
+        "failed restore left the restored tree in memory"
+    );
+    assert_eq!(
+        fs.read(fs.lookup(ROOT_INO, b"keep").unwrap().ino, 0, 16)
+            .unwrap(),
+        b"survivor"
+    );
     assert_eq!(fs.list_snapshots().len(), 1);
     assert_eq!(fs.statfs().bfree, free_before);
 

@@ -150,7 +150,13 @@ rm -rf "$XFT_DIR/results/"*
 
 TEST_IMG="$XFT_DIR/test_dev_${TAG}.img"
 SCRATCH_IMG="$XFT_DIR/scratch_dev_${TAG}.img"
-ROOTFS_OVL="$XFT_DIR/rootfs_ovl_${TAG}.qcow2"
+if command -v qemu-img >/dev/null 2>&1; then
+    ROOTFS_OVL="$XFT_DIR/rootfs_ovl_${TAG}.qcow2"
+    ROOTFS_FMT="qcow2"
+else
+    ROOTFS_OVL="$XFT_DIR/rootfs_ovl_${TAG}.raw"
+    ROOTFS_FMT="raw"
+fi
 cleanup() {
     rm -f "$TEST_IMG" "$SCRATCH_IMG" "$ROOTFS_OVL" "$XFT_DIR/run_args.sh"
 }
@@ -159,7 +165,11 @@ trap cleanup EXIT
 rm -f "$TEST_IMG" "$SCRATCH_IMG" "$ROOTFS_OVL"
 truncate -s "${DISK_SIZE_GB}G" "$TEST_IMG"
 truncate -s "${DISK_SIZE_GB}G" "$SCRATCH_IMG"
-qemu-img create -q -f qcow2 -F raw -b "$ROOTFS" "$ROOTFS_OVL"
+if [ "$ROOTFS_FMT" = "qcow2" ]; then
+    qemu-img create -q -f qcow2 -F raw -b "$ROOTFS" "$ROOTFS_OVL"
+else
+    cp --reflink=auto --sparse=always "$ROOTFS" "$ROOTFS_OVL"
+fi
 
 EXCLUDE_FLAG=""
 if [ "$USE_EXCLUDE" -eq 1 ] && [ -f "$XFT_DIR/exclude.txt" ]; then
@@ -222,7 +232,7 @@ qemu-system-x86_64 \
     -enable-kvm -cpu host -smp "$VM_CPUS" -m "$VM_MEM" -nographic -no-reboot \
     -kernel "$BZIMAGE" \
     -append "console=ttyS0 loglevel=4 root=/dev/vda rootfstype=ext4 rw init=/sbin/xfstests_init" \
-    -drive "file=$ROOTFS_OVL,format=qcow2,if=virtio,cache=writeback" \
+    -drive "file=$ROOTFS_OVL,format=$ROOTFS_FMT,if=virtio,cache=writeback" \
     -drive "file=$TEST_IMG,format=raw,if=virtio,cache=none,aio=threads" \
     -drive "file=$SCRATCH_IMG,format=raw,if=virtio,cache=none,aio=threads" \
     -virtfs "local,path=$XFT_DIR,mount_tag=hostxft,security_model=none" \

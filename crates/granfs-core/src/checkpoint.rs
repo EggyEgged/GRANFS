@@ -117,7 +117,9 @@ pub fn load_checkpoint(dev: &BlockDevice, sb: &Superblock) -> FsResult<Checkpoin
     if byte_len < CHECKPOINT_HEADER_LEN as u64
         || byte_len > sb.checkpoint_max_blocks.saturating_mul(BLOCK_SIZE_U64)
     {
-        return Err(FsError::Corrupt("checkpoint byte length out of range".into()));
+        return Err(FsError::Corrupt(
+            "checkpoint byte length out of range".into(),
+        ));
     }
     let num_blocks = align_up(byte_len as usize, BLOCK_SIZE_USIZE) / BLOCK_SIZE_USIZE;
     let buf = dev.read_blocks(block, num_blocks)?;

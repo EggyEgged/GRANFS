@@ -15,15 +15,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Generate 11 crafted malicious/corrupted GRANFS v2 disk images on host
+# Generate 14 crafted malicious/corrupted GRANFS v2/v3/GBT3 disk images on host
 python3 - "$IMGS_DIR" <<'PYEOF'
-import os, struct, zlib, sys
+import os, struct, sys
 
 out_dir = sys.argv[1]
 BLK = 4096
+UUID = b"\x11" * 16
 
 def crc32c_sw(data: bytes) -> int:
-    # Castagnoli CRC32C table
     crc = 0xFFFFFFFF
     for b in data:
         crc ^= b
@@ -34,8 +34,10 @@ def crc32c_sw(data: bytes) -> int:
                 crc >>= 1
     return crc ^ 0xFFFFFFFF
 
-def make_sb(version=2, total_blocks=4096, gen=2, wal_start=2, wal_cnt=32, cp_a=34, cp_b=66, cp_max=32,
-            cp_a_bytes=0, cp_b_bytes=0, active_cp=0, data_start=98, num_ags=4, next_ino=2, wal_epoch=1):
+def make_sb(version=3, total_blocks=4096, gen=2, wal_start=2, wal_cnt=32, cp_a=34, cp_b=34, cp_max=0,
+            cp_a_bytes=0, cp_b_bytes=0, active_cp=0, data_start=34, num_ags=4, next_ino=2, wal_epoch=1,
+            meta_root=34, alloc_root=35, snap_root=36, meta_h=1, alloc_h=1, snap_h=1,
+            node_shift=12, ag_size=1016):
     body = bytearray()
     body += b"GRANFS01"
     body += struct.pack("<II", version, BLK)
@@ -46,18 +48,62 @@ def make_sb(version=2, total_blocks=4096, gen=2, wal_start=2, wal_cnt=32, cp_a=3
     body += struct.pack("<BBBB", active_cp, 0, 0, 0)
     body += struct.pack("<QI", data_start, num_ags)
     body += struct.pack("<QQ", 1, next_ino)
-    body += b"\x11" * 16
+    body += UUID
     body += b"FUZZ\0" + b"\x00" * 59
     body += struct.pack("<Q", wal_epoch)
+    if version >= 3:
+        body += struct.pack("<QQQ", meta_root, alloc_root, snap_root)
+        body += struct.pack("<BBBB", meta_h, alloc_h, snap_h, node_shift)
+        body += struct.pack("<IQQQQQQ", 0, 1, 4000, 0, 1, 0, ag_size)
+        body += b"\x00" * 16
     blk = bytearray(BLK)
     blk[:len(body)] = body
     blk[BLK-4:] = struct.pack("<I", crc32c_sw(bytes(body)))
     return bytes(blk)
 
-def make_cp(comp: bytes, raw_len: int, gen: int = 2) -> bytes:
-    return b"GKC2" + struct.pack("<I", crc32c_sw(comp)) + struct.pack("<QQQ", gen, raw_len, len(comp)) + comp
+def make_gbt3_node(node_type, level, gen, self_blk, items_kv=None, children=None,
+                   corrupt_crc=False, corrupt_val_off=None, uuid=UUID):
+    buf = bytearray(BLK)
+    buf[0:4] = b"GBT3"
+    buf[4] = node_type
+    buf[5] = level
+    if level == 0:
+        items_kv = items_kv or []
+        buf[6:8] = struct.pack("<H", len(items_kv))
+        heap = BLK
+        for i, (key_bytes, val_bytes) in enumerate(items_kv):
+            heap -= len(val_bytes)
+            buf[heap:heap+len(val_bytes)] = val_bytes
+            v_off = corrupt_val_off if corrupt_val_off is not None else heap
+            off = 56 + i * 21
+            buf[off:off+17] = key_bytes
+            buf[off+17:off+19] = struct.pack("<H", v_off)
+            buf[off+19:off+21] = struct.pack("<H", len(val_bytes))
+    else:
+        children = children or []
+        buf[6:8] = struct.pack("<H", len(children))
+        for i, (min_key_bytes, cblk, cgen) in enumerate(children):
+            off = 56 + i * 33
+            buf[off:off+17] = min_key_bytes
+            buf[off+17:off+25] = struct.pack("<Q", cblk)
+            buf[off+25:off+33] = struct.pack("<Q", cgen)
+    buf[16:24] = struct.pack("<Q", gen)
+    buf[24:32] = struct.pack("<Q", self_blk)
+    buf[40:56] = uuid
+    crc = crc32c_sw(bytes(buf))
+    if corrupt_crc:
+        crc ^= 0xDEADBEEF
+    buf[12:16] = struct.pack("<I", crc)
+    return bytes(buf)
 
-def write_img(name, size_mb, sb0, cp_data=None, cp_off_blk=34):
+def bkey(obj_id, itype, ikey):
+    return struct.pack("<QBQ", obj_id, itype, ikey)
+
+def empty_alloc_leaf(blk=35, gen=2):
+    val = struct.pack("<Q", 4000)
+    return make_gbt3_node(2, 0, gen, blk, items_kv=[(bkey(0, 1, 37), val)])
+
+def write_v3_img(name, sb0, blk_map=None, size_mb=16):
     p = os.path.join(out_dir, name)
     with open(p, "wb") as f:
         f.truncate(size_mb * 1024 * 1024)
@@ -65,67 +111,103 @@ def write_img(name, size_mb, sb0, cp_data=None, cp_off_blk=34):
         f.write(sb0)
         f.seek(BLK)
         f.write(sb0)
-        if cp_data is not None:
-            f.seek(cp_off_blk * BLK)
-            f.write(cp_data)
+        if blk_map:
+            for blkno, data in blk_map.items():
+                f.seek(blkno * BLK)
+                f.write(data)
 
 # 1. Corrupt CRC / random garbage superblock
-write_img("fuzz1_bad_crc.img", 16, b"\xaa" * BLK)
+write_v3_img("fuzz01_bad_crc.img", b"\xaa" * BLK)
 
-# 2. Total blocks > actual device size (16 MiB = 4096 blocks, claim 1,000,000)
-write_img("fuzz2_oversize_total.img", 16, make_sb(total_blocks=1_000_000))
+# 2. Legacy v2 superblock rejected with EINVAL on v3 kernel
+write_v3_img("fuzz02_v2_rejected.img", make_sb(version=2, data_start=98))
 
-# 3. Overlapping WAL and Data Region
-write_img("fuzz3_overlap_wal_data.img", 16, make_sb(wal_start=2, wal_cnt=200, data_start=50))
+# 3. Total blocks > actual device size (16 MiB = 4096 blocks, claim 1,000,000)
+write_v3_img("fuzz03_oversize_total.img", make_sb(total_blocks=1_000_000))
 
-# 4. OOM Bomb checkpoint header (claims 100 GiB raw_len with valid CRC!)
-bomb_hdr = make_cp(b"\x00" * 16, 100 * 1024**3)
-write_img("fuzz4_oom_bomb.img", 16, make_sb(cp_a_bytes=len(bomb_hdr)), cp_data=bomb_hdr)
+# 4. Overlapping WAL and Data Region
+write_v3_img("fuzz04_overlap_wal_data.img", make_sb(wal_start=2, wal_cnt=200, data_start=50))
 
 # 5. Overflow/Huge num_alloc_groups = 99999
-write_img("fuzz5_bad_ags.img", 16, make_sb(num_ags=99999))
+write_v3_img("fuzz05_bad_ags.img", make_sb(num_ags=99999))
 
-# 6. checkpoint_a_bytes > checkpoint_max_blocks * 4096
-write_img("fuzz6_cp_oob.img", 16, make_sb(cp_max=4, cp_a_bytes=1024 * 1024))
+# 6. Out-of-bounds meta_root_block (beyond 4096)
+write_v3_img("fuzz06_oob_meta_root.img", make_sb(meta_root=999999))
 
-# 7. Corrupt LZ4 payload with valid CRC32C!
-bad_hdr = make_cp(b"\xff\xff\xff\xff\xff\xff", 512)
-write_img("fuzz7_bad_lz4.img", 16, make_sb(cp_a_bytes=len(bad_hdr)), cp_data=bad_hdr)
+# 7. Corrupt GBT3 root height = 99 (> MAX_BTREE_HEIGHT)
+write_v3_img("fuzz07_bad_tree_height.img", make_sb(alloc_h=99))
 
-# 8. Checkpoint generation skew (cp_gen=99 != sb.generation=2) (H5)
-skew_hdr = make_cp(bytes([0x10, 0]), 1, gen=99)
-write_img("fuzz8_cp_gen_skew.img", 16, make_sb(cp_a_bytes=len(skew_hdr)), cp_data=skew_hdr)
+# 8. Huge WAL block count > MAX_WAL_BLOCKS (262144) (H5)
+write_v3_img("fuzz08_huge_wal_cnt.img", make_sb(wal_cnt=1 << 20))
 
-# 9. Huge WAL block count > MAX_WAL_BLOCKS (262144) (H5)
-write_img("fuzz9_huge_wal_cnt.img", 16, make_sb(wal_cnt=1 << 20))
+# 9. Valid SB + corrupted GBT3 AllocTree node CRC
+write_v3_img("fuzz09_bad_gbt3_crc.img", make_sb(), {
+    35: make_gbt3_node(2, 0, 2, 35, items_kv=[(bkey(0, 1, 37), struct.pack("<Q", 4000))], corrupt_crc=True),
+})
 
-# 10. LZ4 expansion bomb (> 255x compressed length) (H5)
-ratio_hdr = make_cp(b"\x00" * 8, 65536)
-write_img("fuzz10_lz4_bomb_ratio.img", 16, make_sb(cp_a_bytes=len(ratio_hdr)), cp_data=ratio_hdr)
+# 10. GBT3 self_block spoofing (root block at 35 claims self_block=99)
+write_v3_img("fuzz10_gbt3_self_spoof.img", make_sb(), {
+    35: make_gbt3_node(2, 0, 2, 99, items_kv=[(bkey(0, 1, 37), struct.pack("<Q", 4000))]),
+})
 
-# 11. Valid GKC2/LZ4 checkpoint containing out-of-bounds physical extent (phys_block=999999) (H5)
-raw_oob = bytearray()
-raw_oob += struct.pack("<QI", 2, 1)              # next_ino=2, inode_count=1
-raw_oob += struct.pack("<QIIII", 1, 0o100644, 0, 0, 1)  # ino, mode, uid, gid, nlink
-raw_oob += struct.pack("<IIQ", 0, 0, 4096)       # rdev, fs_flags, size
-raw_oob += b"\x00" * 36                          # atime, mtime, ctime
-raw_oob += struct.pack("<BI", 0, 0)              # is_inline=0, inline_len=0
-raw_oob += struct.pack("<I", 1)                  # ext_cnt=1
-raw_oob += struct.pack("<QQQQ", 0, 4096, 999999, 1)     # OOB phys_block!
-raw_oob += struct.pack("<IIII", 0, 0, 0, 0)      # crc_cnt, dir_cnt, sym_len, xa_cnt
-lz4_oob = bytes([0xF0, len(raw_oob) - 15]) + bytes(raw_oob)
-oob_hdr = make_cp(lz4_oob, len(raw_oob), gen=2)
-write_img("fuzz11_oob_extent_ckpt.img", 16, make_sb(cp_a_bytes=len(oob_hdr)), cp_data=oob_hdr)
+# 11. GBT3 level skew (SB expects height=2 -> level=1, disk node claims level=0)
+write_v3_img("fuzz11_gbt3_level_skew.img", make_sb(alloc_h=2), {
+    35: empty_alloc_leaf(35, gen=2),
+})
 
-print("Generated 11 hostile v2 fuzz disk images cleanly.")
+# 12. GBT3 out-of-order unsorted keys inside leaf
+write_v3_img("fuzz12_gbt3_unsorted_keys.img", make_sb(), {
+    35: make_gbt3_node(2, 0, 2, 35, items_kv=[
+        (bkey(1, 1, 500), struct.pack("<Q", 10)),
+        (bkey(0, 1, 37), struct.pack("<Q", 400)),
+    ]),
+})
+
+# 13. GBT3 corrupted leaf slot offset overlapping node header (< 56)
+write_v3_img("fuzz13_gbt3_bad_slot_off.img", make_sb(), {
+    35: make_gbt3_node(2, 0, 2, 35, items_kv=[(bkey(0, 1, 37), struct.pack("<Q", 4000))], corrupt_val_off=16),
+})
+
+# 14. GBT3 internal node child generation > parent generation (`H5` stale-gen bypass)
+write_v3_img("fuzz14_gbt3_child_future_gen.img", make_sb(alloc_h=2, gen=2), {
+    35: make_gbt3_node(2, 1, 2, 35, children=[(bkey(0, 1, 37), 37, 99)]),
+    37: empty_alloc_leaf(37, gen=99),
+})
+
+print("Generated 14 hostile v2/v3/GBT3 fuzz disk images cleanly.")
 PYEOF
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE"/{bin,usr/bin,usr/lib,proc,sys,dev,mnt/fuzz}
-cp /usr/bin/busybox.static "$STAGE/bin/busybox"
-chmod +x "$STAGE/bin/busybox"
+ln -sf usr/lib "$STAGE/lib64"
+for ldso in /lib64/ld-linux-x86-64.so.2 /usr/lib/ld-linux-x86-64.so.2; do
+    [ -e "$ldso" ] && cp -L "$ldso" "$STAGE/usr/lib/ld-linux-x86-64.so.2" && break
+done
+copy_bin_with_libs() {
+    local SRC="$1"
+    local DST_DIR="$2"
+    cp -L "$SRC" "$DST_DIR/$(basename "$SRC")"
+    chmod +x "$DST_DIR/$(basename "$SRC")"
+    ldd "$SRC" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | while read -r lib; do
+        if [ -e "$lib" ]; then
+            local base="$(basename "$lib")"
+            [ -e "$STAGE/usr/lib/$base" ] || cp -L "$lib" "$STAGE/usr/lib/$base"
+        fi
+    done
+}
+if [ -x /usr/bin/busybox.static ]; then
+    cp /usr/bin/busybox.static "$STAGE/bin/busybox"
+    chmod +x "$STAGE/bin/busybox"
+else
+    copy_bin_with_libs /usr/lib/initcpio/busybox "$STAGE/bin"
+fi
 for app in sh ash mount umount ls cat dmesg grep sleep echo; do
-    ln -sf busybox "$STAGE/bin/$app"
+    if "$STAGE/bin/busybox" --list 2>/dev/null | grep -qx "$app"; then
+        ln -sf busybox "$STAGE/bin/$app"
+    else
+        HOST_APP="$(command -v "$app" || true)"
+        [ -n "$HOST_APP" ] && copy_bin_with_libs "$HOST_APP" "$STAGE/bin"
+    fi
 done
 
 cat > "$STAGE/init" <<'INITEOF'
@@ -173,4 +255,4 @@ qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
     "${DRIVES[@]}" | tee "$LOG"
 
 grep -q "ALL_FUZZ_IMAGES_SAFELY_REJECTED" "$LOG"
-echo "VERIFIED: All 11 crafted hostile disk images rejected cleanly with zero kernel bugs!"
+echo "VERIFIED: All 14 crafted hostile v2/v3/GBT3 disk images rejected cleanly with zero kernel bugs!"

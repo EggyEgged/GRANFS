@@ -55,7 +55,10 @@ pub struct AlignedReplyBuf {
 impl AlignedReplyBuf {
     pub fn new(pool: &Arc<AlignedSlabPool>) -> Self {
         let buf = pool.acquire(REPLY_BODY_OFF + REQ_BUF_LEN);
-        debug_assert_eq!((unsafe { buf.as_ptr().add(REPLY_BODY_OFF) } as usize) % ALIGNMENT, 0);
+        debug_assert_eq!(
+            (unsafe { buf.as_ptr().add(REPLY_BODY_OFF) } as usize) % ALIGNMENT,
+            0
+        );
         Self { buf }
     }
 
@@ -151,11 +154,7 @@ pub fn run_dev_transport(
                 while !shutdown_c.load(Ordering::Relaxed) {
                     let rx = req_buf.rx_mut();
                     let n = unsafe {
-                        libc::read(
-                            worker_fd,
-                            rx.as_mut_ptr() as *mut libc::c_void,
-                            rx.len(),
-                        )
+                        libc::read(worker_fd, rx.as_mut_ptr() as *mut libc::c_void, rx.len())
                     };
                     if n < 0 {
                         let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);

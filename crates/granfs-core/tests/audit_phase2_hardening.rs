@@ -35,7 +35,13 @@ struct Vol {
     fs: Arc<GranFs>,
 }
 
-fn new_dev(name: &str, mb: u64, wal_mb: u64, comp: CompressionMode, groups: u32) -> (Img, Arc<BlockDevice>) {
+fn new_dev(
+    name: &str,
+    mb: u64,
+    wal_mb: u64,
+    comp: CompressionMode,
+    groups: u32,
+) -> (Img, Arc<BlockDevice>) {
     let path = std::env::temp_dir().join(format!("granfs_p2_{}_{}.img", name, std::process::id()));
     let img = Img(path.clone());
     let dev = BlockDevice::create_image(&path, mb * 1024 * 1024, true).expect("create image");
@@ -70,10 +76,15 @@ impl Vol {
 }
 
 fn pattern(n: usize, seed: u8) -> Vec<u8> {
-    (0..n).map(|i| (((i / 7) as u8).wrapping_mul(3)).wrapping_add(seed)).collect()
+    (0..n)
+        .map(|i| (((i / 7) as u8).wrapping_mul(3)).wrapping_add(seed))
+        .collect()
 }
 
-fn run_with_timeout<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(secs: u64, f: F) -> Option<T> {
+fn run_with_timeout<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(
+    secs: u64,
+    f: F,
+) -> Option<T> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
@@ -91,7 +102,9 @@ fn mount_must_fail_fast(dev: &Arc<BlockDevice>, what: &str) -> FsError {
     let before = dev.read_blocks(0, 2).unwrap().to_vec();
     let d = dev.clone();
     let t = Instant::now();
-    let res = run_with_timeout(10, move || GranFs::mount(d, MountOptions::default()).map(|_| ()));
+    let res = run_with_timeout(10, move || {
+        GranFs::mount(d, MountOptions::default()).map(|_| ())
+    });
     let elapsed = t.elapsed();
     let res = res.unwrap_or_else(|| panic!("{what}: mount hung (>10s)"));
     let err = res.expect_err(&format!("{what}: crafted image mounted"));
@@ -100,7 +113,11 @@ fn mount_must_fail_fast(dev: &Arc<BlockDevice>, what: &str) -> FsError {
         matches!(err, FsError::Corrupt(_)),
         "{what}: expected a clean Corrupt error, got {err:?}"
     );
-    assert_eq!(dev.read_blocks(0, 2).unwrap().to_vec(), before, "{what}: mount touched the superblocks");
+    assert_eq!(
+        dev.read_blocks(0, 2).unwrap().to_vec(),
+        before,
+        "{what}: mount touched the superblocks"
+    );
     err
 }
 
@@ -118,18 +135,51 @@ fn fresh_sb(dev: &BlockDevice) -> Superblock {
 #[test]
 fn h5_superblock_geometry_is_validated() {
     let cases: Vec<(&str, Box<dyn Fn(&mut Superblock)>)> = vec![
-        ("wal_block_count = 2^36", Box::new(|s| s.wal_block_count = 1 << 36)),
+        (
+            "wal_block_count = 2^36",
+            Box::new(|s| s.wal_block_count = 1 << 36),
+        ),
         ("wal_block_count = 0", Box::new(|s| s.wal_block_count = 0)),
-        ("checkpoint_a_bytes = 2^40", Box::new(|s| s.checkpoint_a_bytes = 1 << 40)),
-        ("checkpoint_b_bytes = 2^40", Box::new(|s| s.checkpoint_b_bytes = 1 << 40)),
-        ("checkpoint_max_blocks = 2^40", Box::new(|s| s.checkpoint_max_blocks = 1 << 40)),
-        ("total_blocks beyond device", Box::new(|s| s.total_blocks += 1_000_000)),
-        ("data_start inside wal", Box::new(|s| s.data_start_block = s.wal_start_block + 4)),
-        ("data_start beyond total", Box::new(|s| s.data_start_block = s.total_blocks)),
-        ("wal overlaps checkpoint A", Box::new(|s| s.checkpoint_a_block = s.wal_start_block + 1)),
-        ("wal over the superblocks", Box::new(|s| s.wal_start_block = 0)),
-        ("wal_start overflow", Box::new(|s| s.wal_start_block = u64::MAX - 3)),
-        ("active_checkpoint = 7", Box::new(|s| s.active_checkpoint = 7)),
+        (
+            "checkpoint_a_bytes = 2^40",
+            Box::new(|s| s.checkpoint_a_bytes = 1 << 40),
+        ),
+        (
+            "checkpoint_b_bytes = 2^40",
+            Box::new(|s| s.checkpoint_b_bytes = 1 << 40),
+        ),
+        (
+            "checkpoint_max_blocks = 2^40",
+            Box::new(|s| s.checkpoint_max_blocks = 1 << 40),
+        ),
+        (
+            "total_blocks beyond device",
+            Box::new(|s| s.total_blocks += 1_000_000),
+        ),
+        (
+            "data_start inside wal",
+            Box::new(|s| s.data_start_block = s.wal_start_block + 4),
+        ),
+        (
+            "data_start beyond total",
+            Box::new(|s| s.data_start_block = s.total_blocks),
+        ),
+        (
+            "wal overlaps checkpoint A",
+            Box::new(|s| s.checkpoint_a_block = s.wal_start_block + 1),
+        ),
+        (
+            "wal over the superblocks",
+            Box::new(|s| s.wal_start_block = 0),
+        ),
+        (
+            "wal_start overflow",
+            Box::new(|s| s.wal_start_block = u64::MAX - 3),
+        ),
+        (
+            "active_checkpoint = 7",
+            Box::new(|s| s.active_checkpoint = 7),
+        ),
         ("num_alloc_groups = 0", Box::new(|s| s.num_alloc_groups = 0)),
     ];
     for (what, mutate) in cases {
@@ -148,7 +198,13 @@ fn forge_checkpoint(dev: &BlockDevice, raw_len_hdr: u64, comp: &[u8], comp_len_h
 }
 
 /// Like `forge_checkpoint`, but the header's generation is off by `gen_skew` from the superblock's.
-fn forge_checkpoint_gen(dev: &BlockDevice, raw_len_hdr: u64, comp: &[u8], comp_len_hdr: u64, gen_skew: u64) {
+fn forge_checkpoint_gen(
+    dev: &BlockDevice,
+    raw_len_hdr: u64,
+    comp: &[u8],
+    comp_len_hdr: u64,
+    gen_skew: u64,
+) {
     let mut sb = fresh_sb(dev);
     let blk = sb.inactive_checkpoint_block();
     sb.generation += 1;
@@ -266,7 +322,8 @@ fn image_with_extent(name: &str, make: impl Fn(&Superblock) -> Extent) -> (Img, 
 fn h5_extents_outside_the_data_area_are_rejected_without_hanging() {
     // extent reaching past the end of the device (used to spin forever in the allocator)
     for blocks in [17_000u32, 100_000_000, u32::MAX] {
-        let (_i, dev) = image_with_extent("h5e1", |sb| ext(sb.data_start_block, blocks, false, 4096));
+        let (_i, dev) =
+            image_with_extent("h5e1", |sb| ext(sb.data_start_block, blocks, false, 4096));
         mount_must_fail_fast(&dev, &format!("extent of {blocks} blocks past device end"));
     }
     // starts before the data area: inside the WAL / checkpoint region
@@ -274,7 +331,10 @@ fn h5_extents_outside_the_data_area_are_rejected_without_hanging() {
     mount_must_fail_fast(&dev, "extent inside the WAL");
     // block number so large that block * 4096 would wrap around
     let (_i, dev) = image_with_extent("h5e3", |_| ext(1 << 52, 1, false, 4096));
-    mount_must_fail_fast(&dev, "extent at block 2^52 (offset multiplication overflow)");
+    mount_must_fail_fast(
+        &dev,
+        "extent at block 2^52 (offset multiplication overflow)",
+    );
     let (_i, dev) = image_with_extent("h5e4", |_| ext(u64::MAX - 1, 4, false, 4096));
     mount_must_fail_fast(&dev, "extent whose end overflows u64");
 }
@@ -336,8 +396,17 @@ fn h5_device_block_arithmetic_is_checked() {
     let before = dev.read_blocks(0, 1).unwrap().to_vec();
     // 2^52 * 4096 wraps to 0 in u64: must not silently read/write block 0
     for blk in [1u64 << 52, (1u64 << 52) + 1, u64::MAX / 4096 + 1, u64::MAX] {
-        assert!(matches!(dev.read_blocks(blk, 1), Err(IoError::OutOfBounds { .. })), "read {blk}");
-        assert!(matches!(dev.write_blocks(blk, &[0xAAu8; 4096]), Err(IoError::OutOfBounds { .. })), "write {blk}");
+        assert!(
+            matches!(dev.read_blocks(blk, 1), Err(IoError::OutOfBounds { .. })),
+            "read {blk}"
+        );
+        assert!(
+            matches!(
+                dev.write_blocks(blk, &[0xAAu8; 4096]),
+                Err(IoError::OutOfBounds { .. })
+            ),
+            "write {blk}"
+        );
     }
     // absurd counts fail before any allocation
     let t = Instant::now();
@@ -359,7 +428,13 @@ fn h5_allocator_rejects_out_of_range_and_stays_fast_on_huge_runs() {
 
     // Out-of-range operations fail cleanly and change nothing.
     let free = a.free_blocks();
-    for (blk, n) in [(0u64, 4u64), (999, 2), ((1u64 << 40) - 1, 2), (1 << 40, 1), (u64::MAX - 1, 8)] {
+    for (blk, n) in [
+        (0u64, 4u64),
+        (999, 2),
+        ((1u64 << 40) - 1, 2),
+        (1 << 40, 1),
+        (u64::MAX - 1, 8),
+    ] {
         assert!(a.inc_ref(blk, n).is_err(), "inc_ref {blk}+{n}");
         assert!(a.register_existing_extent(blk, n).is_err());
         assert!(a.dec_ref(blk, n).is_err());
@@ -384,10 +459,19 @@ fn h6_rename_into_descendant_is_einval() {
     let a = fs.mkdir(ROOT_INO, b"a", 0o755, 0, 0).unwrap();
     let b = fs.mkdir(a.ino, b"b", 0o755, 0, 0).unwrap();
     let c = fs.mkdir(b.ino, b"c", 0o755, 0, 0).unwrap();
-    assert_eq!(errno(fs.rename(ROOT_INO, b"a", b.ino, b"x", 0)), libc::EINVAL);
-    assert_eq!(errno(fs.rename(ROOT_INO, b"a", c.ino, b"x", 0)), libc::EINVAL);
+    assert_eq!(
+        errno(fs.rename(ROOT_INO, b"a", b.ino, b"x", 0)),
+        libc::EINVAL
+    );
+    assert_eq!(
+        errno(fs.rename(ROOT_INO, b"a", c.ino, b"x", 0)),
+        libc::EINVAL
+    );
     // RENAME_EXCHANGE of a directory with something inside it is the same cycle
-    assert_eq!(errno(fs.rename(ROOT_INO, b"a", b.ino, b"c", 2)), libc::EINVAL);
+    assert_eq!(
+        errno(fs.rename(ROOT_INO, b"a", b.ino, b"c", 2)),
+        libc::EINVAL
+    );
     // nothing moved
     let a2 = fs.lookup(ROOT_INO, b"a").unwrap();
     assert_eq!(a2.ino, a.ino);
@@ -395,7 +479,14 @@ fn h6_rename_into_descendant_is_einval() {
     assert_eq!(fs.lookup(b.ino, b"c").unwrap().ino, c.ino);
     // a legal move still works, and then the old descendant relation is gone
     fs.rename(b.ino, b"c", ROOT_INO, b"c2", 0).unwrap();
-    fs.rename(ROOT_INO, b"a", fs.lookup(ROOT_INO, b"c2").unwrap().ino, b"a", 0).unwrap();
+    fs.rename(
+        ROOT_INO,
+        b"a",
+        fs.lookup(ROOT_INO, b"c2").unwrap().ino,
+        b"a",
+        0,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -405,7 +496,10 @@ fn h6_rename_directory_onto_itself_does_not_hang() {
     let a = fs.mkdir(ROOT_INO, b"a", 0o755, 0, 0).unwrap();
     let r = run_with_timeout(5, {
         let fs = fs.clone();
-        move || fs.rename(ROOT_INO, b"a", a.ino, b"x", 0).map_err(|e| e.to_errno())
+        move || {
+            fs.rename(ROOT_INO, b"a", a.ino, b"x", 0)
+                .map_err(|e| e.to_errno())
+        }
     });
     assert_eq!(r.expect("rename(/a -> /a/x) hung"), Err(libc::EINVAL));
     // the filesystem is still fully usable afterwards (the old bug wedged every later mutation)
@@ -423,13 +517,18 @@ fn h6_concurrent_unlink_and_rename_over_never_deadlock() {
     let trials = 300;
     let mut dirs = Vec::new();
     for i in 0..trials {
-        fs.create_file(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0).unwrap();
+        fs.create_file(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0)
+            .unwrap();
     }
     for i in 0..trials {
-        let d = fs.mkdir(ROOT_INO, format!("d{i}").as_bytes(), 0o755, 0, 0).unwrap();
+        let d = fs
+            .mkdir(ROOT_INO, format!("d{i}").as_bytes(), 0o755, 0, 0)
+            .unwrap();
         dirs.push(d.ino);
-        fs.rename(ROOT_INO, format!("f{i}").as_bytes(), d.ino, b"f", 0).unwrap();
-        fs.create_file(ROOT_INO, format!("g{i}").as_bytes(), 0o644, 0, 0).unwrap();
+        fs.rename(ROOT_INO, format!("f{i}").as_bytes(), d.ino, b"f", 0)
+            .unwrap();
+        fs.create_file(ROOT_INO, format!("g{i}").as_bytes(), 0o644, 0, 0)
+            .unwrap();
     }
     for (i, &d) in dirs.iter().enumerate() {
         let bar = Arc::new(Barrier::new(2));
@@ -503,7 +602,10 @@ fn h6_concurrent_directory_moves_never_create_a_cycle() {
             stack.push(e.ino);
         }
     }
-    assert!(seen[0] && seen[1], "a directory became unreachable (cycle created): {seen:?}");
+    assert!(
+        seen[0] && seen[1],
+        "a directory became unreachable (cycle created): {seen:?}"
+    );
 }
 
 #[test]
@@ -517,7 +619,10 @@ fn h6_disjoint_lock_sets_cannot_still_create_a_cycle() {
     let mut both = 0;
     for t in 0..400 {
         let mk = |parent: u64, n: &str| fs.mkdir(parent, n.as_bytes(), 0o755, 0, 0).unwrap().ino;
-        let (pa, pc) = (mk(ROOT_INO, &format!("pa{t}")), mk(ROOT_INO, &format!("pc{t}")));
+        let (pa, pc) = (
+            mk(ROOT_INO, &format!("pa{t}")),
+            mk(ROOT_INO, &format!("pc{t}")),
+        );
         let a = mk(pa, "A");
         let e = mk(a, "E");
         let c = mk(pc, "C");
@@ -558,23 +663,40 @@ fn h7_open_unlinked_file_stays_fully_usable_until_release() {
     fs.unlink(ROOT_INO, b"victim").unwrap();
 
     // the name is gone, the file is not
-    assert!(matches!(fs.lookup(ROOT_INO, b"victim"), Err(FsError::NotFound)));
+    assert!(matches!(
+        fs.lookup(ROOT_INO, b"victim"),
+        Err(FsError::NotFound)
+    ));
     let a = fs.getattr(f.ino).unwrap();
     assert_eq!((a.nlink, a.size), (0, 65536));
     assert_eq!(fs.read(f.ino, 0, 65536).unwrap(), data);
     fs.write(f.ino, 65536, b"appended after unlink").unwrap();
     assert_eq!(fs.getattr(f.ino).unwrap().size, 65536 + 21);
-    fs.setattr(f.ino, SetAttrReq { size: Some(8192), ..Default::default() }).unwrap();
+    fs.setattr(
+        f.ino,
+        SetAttrReq {
+            size: Some(8192),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(fs.read(f.ino, 0, 65536).unwrap(), &data[..8192]);
     fs.fsync(f.ino).unwrap();
-    assert!(fs.statfs().bfree < baseline, "blocks must stay allocated while the file is open");
+    assert!(
+        fs.statfs().bfree < baseline,
+        "blocks must stay allocated while the file is open"
+    );
 
     // last close destroys it and gives every block back
     fs.release_inode(f.ino).unwrap();
     assert!(matches!(fs.getattr(f.ino), Err(FsError::NotFound)));
     assert!(matches!(fs.read(f.ino, 0, 10), Err(FsError::NotFound)));
     fs.fsync(f.ino).unwrap();
-    assert_eq!(fs.statfs().bfree, baseline, "blocks leaked after the last release");
+    assert_eq!(
+        fs.statfs().bfree,
+        baseline,
+        "blocks leaked after the last release"
+    );
     assert_eq!(fs.statfs().files, 1);
 }
 
@@ -642,15 +764,33 @@ fn h7_crash_reaps_tmpfile_and_open_unlinked_inodes_without_leaking_blocks() {
     let with_keep = baseline; // `keep` is inline: no data blocks
 
     let v = v.crash(); // power loss with both orphans still "open"
-    assert_eq!(v.fs.stats.orphans_reaped.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(
+        v.fs.stats
+            .orphans_reaped
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
     assert!(matches!(v.fs.getattr(t.ino), Err(FsError::NotFound)));
     assert!(matches!(v.fs.getattr(f.ino), Err(FsError::NotFound)));
-    assert_eq!(v.fs.read(v.fs.lookup(ROOT_INO, b"keep").unwrap().ino, 0, 16).unwrap(), b"survivor");
-    assert_eq!(v.fs.statfs().bfree, with_keep, "orphan blocks leaked across the crash");
+    assert_eq!(
+        v.fs.read(v.fs.lookup(ROOT_INO, b"keep").unwrap().ino, 0, 16)
+            .unwrap(),
+        b"survivor"
+    );
+    assert_eq!(
+        v.fs.statfs().bfree,
+        with_keep,
+        "orphan blocks leaked across the crash"
+    );
 
     // the cleanup itself is durable: another crash finds nothing left to do
     let v = v.crash();
-    assert_eq!(v.fs.stats.orphans_reaped.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(
+        v.fs.stats
+            .orphans_reaped
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
     assert_eq!(v.fs.statfs().bfree, with_keep);
     assert_eq!(v.fs.statfs().files, 2); // root + keep
     // and a clean unmount/mount cycle keeps it that way
@@ -669,7 +809,13 @@ fn h7_clean_unmount_reclaims_remaining_orphans() {
     v.fs.open_inode(t.ino).unwrap();
     v.fs.unmount().unwrap();
     let fs2 = GranFs::mount(v.dev.clone(), MountOptions::default()).unwrap();
-    assert_eq!(fs2.stats.orphans_reaped.load(std::sync::atomic::Ordering::Relaxed), 0, "unmount should have reclaimed it");
+    assert_eq!(
+        fs2.stats
+            .orphans_reaped
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "unmount should have reclaimed it"
+    );
     assert_eq!(fs2.statfs().bfree, baseline);
     assert!(matches!(fs2.getattr(t.ino), Err(FsError::NotFound)));
 }
@@ -685,7 +831,11 @@ fn h7_fsck_does_not_reap_or_write() {
     let snapshot_before: Vec<u8> = dev.read_blocks(0, 4096).unwrap().to_vec();
     let rep = GranFs::fsck(dev.clone(), true).unwrap();
     assert!(rep.errors.is_empty(), "{:?}", rep.errors);
-    assert_eq!(dev.read_blocks(0, 4096).unwrap().to_vec(), snapshot_before, "fsck modified the image");
+    assert_eq!(
+        dev.read_blocks(0, 4096).unwrap().to_vec(),
+        snapshot_before,
+        "fsck modified the image"
+    );
 }
 
 #[test]
@@ -697,7 +847,9 @@ fn h7_concurrent_write_and_unlink_leak_no_blocks() {
     let iters = 400;
     for i in 0..iters {
         let name = format!("w{i}");
-        let f = fs.create_file(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
+        let f = fs
+            .create_file(ROOT_INO, name.as_bytes(), 0o644, 0, 0)
+            .unwrap();
         let bar = Arc::new(Barrier::new(2));
         let (fw, bw, ino) = (fs.clone(), bar.clone(), f.ino);
         let w = std::thread::spawn(move || {
@@ -716,7 +868,11 @@ fn h7_concurrent_write_and_unlink_leak_no_blocks() {
     }
     fs.fsync(1).unwrap();
     fs.checkpoint().unwrap();
-    assert_eq!(fs.statfs().bfree, baseline, "extents leaked by write racing unlink");
+    assert_eq!(
+        fs.statfs().bfree,
+        baseline,
+        "extents leaked by write racing unlink"
+    );
     assert_eq!(fs.statfs().files, 1);
 }
 
@@ -728,7 +884,9 @@ fn h7_concurrent_write_unlink_and_final_release_reclaim_everything() {
     let baseline = fs.statfs().bfree;
     for i in 0..150 {
         let name = format!("o{i}");
-        let f = fs.create_file(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
+        let f = fs
+            .create_file(ROOT_INO, name.as_bytes(), 0o644, 0, 0)
+            .unwrap();
         fs.open_inode(f.ino).unwrap();
         let bar = Arc::new(Barrier::new(3));
         let mut hs = Vec::new();
@@ -771,18 +929,31 @@ fn m7_snapshot_ids_past_8192_do_not_collide() {
     for i in 2..=8200 {
         fs.create_snapshot(&format!("s{i}")).unwrap();
     }
-    let snaps = fs.lookup(fs.lookup(ROOT_INO, b".granfs").unwrap().ino, b"snapshots").unwrap();
+    let snaps = fs
+        .lookup(fs.lookup(ROOT_INO, b".granfs").unwrap().ino, b"snapshots")
+        .unwrap();
     let s1 = fs.lookup(snaps.ino, b"s1").unwrap();
     let s8193 = fs.lookup(snaps.ino, b"s8193").unwrap(); // 8193 & 0x1FFF == 1: collided with s1 before
     assert_ne!(s1.ino, s8193.ino, "snapshot 8193 aliases snapshot 1");
-    assert!(fs.lookup(s1.ino, b"marker").is_err(), "s1 predates the marker file");
-    let marker = fs.lookup(s8193.ino, b"marker").expect("s8193 must see the marker file");
-    assert_eq!(fs.read(marker.ino, 0, 64).unwrap(), b"only in later snapshots");
+    assert!(
+        fs.lookup(s1.ino, b"marker").is_err(),
+        "s1 predates the marker file"
+    );
+    let marker = fs
+        .lookup(s8193.ino, b"marker")
+        .expect("s8193 must see the marker file");
+    assert_eq!(
+        fs.read(marker.ino, 0, 64).unwrap(),
+        b"only in later snapshots"
+    );
     // every snapshot root is distinct
     let mut roots = std::collections::HashSet::new();
     for i in [1, 2, 4096, 8191, 8192, 8193, 8194, 8200] {
         let r = fs.lookup(snaps.ino, format!("s{i}").as_bytes()).unwrap();
-        assert!(roots.insert(r.ino), "s{i} collides with an earlier snapshot");
+        assert!(
+            roots.insert(r.ino),
+            "s{i} collides with an earlier snapshot"
+        );
     }
 }
 
@@ -796,10 +967,15 @@ fn m7_snapshot_id_space_is_capped_not_wrapped() {
     assert_eq!(id, MAX_SNAPSHOT_ID);
     let r = fs.create_snapshot("one-too-many");
     assert!(matches!(r, Err(FsError::NoSpace)), "{r:?}");
-    assert!(matches!(fs.create_snapshot("another"), Err(FsError::NoSpace)));
+    assert!(matches!(
+        fs.create_snapshot("another"),
+        Err(FsError::NoSpace)
+    ));
     assert_eq!(fs.list_snapshots().len(), 2);
     // the two existing snapshots still resolve to different trees
-    let snaps = fs.lookup(fs.lookup(ROOT_INO, b".granfs").unwrap().ino, b"snapshots").unwrap();
+    let snaps = fs
+        .lookup(fs.lookup(ROOT_INO, b".granfs").unwrap().ino, b"snapshots")
+        .unwrap();
     assert_ne!(
         fs.lookup(snaps.ino, b"first").unwrap().ino,
         fs.lookup(snaps.ino, b"last").unwrap().ino
@@ -807,11 +983,16 @@ fn m7_snapshot_id_space_is_capped_not_wrapped() {
     // inode numbers beyond what a snapshot view can encode are never handed out
     assert!(MAX_REAL_INO < (1u64 << 60));
     fs.debug_set_next_inode(MAX_REAL_INO);
-    let last = fs.create_file(ROOT_INO, b"last-inode", 0o644, 0, 0).unwrap();
+    let last = fs
+        .create_file(ROOT_INO, b"last-inode", 0o644, 0, 0)
+        .unwrap();
     assert_eq!(last.ino, MAX_REAL_INO);
     let r = fs.create_file(ROOT_INO, b"too-many-inodes", 0o644, 0, 0);
     assert!(matches!(r, Err(FsError::NoSpace)), "{r:?}");
-    assert!(matches!(fs.mkdir(ROOT_INO, b"d", 0o755, 0, 0), Err(FsError::NoSpace)));
+    assert!(matches!(
+        fs.mkdir(ROOT_INO, b"d", 0o755, 0, 0),
+        Err(FsError::NoSpace)
+    ));
 }
 
 // WAL records that carry identifiers the volume cannot represent are refused at replay time
@@ -824,15 +1005,23 @@ fn h5_wal_record_with_out_of_range_ids_is_rejected() {
     for (what, rec) in [
         (
             "CreateInode with ino = u64::MAX",
-            WalRecord::CreateInode { inode: Inode::new_regular(u64::MAX, 0o644, 0, 0, 1) },
+            WalRecord::CreateInode {
+                inode: Inode::new_regular(u64::MAX, 0o644, 0, 0, 1),
+            },
         ),
         (
             "CreateInode with ino = 2^40",
-            WalRecord::CreateInode { inode: Inode::new_regular(MAX_REAL_INO + 1, 0o644, 0, 0, 1) },
+            WalRecord::CreateInode {
+                inode: Inode::new_regular(MAX_REAL_INO + 1, 0o644, 0, 0, 1),
+            },
         ),
         (
             "CreateSnapshot with id = u64::MAX",
-            WalRecord::CreateSnapshot { id: u64::MAX, name: "x".into(), created_at: Default::default() },
+            WalRecord::CreateSnapshot {
+                id: u64::MAX,
+                name: "x".into(),
+                created_at: Default::default(),
+            },
         ),
     ] {
         let v = vol("h5wal", 16, 0);
@@ -842,13 +1031,18 @@ fn h5_wal_record_with_out_of_range_ids_is_rejected() {
         let sb = fs.superblock();
         drop(fs);
         // find the newest real frame and chain a hostile one onto it (correct uuid/epoch/prev_seq)
-        let raw = dev.read_blocks(sb.wal_start_block, sb.wal_block_count as usize).unwrap();
+        let raw = dev
+            .read_blocks(sb.wal_start_block, sb.wal_block_count as usize)
+            .unwrap();
         let (mut best, mut at) = (None, 0usize);
         let mut i = 0usize;
         while i < sb.wal_block_count as usize {
-            match parse_frame_header(&raw[i * BLOCK_SIZE_USIZE..i * BLOCK_SIZE_USIZE + WAL_FRAME_HEADER_LEN]) {
+            match parse_frame_header(
+                &raw[i * BLOCK_SIZE_USIZE..i * BLOCK_SIZE_USIZE + WAL_FRAME_HEADER_LEN],
+            ) {
                 Some(h) if h.uuid == sb.uuid => {
-                    if best.is_none_or(|b: granfs_core::wal::FrameHeader| h.batch_seq > b.batch_seq) {
+                    if best.is_none_or(|b: granfs_core::wal::FrameHeader| h.batch_seq > b.batch_seq)
+                    {
                         best = Some(h);
                         at = i;
                     }
@@ -862,8 +1056,18 @@ fn h5_wal_record_with_out_of_range_ids_is_rejected() {
         rec.encode(&mut w);
         let mut payload = (w.as_slice().len() as u32).to_le_bytes().to_vec();
         payload.extend_from_slice(w.as_slice());
-        let frame = build_frame(&sb.uuid, newest.epoch, newest.batch_seq, newest.batch_seq + 1, &payload);
-        dev.write_blocks(sb.wal_start_block + (at as u64 + newest.frame_blocks as u64), &frame).unwrap();
+        let frame = build_frame(
+            &sb.uuid,
+            newest.epoch,
+            newest.batch_seq,
+            newest.batch_seq + 1,
+            &payload,
+        );
+        dev.write_blocks(
+            sb.wal_start_block + (at as u64 + newest.frame_blocks as u64),
+            &frame,
+        )
+        .unwrap();
         dev.fdatasync().unwrap();
         mount_must_fail_fast(&dev, what);
         drop(_img);

@@ -184,7 +184,8 @@ fn bench_core_read_into(tmp_dir: &PathBuf) -> (f64, usize, f64, f64, f64, f64) {
         let n = fs.read_into(frag.ino, 0, &mut dst_128k).unwrap();
         std::hint::black_box(n);
     }
-    let frag_128k_mbs = (n_frag_iters * 128 * 1024) as f64 / (1024.0 * 1024.0) / t2.elapsed().as_secs_f64();
+    let frag_128k_mbs =
+        (n_frag_iters * 128 * 1024) as f64 / (1024.0 * 1024.0) / t2.elapsed().as_secs_f64();
 
     fs.unmount().unwrap();
     drop(fs);
@@ -219,14 +220,18 @@ fn bench_core_read_into(tmp_dir: &PathBuf) -> (f64, usize, f64, f64, f64, f64) {
     let mut seq = 0usize;
     while json_1m.len() < 1024 * 1024 {
         json_1m.extend_from_slice(
-            format!("{{\"ts\":1732890000,\"seq\":{seq:07},\"msg\":\"granfs phase3 bench line\"}}\n")
-                .as_bytes(),
+            format!(
+                "{{\"ts\":1732890000,\"seq\":{seq:07},\"msg\":\"granfs phase3 bench line\"}}\n"
+            )
+            .as_bytes(),
         );
         seq += 1;
     }
     json_1m.truncate(1024 * 1024);
 
-    let f_comp = fs_lz4.create_file(ROOT_INO, b"comp.jsonl", 0o644, 0, 0).unwrap();
+    let f_comp = fs_lz4
+        .create_file(ROOT_INO, b"comp.jsonl", 0o644, 0, 0)
+        .unwrap();
     let t_cw = Instant::now();
     for i in 0..16u64 {
         fs_lz4.write(f_comp.ino, i * 1024 * 1024, &json_1m).unwrap();
@@ -270,7 +275,12 @@ fn bench_core_read_into(tmp_dir: &PathBuf) -> (f64, usize, f64, f64, f64, f64) {
 }
 
 fn bench_live_fuse(tmp_dir: &PathBuf) -> Option<(f64, f64, f64, f64, f64)> {
-    if OpenOptions::new().read(true).write(true).open("/dev/fuse").is_err() {
+    if OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
+        .is_err()
+    {
         return None;
     }
     let base = tmp_dir.join(format!("granfs_mb_fuse_{}", std::process::id()));
@@ -325,11 +335,16 @@ fn bench_live_fuse(tmp_dir: &PathBuf) -> Option<(f64, f64, f64, f64, f64)> {
     let parent_dev = fs::metadata(&base).ok()?.dev();
     let t = Instant::now();
     loop {
-        if fs::metadata(&mp).map(|m| m.dev() != parent_dev).unwrap_or(false) {
+        if fs::metadata(&mp)
+            .map(|m| m.dev() != parent_dev)
+            .unwrap_or(false)
+        {
             break;
         }
         if server.is_finished() || t.elapsed() > Duration::from_secs(10) {
-            let _ = Command::new("fusermount3").args(["-uz", mp.to_str()?]).status();
+            let _ = Command::new("fusermount3")
+                .args(["-uz", mp.to_str()?])
+                .status();
             let _ = server.join();
             let _ = fs::remove_dir_all(&base);
             return None;
@@ -414,11 +429,19 @@ fn bench_live_fuse(tmp_dir: &PathBuf) -> Option<(f64, f64, f64, f64, f64)> {
     }
     let sm_read_ops = n_sm as f64 / tr.elapsed().as_secs_f64();
 
-    let _ = Command::new("fusermount3").args(["-uz", mp.to_str().unwrap()]).status();
+    let _ = Command::new("fusermount3")
+        .args(["-uz", mp.to_str().unwrap()])
+        .status();
     let _ = server.join();
     let _ = fs::remove_dir_all(&base);
 
-    Some((seq_w_mbs, seq_r_mbs, rand4k_iops, sm_create_ops, sm_read_ops))
+    Some((
+        seq_w_mbs,
+        seq_r_mbs,
+        rand4k_iops,
+        sm_create_ops,
+        sm_read_ops,
+    ))
 }
 
 fn main() {

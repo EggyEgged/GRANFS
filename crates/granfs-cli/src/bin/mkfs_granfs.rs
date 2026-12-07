@@ -17,6 +17,12 @@ enum ChecksumArg {
     Blake3,
 }
 
+#[derive(Copy, Clone, ValueEnum)]
+enum FormatVersionArg {
+    V2,
+    V3,
+}
+
 #[derive(Parser)]
 #[command(
     name = "mkfs.granfs",
@@ -62,6 +68,10 @@ struct Args {
     #[arg(short = 'f', long)]
     force: bool,
 
+    /// On-disk format version (v3 = paged CoW B+trees; v2 = legacy checkpoint slots for FUSE)
+    #[arg(long, value_enum, default_value_t = FormatVersionArg::V3)]
+    format: FormatVersionArg,
+
     /// Quiet output (accepted for standard mkfs compatibility)
     #[arg(short = 'q', long)]
     quiet: bool,
@@ -86,7 +96,9 @@ fn detect_existing_fs(dev: &BlockDevice) -> Option<&'static str> {
     if b.len() >= 0x43a && u16::from_le_bytes([b[0x438], b[0x439]]) == 0xEF53 {
         return Some("ext2/ext3/ext4");
     }
-    if b.len() >= 0x404 && u32::from_le_bytes([b[0x400], b[0x401], b[0x402], b[0x403]]) == 0xF2F5_2010 {
+    if b.len() >= 0x404
+        && u32::from_le_bytes([b[0x400], b[0x401], b[0x402], b[0x403]]) == 0xF2F5_2010
+    {
         return Some("f2fs");
     }
     if b.len() >= 4 {
@@ -163,17 +175,17 @@ fn main() -> Result<()> {
         ChecksumArg::Blake3 => ChecksumMode::Blake3,
     };
 
-    let sb = GranFs::mkfs_with_blocks(
-        dev.clone(),
-        MkfsOptions {
-            label: args.label,
-            wal_mb: args.wal_mb,
-            compression,
-            checksum,
-            alloc_groups: args.alloc_groups,
-        },
-        args.max_blocks,
-    )
+    let opts = MkfsOptions {
+        label: args.label,
+        wal_mb: args.wal_mb,
+        compression,
+        checksum,
+        alloc_groups: args.alloc_groups,
+    };
+    let sb = match args.format {
+        FormatVersionArg::V3 => GranFs::mkfs_v3_with_blocks(dev.clone(), opts, args.max_blocks),
+        FormatVersionArg::V2 => GranFs::mkfs_with_blocks(dev.clone(), opts, args.max_blocks),
+    }
     .context("formatting GRANFS")?;
 
     if !args.quiet {
@@ -181,15 +193,31 @@ fn main() -> Result<()> {
         let data_mb =
             ((sb.total_blocks - sb.data_start_block) * BLOCK_SIZE_U64) as f64 / (1024.0 * 1024.0);
         let wal_mb = (sb.wal_block_count * BLOCK_SIZE_U64) as f64 / (1024.0 * 1024.0);
-        let cp_mb = (sb.checkpoint_max_blocks * 2 * BLOCK_SIZE_U64) as f64 / (1024.0 * 1024.0);
 
-        println!("GRANFS (Granola Filesystem) v{} formatted successfully!", sb.version);
+        println!(
+            "GRANFS (Granola Filesystem) v{} formatted successfully!",
+            sb.version
+        );
         println!("  Device:        {}", args.device.display());
         println!("  Label:         {}", sb.label_str());
-        println!("  Total Size:    {:.2} MiB ({} x 4 KiB blocks)", total_mb, sb.total_blocks);
-        println!("  Data Region:   {:.2} MiB ({} Allocation Groups)", data_mb, sb.num_alloc_groups);
+        println!(
+            "  Total Size:    {:.2} MiB ({} x 4 KiB blocks)",
+            total_mb, sb.total_blocks
+        );
+        println!(
+            "  Data Region:   {:.2} MiB ({} Allocation Groups)",
+            data_mb, sb.num_alloc_groups
+        );
         println!("  WAL Ring:      {:.2} MiB", wal_mb);
-        println!("  Checkpoints:   {:.2} MiB (dual CoW A/B)", cp_mb);
+        if sb.version >= 3 {
+            println!(
+                "  CoW B+Trees:   MetaRoot={} (h={}), AllocRoot={} (h={})",
+                sb.meta_root_block, sb.meta_tree_height, sb.alloc_root_block, sb.alloc_tree_height
+            );
+        } else {
+            let cp_mb = (sb.checkpoint_max_blocks * 2 * BLOCK_SIZE_U64) as f64 / (1024.0 * 1024.0);
+            println!("  Checkpoints:   {:.2} MiB (dual CoW A/B)", cp_mb);
+        }
         println!("  Compression:   {:?}", sb.compression_mode);
         println!("  Checksum:      {:?}", sb.checksum_mode);
         println!("  Direct I/O:    {}", dev.is_direct_io());

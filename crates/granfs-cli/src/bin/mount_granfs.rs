@@ -151,8 +151,14 @@ fn main() -> Result<()> {
 
     // Install clean SIGINT/SIGTERM handler so killing mount.granfs cleanly checkpoints and unmounts!
     unsafe {
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
     }
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -162,7 +168,8 @@ fn main() -> Result<()> {
         while !shutdown_watcher.load(Ordering::Relaxed) {
             if GLOBAL_SHUTDOWN.load(Ordering::Relaxed) {
                 shutdown_watcher.store(true, Ordering::SeqCst);
-                if let Ok(c_mp) = std::ffi::CString::new(mp_watcher.as_os_str().as_encoded_bytes()) {
+                if let Ok(c_mp) = std::ffi::CString::new(mp_watcher.as_os_str().as_encoded_bytes())
+                {
                     unsafe {
                         if libc::umount2(c_mp.as_ptr(), 0) < 0 {
                             libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH);

@@ -24,7 +24,11 @@ impl Drop for Env {
 }
 
 fn env(name: &str) -> Env {
-    let path = std::env::temp_dir().join(format!("granfs_fuse_p2_{}_{}.img", name, std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "granfs_fuse_p2_{}_{}.img",
+        name,
+        std::process::id()
+    ));
     let dev = BlockDevice::create_image(&path, 32 << 20, true).unwrap();
     GranFs::mkfs(
         dev.clone(),
@@ -67,13 +71,25 @@ fn call(e: &Env, opcode: u32, nodeid: u64, body: &[u8]) -> (i32, Vec<u8>) {
     };
     let mut buf = vec![0u8; 1 << 20];
     let mut reply = ReplyBuf::new(&mut buf);
-    dispatch_request(&e.fs, &e.caps, &e.shutdown, &hdr, body, &[], false, &mut reply);
+    dispatch_request(
+        &e.fs,
+        &e.caps,
+        &e.shutdown,
+        &hdr,
+        body,
+        &[],
+        false,
+        &mut reply,
+    );
     let (err, n) = (reply.error, reply.body_len);
     (err, buf[..n].to_vec())
 }
 
 fn open(e: &Env, ino: u64, flags: i32) -> i32 {
-    let body = FuseOpenIn { flags: flags as u32, open_flags: 0 };
+    let body = FuseOpenIn {
+        flags: flags as u32,
+        open_flags: 0,
+    };
     call(e, FUSE_OPEN, ino, as_bytes(&body)).0
 }
 
@@ -92,9 +108,17 @@ fn h8_open_with_o_trunc_truncates_the_file() {
     fs.write(keep.ino, 0, &vec![b'k'; 9_000]).unwrap();
 
     assert_eq!(open(&e, big.ino, libc::O_WRONLY | libc::O_TRUNC), 0);
-    assert_eq!(fs.getattr(big.ino).unwrap().size, 0, "O_TRUNC ignored on an extent file");
+    assert_eq!(
+        fs.getattr(big.ino).unwrap().size,
+        0,
+        "O_TRUNC ignored on an extent file"
+    );
     assert_eq!(open(&e, small.ino, libc::O_RDWR | libc::O_TRUNC), 0);
-    assert_eq!(fs.getattr(small.ino).unwrap().size, 0, "O_TRUNC ignored on an inline file");
+    assert_eq!(
+        fs.getattr(small.ino).unwrap().size,
+        0,
+        "O_TRUNC ignored on an inline file"
+    );
     assert!(fs.read(small.ino, 0, 64).unwrap().is_empty());
 
     // the `echo hello > f; echo hi > f` sequence at the protocol level
@@ -103,7 +127,11 @@ fn h8_open_with_o_trunc_truncates_the_file() {
 
     assert_eq!(open(&e, keep.ino, libc::O_RDWR), 0);
     assert_eq!(open(&e, keep.ino, libc::O_RDONLY), 0);
-    assert_eq!(fs.getattr(keep.ino).unwrap().size, 9_000, "non-truncating open changed the file");
+    assert_eq!(
+        fs.getattr(keep.ino).unwrap().size,
+        9_000,
+        "non-truncating open changed the file"
+    );
     assert_eq!(fs.read(keep.ino, 0, 9_000).unwrap(), vec![b'k'; 9_000]);
 }
 
@@ -159,24 +187,41 @@ fn h7_batch_forget_releases_every_listed_inode_and_ignores_garbage() {
     let mut inos = Vec::new();
     for i in 0..5 {
         let name = format!("f{i}");
-        let f = fs.create_file(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
+        let f = fs
+            .create_file(ROOT_INO, name.as_bytes(), 0o644, 0, 0)
+            .unwrap();
         assert_eq!(lookup(&e, ROOT_INO, &name), Some(f.ino));
         inos.push(f.ino);
         let mut n = name.into_bytes();
         n.push(0);
         call(&e, FUSE_UNLINK, ROOT_INO, &n);
     }
-    assert!(inos.iter().all(|&i| fs.getattr(i).is_ok()), "kernel still references them");
+    assert!(
+        inos.iter().all(|&i| fs.getattr(i).is_ok()),
+        "kernel still references them"
+    );
 
     let mut body = Vec::new();
-    body.extend_from_slice(as_bytes(&FuseBatchForgetIn { count: inos.len() as u32 + 2, dummy: 0 }));
+    body.extend_from_slice(as_bytes(&FuseBatchForgetIn {
+        count: inos.len() as u32 + 2,
+        dummy: 0,
+    }));
     for &i in &inos {
-        body.extend_from_slice(as_bytes(&FuseForgetOne { nodeid: i, nlookup: 1 }));
+        body.extend_from_slice(as_bytes(&FuseForgetOne {
+            nodeid: i,
+            nlookup: 1,
+        }));
     }
     // a bogus trailing record and a count that over-claims must be tolerated
-    body.extend_from_slice(as_bytes(&FuseForgetOne { nodeid: 9_999_999, nlookup: 3 }));
+    body.extend_from_slice(as_bytes(&FuseForgetOne {
+        nodeid: 9_999_999,
+        nlookup: 3,
+    }));
     call(&e, FUSE_BATCH_FORGET, 0, &body);
-    assert!(inos.iter().all(|&i| matches!(fs.getattr(i), Err(FsError::NotFound))));
+    assert!(
+        inos.iter()
+            .all(|&i| matches!(fs.getattr(i), Err(FsError::NotFound)))
+    );
 }
 
 #[test]

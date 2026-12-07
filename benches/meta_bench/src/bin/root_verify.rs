@@ -75,8 +75,12 @@ fn first_fiemap_phys(f: &File) -> u64 {
             fe_reserved: [0; 3],
         }; 8],
     };
-    let rc = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_FIEMAP, &mut fm as *mut _ ) };
-    assert!(rc >= 0, "FS_IOC_FIEMAP failed: {}", std::io::Error::last_os_error());
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_FIEMAP, &mut fm as *mut _) };
+    assert!(
+        rc >= 0,
+        "FS_IOC_FIEMAP failed: {}",
+        std::io::Error::last_os_error()
+    );
     assert!(fm.fm_mapped_extents >= 1, "expected >= 1 mapped extent");
     fm.fm_extents[0].fe_physical
 }
@@ -96,7 +100,10 @@ fn main() {
     if args.mode == "post_grow" {
         let root_fd = File::open("/").expect("open /");
         let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
-        check(unsafe { libc::fstatfs(root_fd.as_raw_fd(), &mut sfs) }, "fstatfs /");
+        check(
+            unsafe { libc::fstatfs(root_fd.as_raw_fd(), &mut sfs) },
+            "fstatfs /",
+        );
         // Original volume was 512 MiB (131072 total blocks, <131072 data blocks).
         // After 512 MiB -> 768 MiB grow, total data blocks must exceed 160,000.
         assert!(
@@ -106,15 +113,24 @@ fn main() {
         );
 
         // Verify ioctl validation (bad flags -> EINVAL, shrink -> EOPNOTSUPP, oversize -> EINVAL)
-        let bad_flags = GranfsResizeArgs { new_total_blocks: 0, flags: 1 };
+        let bad_flags = GranfsResizeArgs {
+            new_total_blocks: 0,
+            flags: 1,
+        };
         let rc = unsafe { libc::ioctl(root_fd.as_raw_fd(), GRANFS_IOC_RESIZE_FS, &bad_flags) };
         assert!(rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL));
 
-        let shrink = GranfsResizeArgs { new_total_blocks: 1024, flags: 0 };
+        let shrink = GranfsResizeArgs {
+            new_total_blocks: 1024,
+            flags: 0,
+        };
         let rc = unsafe { libc::ioctl(root_fd.as_raw_fd(), GRANFS_IOC_RESIZE_FS, &shrink) };
         assert!(rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP));
 
-        let oversize = GranfsResizeArgs { new_total_blocks: 10_000_000, flags: 0 };
+        let oversize = GranfsResizeArgs {
+            new_total_blocks: 10_000_000,
+            flags: 0,
+        };
         let rc = unsafe { libc::ioctl(root_fd.as_raw_fd(), GRANFS_IOC_RESIZE_FS, &oversize) };
         assert!(rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL));
 
@@ -133,7 +149,9 @@ fn main() {
             if phys >= old_limit_bytes {
                 std::fs::rename(&p, base.join("post_grow_high.bin")).expect("rename high file");
                 kept_idx = Some(i);
-                println!("[OK] Allocated & synced 1 MiB file in grown region at phys_byte={phys} (>= 512 MiB)");
+                println!(
+                    "[OK] Allocated & synced 1 MiB file in grown region at phys_byte={phys} (>= 512 MiB)"
+                );
                 break;
             }
         }
@@ -142,26 +160,48 @@ fn main() {
                 let _ = std::fs::remove_file(p);
             }
         }
-        assert!(kept_idx.is_some(), "failed to allocate file past original 512 MiB boundary");
-        println!("[OK] Online grow statfs & ioctl validation passed (f_blocks={})", sfs.f_blocks);
+        assert!(
+            kept_idx.is_some(),
+            "failed to allocate file past original 512 MiB boundary"
+        );
+        println!(
+            "[OK] Online grow statfs & ioctl validation passed (f_blocks={})",
+            sfs.f_blocks
+        );
         return;
     }
 
     if args.mode == "verify_grow" {
         let root_fd = File::open("/").expect("open /");
         let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
-        check(unsafe { libc::fstatfs(root_fd.as_raw_fd(), &mut sfs) }, "fstatfs /");
-        assert!(sfs.f_blocks > 160_000, "grown size lost after reboot: {}", sfs.f_blocks);
+        check(
+            unsafe { libc::fstatfs(root_fd.as_raw_fd(), &mut sfs) },
+            "fstatfs /",
+        );
+        assert!(
+            sfs.f_blocks > 160_000,
+            "grown size lost after reboot: {}",
+            sfs.f_blocks
+        );
 
         let high_p = base.join("post_grow_high.bin");
         let f = File::open(&high_p).expect("open post_grow_high.bin");
         let phys = first_fiemap_phys(&f);
-        assert!(phys >= 512u64 * 1024 * 1024, "unexpected phys offset {phys}");
+        assert!(
+            phys >= 512u64 * 1024 * 1024,
+            "unexpected phys offset {phys}"
+        );
         drop(f);
         let data = std::fs::read(&high_p).expect("read post_grow_high.bin");
         assert_eq!(data.len(), 1024 * 1024);
-        assert!(data.iter().all(|&b| b == 0xD7), "post_grow_high.bin payload corrupted");
-        println!("[OK] Post-grow reboot persistence verified (f_blocks={}, high_phys={phys})", sfs.f_blocks);
+        assert!(
+            data.iter().all(|&b| b == 0xD7),
+            "post_grow_high.bin payload corrupted"
+        );
+        println!(
+            "[OK] Post-grow reboot persistence verified (f_blocks={}, high_phys={phys})",
+            sfs.f_blocks
+        );
         return;
     }
 
@@ -170,17 +210,28 @@ fn main() {
         let mut f = File::open(&p).expect("open victim_crc.bin");
         let mut buf = vec![0u8; 65536];
         let err = f.read(&mut buf).expect_err("expected EIO on bit-rot block");
-        assert_eq!(err.raw_os_error(), Some(libc::EIO), "expected EIO, got {err}");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EIO),
+            "expected EIO, got {err}"
+        );
         println!("[OK] bit-rot detected on read -> EIO (hw CRC32C)");
 
         // M8 post-reboot durability verification: snapshot & CoW target files persisted cleanly!
-        let snap_data = std::fs::read("/.granfs/snapshots/m8_snap/var/tmp/granfs_verify/snap_orig.bin")
-            .expect("read M8 snapshot after reboot");
+        let snap_data =
+            std::fs::read("/.granfs/snapshots/m8_snap/var/tmp/granfs_verify/snap_orig.bin")
+                .expect("read M8 snapshot after reboot");
         assert_eq!(snap_data.len(), 16384);
-        assert!(snap_data.iter().all(|&b| b == 0x88), "M8 snapshot data corrupted after reboot");
+        assert!(
+            snap_data.iter().all(|&b| b == 0x88),
+            "M8 snapshot data corrupted after reboot"
+        );
         let live_data = std::fs::read(base.join("snap_orig.bin")).expect("read live snap_orig.bin");
         assert_eq!(live_data.len(), 16384);
-        assert!(live_data.iter().all(|&b| b == 0x99), "M8 live file corrupted after reboot");
+        assert!(
+            live_data.iter().all(|&b| b == 0x99),
+            "M8 live file corrupted after reboot"
+        );
         println!("[OK] M8 WAL-durable snapshot persisted cleanly across reboot");
         return;
     }
@@ -194,14 +245,27 @@ fn main() {
         std::fs::write(&p, b"ping-binary-stub").unwrap();
         let cp = cstr(p.to_str().unwrap());
         let name = cstr("security.capability");
-        let val = [1u8, 0, 0, 2, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let val = [
+            1u8, 0, 0, 2, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
         let rc = unsafe {
-            libc::lsetxattr(cp.as_ptr(), name.as_ptr(), val.as_ptr().cast(), val.len(), 0)
+            libc::lsetxattr(
+                cp.as_ptr(),
+                name.as_ptr(),
+                val.as_ptr().cast(),
+                val.len(),
+                0,
+            )
         };
         check(rc, "lsetxattr security.capability");
         let mut out = [0u8; 64];
         let got = unsafe {
-            libc::lgetxattr(cp.as_ptr(), name.as_ptr(), out.as_mut_ptr().cast(), out.len())
+            libc::lgetxattr(
+                cp.as_ptr(),
+                name.as_ptr(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+            )
         };
         assert_eq!(got as usize, val.len());
         assert_eq!(&out[..val.len()], &val);
@@ -286,12 +350,18 @@ fn main() {
             assert_eq!(s, "acl_ok");
             // uid=1000 MUST be blocked from writing to `/.granfs/ctl`!
             let ctl_res = OpenOptions::new().write(true).open("/.granfs/ctl");
-            assert!(ctl_res.is_err(), "unprivileged user must NOT open /.granfs/ctl for write!");
+            assert!(
+                ctl_res.is_err(),
+                "unprivileged user must NOT open /.granfs/ctl for write!"
+            );
             std::process::exit(0);
         }
         let mut st = 0;
         unsafe { libc::waitpid(pid, &mut st, 0) };
-        assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "ACL/priv fork check failed");
+        assert!(
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+            "ACL/priv fork check failed"
+        );
         println!("[OK] POSIX ACL inheritance/enforcement & non-root .granfs/ctl isolation");
     }
 
@@ -305,7 +375,10 @@ fn main() {
             "mknod S_IFCHR",
         );
         // Verify /dev/null-equivalent char device works!
-        let mut nul = OpenOptions::new().write(true).open(base.join("null_dev")).unwrap();
+        let mut nul = OpenOptions::new()
+            .write(true)
+            .open(base.join("null_dev"))
+            .unwrap();
         nul.write_all(b"discarded_to_chrdev").unwrap();
 
         let sock_p = base.join("ipc.sock");
@@ -323,7 +396,11 @@ fn main() {
     {
         let dir_c = cstr(base.to_str().unwrap());
         let fd = unsafe { libc::open(dir_c.as_ptr(), libc::O_TMPFILE | libc::O_RDWR, 0o600) };
-        assert!(fd >= 0, "O_TMPFILE open failed: {}", std::io::Error::last_os_error());
+        assert!(
+            fd >= 0,
+            "O_TMPFILE open failed: {}",
+            std::io::Error::last_os_error()
+        );
         let msg = b"granfs_tmpfile_payload";
         let nw = unsafe { libc::write(fd, msg.as_ptr().cast(), msg.len()) };
         assert_eq!(nw as usize, msg.len());
@@ -355,9 +432,15 @@ fn main() {
         {
             let f = File::open(&p).unwrap();
             let mut fl: libc::c_long = 0;
-            check(unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_GETFLAGS, &mut fl) }, "GETFLAGS");
+            check(
+                unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_GETFLAGS, &mut fl) },
+                "GETFLAGS",
+            );
             fl |= FS_IMMUTABLE_FL;
-            check(unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS, &fl) }, "SETFLAGS +i");
+            check(
+                unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS, &fl) },
+                "SETFLAGS +i",
+            );
         }
         assert!(
             OpenOptions::new().write(true).open(&p).is_err(),
@@ -371,12 +454,22 @@ fn main() {
         {
             let f = File::open(&p).unwrap();
             let mut fl: libc::c_long = 0;
-            check(unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS, &fl) }, "SETFLAGS -i");
+            check(
+                unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS, &fl) },
+                "SETFLAGS -i",
+            );
             fl = FS_APPEND_FL;
-            check(unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS, &fl) }, "SETFLAGS +a");
+            check(
+                unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS, &fl) },
+                "SETFLAGS +a",
+            );
         }
         assert!(
-            OpenOptions::new().write(true).truncate(true).open(&p).is_err(),
+            OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&p)
+                .is_err(),
             "append-only file must reject truncate"
         );
         {
@@ -387,7 +480,10 @@ fn main() {
         {
             let f = File::open(&p).unwrap();
             let fl: libc::c_long = 0;
-            check(unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS, &fl) }, "SETFLAGS -a");
+            check(
+                unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS, &fl) },
+                "SETFLAGS -a",
+            );
         }
         std::fs::remove_file(&p).unwrap();
         println!("[OK] chattr +i (immutable) / +a (append-only) enforcement");
@@ -493,7 +589,12 @@ fn main() {
                 4096,
             )
         };
-        assert_eq!(w1, 8192, "aligned DIO pwrite failed: {}", std::io::Error::last_os_error());
+        assert_eq!(
+            w1,
+            8192,
+            "aligned DIO pwrite failed: {}",
+            std::io::Error::last_os_error()
+        );
 
         // Sub-4K (512-byte) O_DIRECT overwrite at offset 4096 -> must preserve sibling bytes [4608..8192)!
         let sub_back = vec![0x66u8; 8192];
@@ -507,7 +608,12 @@ fn main() {
                 4096,
             )
         };
-        assert_eq!(w2, 512, "sub-4K DIO pwrite failed: {}", std::io::Error::last_os_error());
+        assert_eq!(
+            w2,
+            512,
+            "sub-4K DIO pwrite failed: {}",
+            std::io::Error::last_os_error()
+        );
         dio_f.sync_all().unwrap();
         drop(dio_f);
 
@@ -535,7 +641,11 @@ fn main() {
         // Impossibly huge fallocate -> must fail with ENOSPC & keep i_size == 16384
         let rc = unsafe { libc::fallocate(f.as_raw_fd(), 0, 16384, 64 * 1024 * 1024 * 1024) };
         assert!(rc < 0, "huge fallocate unexpectedly succeeded");
-        assert_eq!(f.metadata().unwrap().len(), 16384, "i_size mutated on failed fallocate");
+        assert_eq!(
+            f.metadata().unwrap().len(),
+            16384,
+            "i_size mutated on failed fallocate"
+        );
 
         // Unaligned truncate down -> extend back -> tail past 5000 must be zero!
         f.set_len(5000).unwrap();
@@ -545,7 +655,10 @@ fn main() {
         let data = std::fs::read(&p).unwrap();
         assert_eq!(data.len(), 12288);
         assert!(data[..5000].iter().all(|&b| b == 0xAB));
-        assert!(data[5000..].iter().all(|&b| b == 0), "stale bytes exposed after truncate down+up");
+        assert!(
+            data[5000..].iter().all(|&b| b == 0),
+            "stale bytes exposed after truncate down+up"
+        );
         std::fs::remove_file(&p).unwrap();
         println!("[OK] H3 ENOSPC size atomicity + H1 unaligned truncate tail zeroing");
     }
@@ -563,15 +676,30 @@ fn main() {
             d.sync_all().unwrap();
         }
         let s_f = File::open(&src_p).unwrap();
-        let d_f = OpenOptions::new().read(true).write(true).open(&dst_p).unwrap();
+        let d_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dst_p)
+            .unwrap();
         let mut off_in: libc::loff_t = 0;
         let mut off_out: libc::loff_t = 0;
         let mut rem = 5000usize;
         while rem > 0 {
             let copied = unsafe {
-                libc::copy_file_range(s_f.as_raw_fd(), &mut off_in, d_f.as_raw_fd(), &mut off_out, rem, 0)
+                libc::copy_file_range(
+                    s_f.as_raw_fd(),
+                    &mut off_in,
+                    d_f.as_raw_fd(),
+                    &mut off_out,
+                    rem,
+                    0,
+                )
             };
-            assert!(copied > 0, "copy_file_range failed: {}", std::io::Error::last_os_error());
+            assert!(
+                copied > 0,
+                "copy_file_range failed: {}",
+                std::io::Error::last_os_error()
+            );
             rem -= copied as usize;
         }
         d_f.sync_all().unwrap();
@@ -585,7 +713,10 @@ fn main() {
 
         let d_bytes = std::fs::read(&dst_p).unwrap();
         assert!(d_bytes[..5000].iter().all(|&b| b == 0x33));
-        assert!(d_bytes[5000..].iter().all(|&b| b == 0x44), "H4: tail block was clobbered!");
+        assert!(
+            d_bytes[5000..].iter().all(|&b| b == 0x44),
+            "H4: tail block was clobbered!"
+        );
         std::fs::remove_file(&src_p).unwrap();
         std::fs::remove_file(&dst_p).unwrap();
         println!("[OK] H4/M2 partial-block copy_file_range non-clobbering & CoW isolation");
@@ -594,25 +725,50 @@ fn main() {
     // 13. M3 fallocate(PUNCH_HOLE | KEEP_SIZE) unaligned & past-EOF
     {
         let p = base.join("m3_punch.bin");
-        let f = OpenOptions::new().create(true).read(true).write(true).open(&p).unwrap();
+        let f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&p)
+            .unwrap();
         (&f).write_all(&vec![0x77u8; 32768]).unwrap();
         f.sync_all().unwrap();
 
         check(
-            unsafe { libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 2000, 12000) },
+            unsafe {
+                libc::fallocate(
+                    f.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    2000,
+                    12000,
+                )
+            },
             "punch unaligned middle",
         );
         check(
-            unsafe { libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 30000, 65536) },
+            unsafe {
+                libc::fallocate(
+                    f.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    30000,
+                    65536,
+                )
+            },
             "punch past EOF",
         );
         f.sync_all().unwrap();
         assert_eq!(f.metadata().unwrap().len(), 32768);
         let d = std::fs::read(&p).unwrap();
         assert!(d[..2000].iter().all(|&b| b == 0x77));
-        assert!(d[2000..14000].iter().all(|&b| b == 0), "punched middle not zeroed");
+        assert!(
+            d[2000..14000].iter().all(|&b| b == 0),
+            "punched middle not zeroed"
+        );
         assert!(d[14000..30000].iter().all(|&b| b == 0x77));
-        assert!(d[30000..32768].iter().all(|&b| b == 0), "punched tail not zeroed");
+        assert!(
+            d[30000..32768].iter().all(|&b| b == 0),
+            "punched tail not zeroed"
+        );
         std::fs::remove_file(&p).unwrap();
         println!("[OK] M3 fallocate PUNCH_HOLE|KEEP_SIZE unaligned & past-EOF");
     }
@@ -634,8 +790,13 @@ fn main() {
             f.write_all(&vec![0x99u8; 16384]).unwrap();
             f.sync_all().unwrap();
         }
-        let snap_read = std::fs::read("/.granfs/snapshots/m8_snap/var/tmp/granfs_verify/snap_orig.bin").unwrap();
-        assert!(snap_read.iter().all(|&b| b == 0x88), "M8 live CoW leaked into snapshot!");
+        let snap_read =
+            std::fs::read("/.granfs/snapshots/m8_snap/var/tmp/granfs_verify/snap_orig.bin")
+                .unwrap();
+        assert!(
+            snap_read.iter().all(|&b| b == 0x88),
+            "M8 live CoW leaked into snapshot!"
+        );
         println!("[OK] M8 snapshot create + live CoW isolation (persisted for reboot check)");
     }
 
@@ -678,7 +839,9 @@ fn main() {
             free_after_close > free_while_open,
             "H7: expected blocks freed after open-unlinked close (before={free_while_open}, after={free_after_close})"
         );
-        println!("[OK] H7 open-unlinked file I/O + evict_inode reclaim verified ({free_while_open} -> {free_after_close} free blocks)");
+        println!(
+            "[OK] H7 open-unlinked file I/O + evict_inode reclaim verified ({free_while_open} -> {free_after_close} free blocks)"
+        );
     }
 
     // 16. Concurrent multi-threaded O_DIRECT CoW overwrite + CRC32C integrity check
@@ -728,7 +891,12 @@ fn main() {
                                 pos,
                             )
                         };
-                        assert_eq!(nw, BLK as isize, "concurrent hot DIO pwrite failed: {}", std::io::Error::last_os_error());
+                        assert_eq!(
+                            nw,
+                            BLK as isize,
+                            "concurrent hot DIO pwrite failed: {}",
+                            std::io::Error::last_os_error()
+                        );
                     }
                     // Multi-block 16 KiB aligned overwrite across hot boundary
                     let (mbuf, moff) = alloc_aligned(4 * BLK, tag);
@@ -741,7 +909,11 @@ fn main() {
                             mpos,
                         )
                     };
-                    assert_eq!(nw, (4 * BLK) as isize, "concurrent multi-block DIO pwrite failed");
+                    assert_eq!(
+                        nw,
+                        (4 * BLK) as isize,
+                        "concurrent multi-block DIO pwrite failed"
+                    );
                 });
             }
 
@@ -798,7 +970,11 @@ fn main() {
                     rdone as libc::loff_t,
                 )
             };
-            assert!(nr > 0, "concurrent DIO pread failed: {}", std::io::Error::last_os_error());
+            assert!(
+                nr > 0,
+                "concurrent DIO pread failed: {}",
+                std::io::Error::last_os_error()
+            );
             rdone += nr as usize;
         }
         assert_eq!(

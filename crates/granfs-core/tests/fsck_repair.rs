@@ -1,13 +1,13 @@
 use granfs_core::format::{
-    BinWriter, ChecksumMode, CompressionMode, Superblock, BLOCK_SIZE_U64, BLOCK_SIZE_USIZE,
-    ROOT_INO,
+    BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, BinWriter, ChecksumMode, CompressionMode, ROOT_INO,
+    Superblock,
 };
-use granfs_core::wal::{build_frame, WAL_FRAME_HEADER_LEN};
+use granfs_core::wal::{WAL_FRAME_HEADER_LEN, build_frame};
 use granfs_core::{FsckMode, FsckOptions, GranFs, MkfsOptions, MountOptions, SyncMode};
-use granfs_io::{align_up, BlockDevice, WriteSliceOp};
+use granfs_io::{BlockDevice, WriteSliceOp, align_up};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -461,11 +461,7 @@ fn kernel_gkc2_volume_full_repair_and_snapshot_preservation() {
     let data_a = vec![0x5Au8; BLOCK_SIZE_USIZE];
     let crc_a = {
         let c = crc32c::crc32c(&data_a);
-        if c == 0 {
-            1
-        } else {
-            c
-        }
+        if c == 0 { 1 } else { c }
     };
     v.dev.write_all_at(blk_a * BLOCK_SIZE_U64, &data_a).unwrap();
 
@@ -473,11 +469,7 @@ fn kernel_gkc2_volume_full_repair_and_snapshot_preservation() {
     let data_cow = vec![0x6Bu8; BLOCK_SIZE_USIZE];
     let crc_cow = {
         let c = crc32c::crc32c(&data_cow);
-        if c == 0 {
-            1
-        } else {
-            c
-        }
+        if c == 0 { 1 } else { c }
     };
     v.dev
         .write_all_at(blk_cow * BLOCK_SIZE_U64, &data_cow)

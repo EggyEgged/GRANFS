@@ -1,8 +1,8 @@
 use granfs_core::format::{
-    BinWriter, ChecksumMode, CompressionMode, BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, ROOT_INO,
+    BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, BinWriter, ChecksumMode, CompressionMode, ROOT_INO,
 };
 use granfs_core::{FsError, FsckMode, FsckOptions, GranFs, MkfsOptions, MountOptions};
-use granfs_io::{align_up, BlockDevice, WriteSliceOp};
+use granfs_io::{BlockDevice, WriteSliceOp, align_up};
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -7,18 +7,27 @@ use kernel::prelude::*;
 
 pub const GRANFS_MAGIC: [u8; 8] = *b"GRANFS01";
 pub const GRANFS_SUPER_MAGIC: i64 = 0x4752_414E; // "GRAN"
-pub const GRANFS_VERSION: u32 = 2;
+pub const GRANFS_VERSION: u32 = 3;
 pub const BLOCK_SIZE: u32 = 4096;
 pub const BLOCK_SIZE_U64: u64 = 4096;
 pub const BLOCK_SIZE_USIZE: usize = 4096;
+
+pub const GBT3_MAGIC: [u8; 4] = *b"GBT3";
+pub const BTREE_NODE_HEADER_LEN: usize = 64;
+pub const BTREE_CHILD_LEN: usize = 33;
+pub const BTREE_LEAF_SLOT_LEN: usize = 21;
+pub const MAX_BTREE_HEIGHT: u8 = 8;
+pub const MAX_BTREE_ITEM_PAYLOAD: usize =
+    BLOCK_SIZE_USIZE - BTREE_NODE_HEADER_LEN - BTREE_LEAF_SLOT_LEN;
+pub const NODE_TYPE_META: u8 = 1;
+pub const NODE_TYPE_ALLOC: u8 = 2;
+pub const NODE_TYPE_SNAP: u8 = 3;
 
 /// Files <= 3,584 bytes live inline inside `GranfsInode` & WAL — zero block allocation & zero page cache overhead!
 pub const INLINE_MAX_SIZE: usize = 3584;
 
 /// Hard security & DoS-defense limits for untrusted disk images and multi-user root volumes.
 pub const MAX_WAL_BLOCKS: u64 = 262_144; // 1 GiB
-pub const MAX_CHECKPOINT_BLOCKS: u64 = 32_768; // 128 MiB
-pub const MAX_CHECKPOINT_RAW_BYTES: usize = 256 * 1024 * 1024;
 pub const MIN_ENCODED_INODE_BYTES: usize = 90;
 pub const MAX_NAME_LEN: usize = 255;
 pub const MAX_SYMLINK_LEN: usize = 4096;
@@ -108,6 +117,29 @@ pub fn hw_crc32c(data: &[u8]) -> u32 {
     raw ^ !0u32
 }
 
+#[inline]
+pub fn hw_crc32c_node(raw: &[u8; BLOCK_SIZE_USIZE]) -> u32 {
+    let c = unsafe { bindings::granfs_crc32c(!0u32, raw[0..12].as_ptr().cast(), 12) };
+    let c = unsafe {
+        bindings::granfs_crc32c(
+            c,
+            raw[16..BLOCK_SIZE_USIZE].as_ptr().cast(),
+            BLOCK_SIZE_USIZE - 16,
+        )
+    };
+    c ^ !0u32
+}
+
+#[inline]
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timestamp {
     pub sec: i64,
@@ -164,12 +196,26 @@ pub struct Superblock {
     pub uuid: [u8; 16],
     pub label: [u8; 64],
     pub wal_epoch: u64,
+    pub meta_root_block: u64,
+    pub alloc_root_block: u64,
+    pub snap_root_block: u64,
+    pub meta_tree_height: u8,
+    pub alloc_tree_height: u8,
+    pub snap_tree_height: u8,
+    pub node_size_shift: u8,
+    pub active_snap_count: u32,
+    pub live_inode_count: u64,
+    pub free_blocks_hint: u64,
+    pub last_snap_gen: u64,
+    pub next_snap_id: u64,
+    pub orphan_count: u64,
+    pub ag_size_blocks: u64,
 }
 
 impl Superblock {
     pub fn encode(&self, out: &mut [u8; BLOCK_SIZE_USIZE]) -> Result {
         out.fill(0);
-        let mut w = BinWriter::with_capacity(256)?;
+        let mut w = BinWriter::with_capacity(320)?;
         w.write_bytes(&self.magic)?;
         w.write_u32(self.version)?;
         w.write_u32(self.block_size)?;
@@ -194,6 +240,21 @@ impl Superblock {
         w.write_bytes(&self.uuid)?;
         w.write_bytes(&self.label)?;
         w.write_u64(self.wal_epoch)?;
+        w.write_u64(self.meta_root_block)?;
+        w.write_u64(self.alloc_root_block)?;
+        w.write_u64(self.snap_root_block)?;
+        w.write_u8(self.meta_tree_height)?;
+        w.write_u8(self.alloc_tree_height)?;
+        w.write_u8(self.snap_tree_height)?;
+        w.write_u8(self.node_size_shift)?;
+        w.write_u32(self.active_snap_count)?;
+        w.write_u64(self.live_inode_count)?;
+        w.write_u64(self.free_blocks_hint)?;
+        w.write_u64(self.last_snap_gen)?;
+        w.write_u64(self.next_snap_id)?;
+        w.write_u64(self.orphan_count)?;
+        w.write_u64(self.ag_size_blocks)?;
+        w.write_bytes(&[0u8; 16])?;
 
         let body = w.as_slice();
         if body.len() > BLOCK_SIZE_USIZE - 4 {
@@ -243,6 +304,21 @@ impl Superblock {
         let uuid = r.read_fixed::<16>()?;
         let label = r.read_fixed::<64>()?;
         let wal_epoch = r.read_u64()?;
+        let meta_root_block = r.read_u64()?;
+        let alloc_root_block = r.read_u64()?;
+        let snap_root_block = r.read_u64()?;
+        let meta_tree_height = r.read_u8()?;
+        let alloc_tree_height = r.read_u8()?;
+        let snap_tree_height = r.read_u8()?;
+        let node_size_shift = r.read_u8()?;
+        let active_snap_count = r.read_u32()?;
+        let live_inode_count = r.read_u64()?;
+        let free_blocks_hint = r.read_u64()?;
+        let last_snap_gen = r.read_u64()?;
+        let next_snap_id = r.read_u64()?;
+        let orphan_count = r.read_u64()?;
+        let ag_size_blocks = r.read_u64()?;
+        let _reserved = r.read_fixed::<16>()?;
 
         let body_len = r.pos();
         if body_len > BLOCK_SIZE_USIZE - 4 {
@@ -284,26 +360,24 @@ impl Superblock {
             uuid,
             label,
             wal_epoch,
+            meta_root_block,
+            alloc_root_block,
+            snap_root_block,
+            meta_tree_height,
+            alloc_tree_height,
+            snap_tree_height,
+            node_size_shift,
+            active_snap_count,
+            live_inode_count,
+            free_blocks_hint,
+            last_snap_gen,
+            next_snap_id,
+            orphan_count,
+            ag_size_blocks,
         })
     }
 
-    pub fn active_checkpoint_location(&self) -> (u64, u64) {
-        if self.active_checkpoint == 0 {
-            (self.checkpoint_a_block, self.checkpoint_a_bytes)
-        } else {
-            (self.checkpoint_b_block, self.checkpoint_b_bytes)
-        }
-    }
-
-    pub fn inactive_checkpoint_block(&self) -> u64 {
-        if self.active_checkpoint == 0 {
-            self.checkpoint_b_block
-        } else {
-            self.checkpoint_a_block
-        }
-    }
-
-    /// Zero-trust validation against malformed or attacker-crafted disk images.
+    /// Zero-trust validation against malformed or attacker-crafted v3 disk images.
     pub fn validate(&self, bdev_blocks: u64) -> Result {
         if self.magic != GRANFS_MAGIC
             || self.version != GRANFS_VERSION
@@ -314,7 +388,7 @@ impl Superblock {
         if self.total_blocks < 64 || self.total_blocks > bdev_blocks {
             return Err(EINVAL);
         }
-        if self.root_ino != ROOT_INO || self.next_ino <= ROOT_INO || self.active_checkpoint > 1 {
+        if self.root_ino != ROOT_INO || self.next_ino <= ROOT_INO {
             return Err(EINVAL);
         }
         if self.compression_mode > 2 || self.checksum_mode > 1 {
@@ -323,42 +397,56 @@ impl Superblock {
         if self.num_alloc_groups == 0 || self.num_alloc_groups > 64 {
             return Err(EINVAL);
         }
-        if self.wal_block_count < 16 || self.wal_block_count > MAX_WAL_BLOCKS {
+        if self.wal_start_block < 2
+            || self.wal_block_count < 16
+            || self.wal_block_count > MAX_WAL_BLOCKS
+        {
             return Err(EINVAL);
         }
-        if self.checkpoint_max_blocks == 0 || self.checkpoint_max_blocks > MAX_CHECKPOINT_BLOCKS {
-            return Err(EINVAL);
-        }
-        let max_cp_bytes = self
-            .checkpoint_max_blocks
-            .checked_mul(BLOCK_SIZE_U64)
+        let wal_end = self
+            .wal_start_block
+            .checked_add(self.wal_block_count)
             .ok_or(EINVAL)?;
-        if self.checkpoint_a_bytes > max_cp_bytes || self.checkpoint_b_bytes > max_cp_bytes {
+        if self.data_start_block < wal_end || self.data_start_block >= self.total_blocks {
             return Err(EINVAL);
         }
-
-        // Validate [wal, cp_a, cp_b] are >= block 2, non-overlapping, and precede data_start_block.
-        let mut regions = [
-            (self.wal_start_block, self.wal_block_count),
-            (self.checkpoint_a_block, self.checkpoint_max_blocks),
-            (self.checkpoint_b_block, self.checkpoint_max_blocks),
-        ];
-        regions.sort_unstable();
-        let mut next_free = 2u64;
-        for (start, len) in regions {
-            if start < next_free {
-                return Err(EINVAL);
-            }
-            let end = start.checked_add(len).ok_or(EINVAL)?;
-            if end > self.total_blocks {
-                return Err(EINVAL);
-            }
-            next_free = end;
-        }
-        if self.data_start_block < next_free || self.data_start_block >= self.total_blocks {
+        if self.node_size_shift != 12 {
             return Err(EINVAL);
         }
-
+        if self.meta_tree_height == 0
+            || self.meta_tree_height > MAX_BTREE_HEIGHT
+            || self.meta_root_block < self.data_start_block
+            || self.meta_root_block >= self.total_blocks
+        {
+            return Err(EINVAL);
+        }
+        if self.alloc_tree_height == 0
+            || self.alloc_tree_height > MAX_BTREE_HEIGHT
+            || self.alloc_root_block < self.data_start_block
+            || self.alloc_root_block >= self.total_blocks
+            || self.alloc_root_block == self.meta_root_block
+        {
+            return Err(EINVAL);
+        }
+        if self.active_snap_count > MAX_SNAPSHOTS as u32 {
+            return Err(EINVAL);
+        }
+        if self.snap_root_block == 0 {
+            if self.snap_tree_height != 0 || self.active_snap_count != 0 {
+                return Err(EINVAL);
+            }
+        } else if self.snap_tree_height == 0
+            || self.snap_tree_height > MAX_BTREE_HEIGHT
+            || self.snap_root_block < self.data_start_block
+            || self.snap_root_block >= self.total_blocks
+            || self.snap_root_block == self.meta_root_block
+            || self.snap_root_block == self.alloc_root_block
+        {
+            return Err(EINVAL);
+        }
+        if self.ag_size_blocks == 0 {
+            return Err(EINVAL);
+        }
         Ok(())
     }
 }
@@ -376,6 +464,11 @@ impl BinWriter {
     #[inline]
     pub fn write_u8(&mut self, v: u8) -> Result {
         self.buf.push(v, GFP_KERNEL).map_err(|_| ENOMEM)
+    }
+
+    #[inline]
+    pub fn write_u16(&mut self, v: u16) -> Result {
+        self.write_bytes(&v.to_le_bytes())
     }
 
     #[inline]
@@ -463,6 +556,11 @@ impl<'a> BinReader<'a> {
     #[inline]
     pub fn read_u8(&mut self) -> Result<u8> {
         Ok(self.read_bytes(1)?[0])
+    }
+
+    #[inline]
+    pub fn read_u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.read_fixed::<2>()?))
     }
 
     #[inline]

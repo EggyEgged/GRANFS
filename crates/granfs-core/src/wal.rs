@@ -70,7 +70,14 @@ pub fn parse_frame_header(block: &[u8]) -> Option<FrameHeader> {
 
 /// Serialize a complete, block-padded frame into `out` (`out.len()` must be a multiple of 4096 and
 /// at least `WAL_FRAME_HEADER_LEN + payload.len()`).
-fn fill_frame(out: &mut [u8], uuid: &[u8; 16], epoch: u64, prev_seq: u64, batch_seq: u64, payload: &[u8]) {
+fn fill_frame(
+    out: &mut [u8],
+    uuid: &[u8; 16],
+    epoch: u64,
+    prev_seq: u64,
+    batch_seq: u64,
+    payload: &[u8],
+) {
     let frame_blocks = (out.len() / BLOCK_SIZE_USIZE) as u32;
     out[0..4].copy_from_slice(&WAL_FRAME_MAGIC.to_le_bytes());
     out[4..8].copy_from_slice(&frame_blocks.to_le_bytes());
@@ -429,7 +436,6 @@ impl WalRecord {
     }
 }
 
-
 struct WalState {
     pending: Vec<u8>,
     /// Number of records currently in `pending`. Pending records always carry the contiguous
@@ -583,7 +589,10 @@ impl WalManager {
     #[inline]
     pub fn should_checkpoint(&self) -> bool {
         let st = self.state.lock();
-        self.live_span(&st) >= (self.wal_block_count * 60 / 100).max(64).min(self.wal_block_count)
+        self.live_span(&st)
+            >= (self.wal_block_count * 60 / 100)
+                .max(64)
+                .min(self.wal_block_count)
     }
 
     /// Stage a record in memory and return its sequence number. Never fails and never does I/O;
@@ -595,7 +604,8 @@ impl WalManager {
         let mut st = self.state.lock();
         st.next_seq += 1;
         let seq = st.next_seq;
-        st.pending.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        st.pending
+            .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         st.pending.extend_from_slice(bytes);
         st.pending_count += 1;
         seq
@@ -646,7 +656,11 @@ impl WalManager {
             let limit = target.min((self.wal_block_count as usize) * BLOCK_SIZE_USIZE / 16);
             st.pending.len() >= limit && !st.flushing
         };
-        if want { self.flush_batch(false) } else { Ok(()) }
+        if want {
+            self.flush_batch(false)
+        } else {
+            Ok(())
+        }
     }
 
     /// Group-commit flush + fsync up to at least `target_seq`.
@@ -731,8 +745,7 @@ impl WalManager {
                     may_wait_for_capture,
                 )
             } else {
-                let write_res =
-                    self.write_payload(&payload, base_seq, count, may_wait_for_capture);
+                let write_res = self.write_payload(&payload, base_seq, count, may_wait_for_capture);
                 let mut sync_res: FsResult<()> = Ok(());
                 let mut new_sync_failed = None;
                 if write_res.is_ok() && do_sync && self.sync_mode == SyncMode::Strict {
@@ -753,7 +766,10 @@ impl WalManager {
             if let Some(e) = new_sync_failed {
                 st.sync_failed = Some(e);
             }
-            if write_res.is_ok() && sync_res.is_ok() && (do_sync || self.sync_mode == SyncMode::Relaxed) {
+            if write_res.is_ok()
+                && sync_res.is_ok()
+                && (do_sync || self.sync_mode == SyncMode::Relaxed)
+            {
                 st.synced_seq = st.synced_seq.max(st.flushed_seq);
             }
             self.commits_count.fetch_add(1, Ordering::Relaxed);
@@ -885,7 +901,9 @@ impl WalManager {
         };
 
         let mut buf = self.dev.alloc_buf(aligned_len);
-        fill_frame(&mut buf, &self.uuid, self.epoch, prev_seq, batch_seq, payload);
+        fill_frame(
+            &mut buf, &self.uuid, self.epoch, prev_seq, batch_seq, payload,
+        );
 
         let pre_barrier = self.sync_mode == SyncMode::Strict && self.dev.data_dirty();
         let post_sync = do_sync && self.sync_mode == SyncMode::Strict;
@@ -926,7 +944,9 @@ impl WalManager {
         let (start, prev_seq) = self.reserve_frame_slot(frame_blocks, may_wait_for_capture)?;
 
         let mut buf = self.dev.alloc_buf(aligned_len);
-        fill_frame(&mut buf, &self.uuid, self.epoch, prev_seq, batch_seq, payload);
+        fill_frame(
+            &mut buf, &self.uuid, self.epoch, prev_seq, batch_seq, payload,
+        );
         self.dev
             .write_aligned((self.wal_start_block + start) * BLOCK_SIZE_U64, &buf)?;
 

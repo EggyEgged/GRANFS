@@ -51,8 +51,10 @@ impl AllocGroup {
         self.deferred.clear();
         self.free_blocks = self.total_blocks;
         if self.total_blocks > 0 {
-            self.free_by_offset.insert(self.start_block, self.total_blocks);
-            self.free_by_len.insert((self.total_blocks, self.start_block));
+            self.free_by_offset
+                .insert(self.start_block, self.total_blocks);
+            self.free_by_len
+                .insert((self.total_blocks, self.start_block));
         }
     }
 
@@ -564,7 +566,8 @@ impl ExtentAllocator {
                     }
                 }
                 if freed_cnt > 0 {
-                    self.free_blocks_total.fetch_add(freed_cnt, Ordering::Relaxed);
+                    self.free_blocks_total
+                        .fetch_add(freed_cnt, Ordering::Relaxed);
                     self.deferred_blocks.fetch_sub(freed_cnt, Ordering::Release);
                 }
                 let new_gmin = guard

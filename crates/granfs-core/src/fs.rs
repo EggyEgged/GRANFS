@@ -1,6 +1,8 @@
 use crate::allocator::ExtentAllocator;
+use crate::checkpoint::{
+    CheckpointData, encode_checkpoint_payload, load_checkpoint, write_checkpoint,
+};
 use crate::checksum::{block_crc32c, compute_checksum, verify_checksum};
-use crate::checkpoint::{CheckpointData, encode_checkpoint_payload, load_checkpoint, write_checkpoint};
 use crate::compress::{maybe_compress_extent, with_decompressed_extent};
 use crate::error::{FsError, FsResult};
 use crate::format::{
@@ -385,7 +387,7 @@ fn validate_inode_extents(sb: &Superblock, inode: &Inode) -> FsResult<()> {
                 return bad(format!(
                     "extent at block {} (+{}) lies outside the data area",
                     e.phys_block, e.phys_blocks
-                ))
+                ));
             }
         }
         if e.compressed {
@@ -395,7 +397,9 @@ fn validate_inode_extents(sb: &Superblock, inode: &Inode) -> FsResult<()> {
             {
                 return bad("compressed extent sizes are inconsistent".into());
             }
-        } else if e.logical_len as u64 > phys_bytes || e.block_crcs.len() as u64 > e.phys_blocks as u64 {
+        } else if e.logical_len as u64 > phys_bytes
+            || e.block_crcs.len() as u64 > e.phys_blocks as u64
+        {
             return bad("extent sizes are inconsistent".into());
         }
     }
@@ -403,6 +407,20 @@ fn validate_inode_extents(sb: &Superblock, inode: &Inode) -> FsResult<()> {
 }
 
 impl GranFs {
+    /// Format a block device or disk image file with a fresh GRANFS v3 volume.
+    pub fn mkfs_v3(dev: Arc<BlockDevice>, opts: MkfsOptions) -> FsResult<Superblock> {
+        crate::fsck_v3::mkfs_v3_with_blocks(&dev, opts, None)
+    }
+
+    /// Format a block device or disk image file with GRANFS v3, optionally capping blocks.
+    pub fn mkfs_v3_with_blocks(
+        dev: Arc<BlockDevice>,
+        opts: MkfsOptions,
+        max_blocks: Option<u64>,
+    ) -> FsResult<Superblock> {
+        crate::fsck_v3::mkfs_v3_with_blocks(&dev, opts, max_blocks)
+    }
+
     /// Format a block device or disk image file with a fresh GRANFS (Granola Filesystem).
     pub fn mkfs(dev: Arc<BlockDevice>, opts: MkfsOptions) -> FsResult<Superblock> {
         Self::mkfs_with_blocks(dev, opts, None)
@@ -419,14 +437,18 @@ impl GranFs {
         let total_blocks = match max_blocks {
             Some(cap) => {
                 if cap > dev_blocks {
-                    return Err(FsError::InvalidArg("requested max_blocks exceeds device size"));
+                    return Err(FsError::InvalidArg(
+                        "requested max_blocks exceeds device size",
+                    ));
                 }
                 cap
             }
             None => dev_blocks,
         };
         if total_blocks < 1024 {
-            return Err(FsError::InvalidArg("device too small for GRANFS (min 4 MiB)"));
+            return Err(FsError::InvalidArg(
+                "device too small for GRANFS (min 4 MiB)",
+            ));
         }
 
         // Layout:
@@ -486,6 +508,20 @@ impl GranFs {
             uuid,
             label,
             wal_epoch: 1,
+            meta_root_block: 0,
+            alloc_root_block: 0,
+            snap_root_block: 0,
+            meta_tree_height: 0,
+            alloc_tree_height: 0,
+            snap_tree_height: 0,
+            node_size_shift: 0,
+            active_snap_count: 0,
+            live_inode_count: 0,
+            free_blocks_hint: 0,
+            last_snap_gen: 0,
+            next_snap_id: 0,
+            orphan_count: 0,
+            ag_size_blocks: 0,
         };
 
         // Zero WAL ring head & tail blocks so no stale frames remain from previous formats.
@@ -565,7 +601,10 @@ impl GranFs {
         let mut max_ino = cp.next_ino.max(ROOT_INO + 1);
         for inode in cp.inodes {
             if inode.ino == 0 || inode.ino > MAX_REAL_INO {
-                return Err(FsError::Corrupt(format!("inode number {} out of range", inode.ino)));
+                return Err(FsError::Corrupt(format!(
+                    "inode number {} out of range",
+                    inode.ino
+                )));
             }
             max_ino = max_ino.max(inode.ino + 1);
             let shard = Self::shard_idx(inode.ino);
@@ -579,7 +618,10 @@ impl GranFs {
         let mut max_snap_id = 1u64;
         for snap in cp.snapshots {
             if snap.id == 0 || snap.id > MAX_SNAPSHOT_ID || snap_by_id.contains_key(&snap.id) {
-                return Err(FsError::Corrupt(format!("snapshot id {} invalid or duplicated", snap.id)));
+                return Err(FsError::Corrupt(format!(
+                    "snapshot id {} invalid or duplicated",
+                    snap.id
+                )));
             }
             max_snap_id = max_snap_id.max(snap.id + 1);
             let arc = Arc::new(snap);
@@ -668,7 +710,8 @@ impl GranFs {
                 let guard = arc.read();
                 if let InodeKind::Regular(FileContent::Extents(exts)) = &guard.kind {
                     for ext in exts.values() {
-                        allocator.register_existing_extent(ext.phys_block, ext.phys_blocks as u64)?;
+                        allocator
+                            .register_existing_extent(ext.phys_block, ext.phys_blocks as u64)?;
                     }
                 }
             }
@@ -677,7 +720,8 @@ impl GranFs {
             for inode in snap.inodes.values() {
                 if let InodeKind::Regular(FileContent::Extents(exts)) = &inode.kind {
                     for ext in exts.values() {
-                        allocator.register_existing_extent(ext.phys_block, ext.phys_blocks as u64)?;
+                        allocator
+                            .register_existing_extent(ext.phys_block, ext.phys_blocks as u64)?;
                     }
                 }
             }
@@ -722,7 +766,9 @@ impl GranFs {
             write_locks: (0..WRITE_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
             cp_latch: AtomicI32::new(0),
             cp_last_attempt: Mutex::new(None),
-            pins: (0..INODE_SHARDS).map(|_| Mutex::new(FxHashMap::default())).collect(),
+            pins: (0..INODE_SHARDS)
+                .map(|_| Mutex::new(FxHashMap::default()))
+                .collect(),
             dir_parents: RwLock::new(dir_parents),
             rename_mutex: Mutex::new(()),
             unmounted: AtomicBool::new(false),
@@ -734,11 +780,16 @@ impl GranFs {
         // Make the orphan cleanup durable: DeleteInode records are logged and synced, so the
         // reclaimed blocks cannot reappear as allocated (or leak) after another crash.
         if !orphans.is_empty() {
-            let recs: Vec<WalRecord> = orphans.iter().map(|&ino| WalRecord::DeleteInode { ino }).collect();
+            let recs: Vec<WalRecord> = orphans
+                .iter()
+                .map(|&ino| WalRecord::DeleteInode { ino })
+                .collect();
             fs.wal.buffer_batch(&recs);
             let seq = fs.wal.current_seq();
             fs.wal.sync_to(seq)?;
-            fs.stats.orphans_reaped.fetch_add(orphans.len() as u64, Ordering::Relaxed);
+            fs.stats
+                .orphans_reaped
+                .fetch_add(orphans.len() as u64, Ordering::Relaxed);
         }
 
         if opts.reap_orphans {
@@ -794,7 +845,9 @@ impl GranFs {
         for shard in shards {
             for (&ino, arc) in shard.read().iter() {
                 let g = arc.read();
-                let InodeKind::Directory(d) = &g.kind else { continue };
+                let InodeKind::Directory(d) = &g.kind else {
+                    continue;
+                };
                 for (_, child) in d.iter() {
                     if child == ino {
                         continue; // corrupt self-entry; never recorded
@@ -940,7 +993,8 @@ impl GranFs {
                         g.kind = InodeKind::Regular(FileContent::Extents(BTreeMap::new()));
                     }
                     if let InodeKind::Regular(FileContent::Extents(map)) = &mut g.kind {
-                        let _ = Self::splice_extents_in_map(map, range_start, range_end, new_extents);
+                        let _ =
+                            Self::splice_extents_in_map(map, range_start, range_end, new_extents);
                     }
                     g.extent_gen = g.extent_gen.wrapping_add(1);
                     g.size = size;
@@ -957,7 +1011,9 @@ impl GranFs {
                 let s = Self::shard_idx(ino);
                 if let Some(arc) = shards[s].read().get(&ino).cloned() {
                     let mut g = arc.write();
-                    let map = g.xattrs.get_or_insert_with(|| Box::new(FxHashMap::default()));
+                    let map = g
+                        .xattrs
+                        .get_or_insert_with(|| Box::new(FxHashMap::default()));
                     map.insert(name.into_boxed_slice(), value.into_boxed_slice());
                     g.ctime = ctime;
                 }
@@ -1024,8 +1080,9 @@ impl GranFs {
                                 && logical_offset >= ext.logical_offset
                                 && logical_offset < ext.logical_offset + ext.logical_len as u64
                             {
-                                let start_blk =
-                                    ((logical_offset - ext.logical_offset) / BLOCK_SIZE_U64) as usize;
+                                let start_blk = ((logical_offset - ext.logical_offset)
+                                    / BLOCK_SIZE_U64)
+                                    as usize;
                                 for (i, &c) in crcs.iter().enumerate() {
                                     if let Some(slot) = ext.block_crcs.get_mut(start_blk + i) {
                                         *slot = c;
@@ -1137,7 +1194,13 @@ impl GranFs {
         self.wal.set_checkpoint_phase(CKPT_PERSISTING);
         let res = {
             let mut sb_guard = self.sb.lock();
-            write_checkpoint(&self.dev, &mut sb_guard, &cp_data, wal_seq, self.wal.epoch())
+            write_checkpoint(
+                &self.dev,
+                &mut sb_guard,
+                &cp_data,
+                wal_seq,
+                self.wal.epoch(),
+            )
         };
         self.wal.set_checkpoint_phase(CKPT_NONE);
         match res {
@@ -1166,7 +1229,9 @@ impl GranFs {
         if errno == libc::ENOSPC {
             FsError::NoSpace
         } else {
-            FsError::Io(granfs_io::IoError::Os(std::io::Error::from_raw_os_error(errno)))
+            FsError::Io(granfs_io::IoError::Os(std::io::Error::from_raw_os_error(
+                errno,
+            )))
         }
     }
 
@@ -1199,7 +1264,8 @@ impl GranFs {
     /// Per-inode serialization of extent-mutating operations.
     #[inline]
     fn write_lock(&self, ino: u64) -> parking_lot::MutexGuard<'_, ()> {
-        self.write_locks[(ino.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize % WRITE_LOCK_STRIPES]
+        self.write_locks
+            [(ino.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize % WRITE_LOCK_STRIPES]
             .lock()
     }
 
@@ -1594,7 +1660,11 @@ impl GranFs {
     }
 
     /// Widen `[start, end)` so that it never cuts through an LZ4-compressed extent.
-    fn widen_for_compressed(map: &BTreeMap<u64, Extent>, mut start: u64, mut end: u64) -> (u64, u64) {
+    fn widen_for_compressed(
+        map: &BTreeMap<u64, Extent>,
+        mut start: u64,
+        mut end: u64,
+    ) -> (u64, u64) {
         if let Some(e) = Self::find_extent_covering(map, start) {
             if e.compressed && e.logical_offset < start {
                 start = e.logical_offset;
@@ -1719,7 +1789,8 @@ impl GranFs {
                             }
                         }
                         // Never cut through an LZ4 extent: keep what survives of it.
-                        let (wide_start, _) = Self::widen_for_compressed(map, replace_from, u64::MAX);
+                        let (wide_start, _) =
+                            Self::widen_for_compressed(map, replace_from, u64::MAX);
                         if wide_start < replace_from {
                             self.reemit_surviving(
                                 ino,
@@ -1739,8 +1810,12 @@ impl GranFs {
                         }
                     };
 
-                    let freed =
-                        Self::splice_extents_in_map(map, range_start, range_end, replacement.clone());
+                    let freed = Self::splice_extents_in_map(
+                        map,
+                        range_start,
+                        range_end,
+                        replacement.clone(),
+                    );
                     to_free.extend(freed);
                     wal_recs.push(WalRecord::ReplaceExtents {
                         ino,
@@ -1796,15 +1871,18 @@ impl GranFs {
             pg.ctime = now;
         }
 
-        self.log(&[
-            WalRecord::CreateInode { inode },
-            WalRecord::DirInsert {
-                dir_ino: parent,
-                name: name.to_vec(),
-                child_ino: ino,
-                dir_mtime: now,
-            },
-        ], Vec::new())?;
+        self.log(
+            &[
+                WalRecord::CreateInode { inode },
+                WalRecord::DirInsert {
+                    dir_ino: parent,
+                    name: name.to_vec(),
+                    child_ino: ino,
+                    dir_mtime: now,
+                },
+            ],
+            Vec::new(),
+        )?;
         self.finish_mutation(q)?;
         Ok(attr)
     }
@@ -1848,15 +1926,18 @@ impl GranFs {
             pg.ctime = now;
         }
 
-        self.log(&[
-            WalRecord::CreateInode { inode },
-            WalRecord::DirInsert {
-                dir_ino: parent,
-                name: name.to_vec(),
-                child_ino: ino,
-                dir_mtime: now,
-            },
-        ], Vec::new())?;
+        self.log(
+            &[
+                WalRecord::CreateInode { inode },
+                WalRecord::DirInsert {
+                    dir_ino: parent,
+                    name: name.to_vec(),
+                    child_ino: ino,
+                    dir_mtime: now,
+                },
+            ],
+            Vec::new(),
+        )?;
         self.finish_mutation(q)?;
         Ok(attr)
     }
@@ -1921,16 +2002,19 @@ impl GranFs {
             }
         };
 
-        self.log(&[
-            WalRecord::CreateInode { inode },
-            WalRecord::DirInsert {
-                dir_ino: parent,
-                name: name.to_vec(),
-                child_ino: ino,
-                dir_mtime: now,
-            },
-            parent_attr_rec,
-        ], Vec::new())?;
+        self.log(
+            &[
+                WalRecord::CreateInode { inode },
+                WalRecord::DirInsert {
+                    dir_ino: parent,
+                    name: name.to_vec(),
+                    child_ino: ino,
+                    dir_mtime: now,
+                },
+                parent_attr_rec,
+            ],
+            Vec::new(),
+        )?;
         self.finish_mutation(q)?;
         Ok(attr)
     }
@@ -1970,15 +2054,18 @@ impl GranFs {
             pg.ctime = now;
         }
 
-        self.log(&[
-            WalRecord::CreateInode { inode },
-            WalRecord::DirInsert {
-                dir_ino: parent,
-                name: name.to_vec(),
-                child_ino: ino,
-                dir_mtime: now,
-            },
-        ], Vec::new())?;
+        self.log(
+            &[
+                WalRecord::CreateInode { inode },
+                WalRecord::DirInsert {
+                    dir_ino: parent,
+                    name: name.to_vec(),
+                    child_ino: ino,
+                    dir_mtime: now,
+                },
+            ],
+            Vec::new(),
+        )?;
         self.finish_mutation(q)?;
         Ok(attr)
     }
@@ -2452,7 +2539,9 @@ impl GranFs {
             return Err(FsError::InvalidArg("unsupported rename2 flag"));
         }
         if (flags & RENAME_NOREPLACE) != 0 && (flags & RENAME_EXCHANGE) != 0 {
-            return Err(FsError::InvalidArg("RENAME_NOREPLACE and RENAME_EXCHANGE are mutually exclusive"));
+            return Err(FsError::InvalidArg(
+                "RENAME_NOREPLACE and RENAME_EXCHANGE are mutually exclusive",
+            ));
         }
         if parent == newparent && name == newname {
             return Ok(());
@@ -2594,10 +2683,21 @@ impl GranFs {
                         g[iq].nlink = g[iq].nlink.saturating_sub(1);
                         g[did].nlink = 0;
                         g[did].ctime = now;
-                        self.settle_unlinked_locked(&mut g[did], &mut wal_recs, &mut to_free, &mut reclaimed);
+                        self.settle_unlinked_locked(
+                            &mut g[did],
+                            &mut wal_recs,
+                            &mut to_free,
+                            &mut reclaimed,
+                        );
                         self.dir_parents.write().remove(&dst);
                     } else {
-                        self.drop_link_locked(&mut g[did], now, &mut wal_recs, &mut to_free, &mut reclaimed);
+                        self.drop_link_locked(
+                            &mut g[did],
+                            now,
+                            &mut wal_recs,
+                            &mut to_free,
+                            &mut reclaimed,
+                        );
                     }
                 }
                 if let InodeKind::Directory(d) = &mut g[ip].kind {
@@ -2916,7 +3016,8 @@ impl GranFs {
                     let start_blk = (seg.ov_start - seg.logical_offset) as usize / BLOCK_SIZE_USIZE;
                     let num_blks = dst_len / BLOCK_SIZE_USIZE;
                     let seg_dst = &dst[dst_off..dst_off + dst_len];
-                    let crc_slice = &crcs[seg.crc_off as usize..(seg.crc_off + seg.crc_len) as usize];
+                    let crc_slice =
+                        &crcs[seg.crc_off as usize..(seg.crc_off + seg.crc_len) as usize];
                     for (b, &expected_crc) in crc_slice.iter().enumerate().take(num_blks) {
                         let slice = &seg_dst[b * BLOCK_SIZE_USIZE..(b + 1) * BLOCK_SIZE_USIZE];
                         let actual = block_crc32c(slice);
@@ -2933,7 +3034,9 @@ impl GranFs {
 
             // Fast batch path 2: all segments are compressed extents -> batch-read raw blocks in one syscall.
             let all_compressed = segs.iter().all(|seg| {
-                if !seg.compressed || seg.ov_start >= seg.ov_end || seg.ov_start < seg.logical_offset
+                if !seg.compressed
+                    || seg.ov_start >= seg.ov_end
+                    || seg.ov_start < seg.logical_offset
                 {
                     return false;
                 }
@@ -2949,7 +3052,9 @@ impl GranFs {
                 for seg in segs {
                     let bytes = (seg.phys_blocks as usize)
                         .checked_mul(BLOCK_SIZE_USIZE)
-                        .ok_or_else(|| FsError::Corrupt("compressed extent size overflow".into()))?;
+                        .ok_or_else(|| {
+                            FsError::Corrupt("compressed extent size overflow".into())
+                        })?;
                     let buf = self.dev.pool().try_acquire(bytes).ok_or_else(|| {
                         FsError::Io(granfs_io::IoError::Os(std::io::Error::from_raw_os_error(
                             libc::ENOMEM,
@@ -3175,7 +3280,13 @@ impl GranFs {
                         }
                         match &g.kind {
                             InodeKind::Regular(FileContent::Extents(map)) => {
-                                Self::build_read_plan(map, g.extent_gen, offset, req_end, &mut fresh);
+                                Self::build_read_plan(
+                                    map,
+                                    g.extent_gen,
+                                    offset,
+                                    req_end,
+                                    &mut fresh,
+                                );
                             }
                             _ => return Err(e),
                         }
@@ -3262,18 +3373,19 @@ impl GranFs {
             crc_off: 0,
             crc_len: 0,
         };
-        let crc_slice = if !ext.compressed && !ext.block_crcs.is_empty() && logical_pos >= ext.logical_offset {
-            let rel = (logical_pos - ext.logical_offset) as usize;
-            let start_blk = rel / BLOCK_SIZE_USIZE;
-            let end_blk = (rel + dst.len()).div_ceil(BLOCK_SIZE_USIZE);
-            if start_blk < ext.block_crcs.len() {
-                &ext.block_crcs[start_blk..end_blk.min(ext.block_crcs.len())]
+        let crc_slice =
+            if !ext.compressed && !ext.block_crcs.is_empty() && logical_pos >= ext.logical_offset {
+                let rel = (logical_pos - ext.logical_offset) as usize;
+                let start_blk = rel / BLOCK_SIZE_USIZE;
+                let end_blk = (rel + dst.len()).div_ceil(BLOCK_SIZE_USIZE);
+                if start_blk < ext.block_crcs.len() {
+                    &ext.block_crcs[start_blk..end_blk.min(ext.block_crcs.len())]
+                } else {
+                    &[]
+                }
             } else {
                 &[]
-            }
-        } else {
-            &[]
-        };
+            };
         self.read_segment_slice(&seg, crc_slice, logical_pos, dst)
     }
 
@@ -3288,7 +3400,12 @@ impl GranFs {
     ) -> FsResult<()> {
         // Extents are validated at mount and built by this code, but a read must never trust
         // them blindly: all slicing below is checked against the extent's own geometry.
-        let corrupt = |m: &str| Err(FsError::Corrupt(format!("extent at block {}: {m}", seg.phys_block)));
+        let corrupt = |m: &str| {
+            Err(FsError::Corrupt(format!(
+                "extent at block {}: {m}",
+                seg.phys_block
+            )))
+        };
         let phys_bytes = seg.phys_blocks as usize * BLOCK_SIZE_USIZE;
         if logical_pos < seg.logical_offset
             || (logical_pos - seg.logical_offset) as usize + dst.len() > seg.logical_len as usize
@@ -3583,7 +3700,12 @@ impl GranFs {
     /// releases them again, so a failed write (ENOSPC, EIO) neither leaks blocks nor alters the
     /// file. Data is never overwritten in place: every overwrite is copy-on-write, so a crash or a
     /// concurrent reader only ever sees the complete old or the complete new version of a block.
-    fn write_locked(&self, ino: u64, offset: u64, data: &[u8]) -> FsResult<(usize, Vec<(u64, u64)>, u64)> {
+    fn write_locked(
+        &self,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> FsResult<(usize, Vec<(u64, u64)>, u64)> {
         let arc = self.get_inode(ino)?;
         let write_end = offset
             .checked_add(data.len() as u64)
@@ -3664,7 +3786,9 @@ impl GranFs {
                             pres.push(ext.clone());
                         }
                         for (_, ext) in map.range((aligned_start + 1)..aligned_end) {
-                            if ext.logical_offset < offset || ext.logical_offset + ext.logical_len as u64 > write_end {
+                            if ext.logical_offset < offset
+                                || ext.logical_offset + ext.logical_len as u64 > write_end
+                            {
                                 pres.push(ext.clone());
                             }
                         }
@@ -3964,10 +4088,7 @@ impl GranFs {
             abuf[..compressed.len()].copy_from_slice(&compressed);
             abuf.zero_tail(compressed.len(), phys_aligned_len);
 
-            if let Err(e) = self
-                .dev
-                .write_aligned(phys_block * BLOCK_SIZE_U64, &abuf)
-            {
+            if let Err(e) = self.dev.write_aligned(phys_block * BLOCK_SIZE_U64, &abuf) {
                 let _ = self.allocator.dec_ref(phys_block, phys_blocks as u64);
                 return Err(e.into());
             }
@@ -4023,10 +4144,7 @@ impl GranFs {
                 block_crcs.push(block_crc32c(blk));
             }
 
-            if let Err(e) = self
-                .dev
-                .write_aligned(phys_block * BLOCK_SIZE_U64, &abuf)
-            {
+            if let Err(e) = self.dev.write_aligned(phys_block * BLOCK_SIZE_U64, &abuf) {
                 let _ = self.allocator.dec_ref(phys_block, phys_blocks as u64);
                 return Err(e.into());
             }
@@ -4094,7 +4212,9 @@ impl GranFs {
 
         let keys_len = overflow_keys.as_ref().map_or(stack_len, Vec::len);
         for idx in 0..keys_len {
-            let k = overflow_keys.as_ref().map_or_else(|| stack_keys[idx], |v| v[idx]);
+            let k = overflow_keys
+                .as_ref()
+                .map_or_else(|| stack_keys[idx], |v| v[idx]);
             let Some(ext) = map.remove(&k) else {
                 continue;
             };
@@ -4152,7 +4272,8 @@ impl GranFs {
                 if ov_end > ov_start {
                     let skip_blks = (ov_start - ext_start) / BLOCK_SIZE_U64;
                     let ov_blks = (ov_end - ov_start).div_ceil(BLOCK_SIZE_U64);
-                    let clamped_blks = ov_blks.min((ext.phys_blocks as u64).saturating_sub(skip_blks));
+                    let clamped_blks =
+                        ov_blks.min((ext.phys_blocks as u64).saturating_sub(skip_blks));
                     if clamped_blks > 0 {
                         to_free.push((ext.phys_block + skip_blks, clamped_blks));
                     }
@@ -4282,8 +4403,8 @@ impl GranFs {
                         stored_len: (blks * BLOCK_SIZE_USIZE) as u32,
                         compressed: false,
                         extent_checksum: 0,
-                        block_crcs: ext.block_crcs
-                            [skip.min(ext.block_crcs.len())..(skip + blks).min(ext.block_crcs.len())]
+                        block_crcs: ext.block_crcs[skip.min(ext.block_crcs.len())
+                            ..(skip + blks).min(ext.block_crcs.len())]
                             .to_vec(),
                     });
                 } else {
@@ -4292,16 +4413,17 @@ impl GranFs {
                 }
             }
             for ext in &cloned {
-                self.allocator.inc_ref(ext.phys_block, ext.phys_blocks as u64)?;
+                self.allocator
+                    .inc_ref(ext.phys_block, ext.phys_blocks as u64)?;
             }
             (rl, cloned)
         };
         let drop_clone_refs = |cloned: &[Extent]| {
             let seq = self.wal.current_seq();
             for ext in cloned {
-                let _ = self
-                    .allocator
-                    .dec_ref_deferred(ext.phys_block, ext.phys_blocks as u64, seq);
+                let _ =
+                    self.allocator
+                        .dec_ref_deferred(ext.phys_block, ext.phys_blocks as u64, seq);
             }
         };
 
@@ -4309,7 +4431,11 @@ impl GranFs {
         let dst_end = off_out + rl;
         let mut dg = dst_arc.write();
         if dg.reclaimed || !dg.is_reg() {
-            let err = if dg.reclaimed { FsError::NotFound } else { FsError::IsDir };
+            let err = if dg.reclaimed {
+                FsError::NotFound
+            } else {
+                FsError::IsDir
+            };
             drop(dg);
             drop_clone_refs(&cloned);
             return Err(err);
@@ -4395,7 +4521,9 @@ impl GranFs {
 
         if punch_hole || zero_range {
             let arc = self.get_inode(ino)?;
-            let end = offset.checked_add(length).ok_or(FsError::InvalidArg("overflow"))?;
+            let end = offset
+                .checked_add(length)
+                .ok_or(FsError::InvalidArg("overflow"))?;
             let q = self.begin_mutation()?;
             {
                 let _wl = self.write_lock(ino);
@@ -4414,7 +4542,9 @@ impl GranFs {
         // Standard preallocate (mode == 0 or FALLOC_FL_KEEP_SIZE): extend logical size if needed.
         if !keep_size {
             let arc = self.get_inode(ino)?;
-            let end = offset.checked_add(length).ok_or(FsError::InvalidArg("overflow"))?;
+            let end = offset
+                .checked_add(length)
+                .ok_or(FsError::InvalidArg("overflow"))?;
             let current_size = arc.read().size;
             if end > current_size {
                 self.setattr(
@@ -4495,9 +4625,13 @@ impl GranFs {
                         // Never cut through an LZ4 extent: keep what survives of it.
                         let wide = Self::widen_for_compressed(map, mid_start, mid_end);
                         if wide != (mid_start, mid_end) {
-                            if let Err(e) =
-                                self.reemit_surviving(ino, map, (mid_start, mid_end), wide, &mut fresh)
-                            {
+                            if let Err(e) = self.reemit_surviving(
+                                ino,
+                                map,
+                                (mid_start, mid_end),
+                                wide,
+                                &mut fresh,
+                            ) {
                                 self.discard_extents(&fresh);
                                 return Err(e);
                             }
@@ -4525,7 +4659,8 @@ impl GranFs {
                     let g = arc.read();
                     match &g.kind {
                         InodeKind::Regular(FileContent::Extents(map)) => {
-                            Self::find_extent_covering(map, align_down(off, BLOCK_SIZE_U64)).is_some()
+                            Self::find_extent_covering(map, align_down(off, BLOCK_SIZE_U64))
+                                .is_some()
                         }
                         _ => true,
                     }
@@ -4639,7 +4774,9 @@ impl GranFs {
         let now = Timestamp::now();
         {
             let mut g = arc.write();
-            let map = g.xattrs.get_or_insert_with(|| Box::new(FxHashMap::default()));
+            let map = g
+                .xattrs
+                .get_or_insert_with(|| Box::new(FxHashMap::default()));
             let exists = map.contains_key(name);
             if (flags & libc::XATTR_CREATE as u32) != 0 && exists {
                 return Err(FsError::AlreadyExists);
@@ -4769,8 +4906,8 @@ impl GranFs {
                     continue;
                 }
                 let overlaps = l.start <= req.end && req.start <= l.end;
-                let conflicts = overlaps
-                    && (l.typ == libc::F_WRLCK as u32 || req.typ == libc::F_WRLCK as u32);
+                let conflicts =
+                    overlaps && (l.typ == libc::F_WRLCK as u32 || req.typ == libc::F_WRLCK as u32);
                 if conflicts {
                     return *l;
                 }
@@ -4933,13 +5070,15 @@ impl GranFs {
         for inode in snap.inodes.values() {
             if let InodeKind::Regular(FileContent::Extents(exts)) = &inode.kind {
                 for ext in exts.values() {
-                    self.allocator.check_range(ext.phys_block, ext.phys_blocks as u64)?;
+                    self.allocator
+                        .check_range(ext.phys_block, ext.phys_blocks as u64)?;
                 }
             }
         }
 
         // Swap the live inode table out (kept intact for rollback) and install the snapshot's.
-        let mut old_inodes: Vec<FxHashMap<u64, Arc<RwLock<Inode>>>> = Vec::with_capacity(INODE_SHARDS);
+        let mut old_inodes: Vec<FxHashMap<u64, Arc<RwLock<Inode>>>> =
+            Vec::with_capacity(INODE_SHARDS);
         let mut old_extents = Vec::new();
         for shard in &self.shards {
             let mut map = shard.write();
@@ -5021,6 +5160,9 @@ impl GranFs {
 
     pub fn fsck_with_options(dev: Arc<BlockDevice>, opts: FsckOptions) -> FsResult<FsckReport> {
         let sb_pair = inspect_superblock_pair(&dev)?;
+        if sb_pair.sb.version >= crate::format::GRANFS_VERSION_V3 {
+            return crate::fsck_v3::fsck_v3_volume(&dev, sb_pair, opts);
+        }
         if crate::kernel_fsck::is_kernel_volume(&dev, &sb_pair.sb)? {
             return crate::kernel_fsck::fsck_kernel_volume_with_options(&dev, sb_pair, opts);
         }
@@ -5438,7 +5580,8 @@ impl GranFs {
                         g.kind = InodeKind::Regular(FileContent::Extents(BTreeMap::new()));
                     }
                     if let InodeKind::Regular(FileContent::Extents(map)) = &mut g.kind {
-                        let _ = Self::splice_extents_in_map(map, range_start, range_end, new_extents);
+                        let _ =
+                            Self::splice_extents_in_map(map, range_start, range_end, new_extents);
                     }
                     g.size = size;
                     g.mtime = mtime;
@@ -5452,7 +5595,9 @@ impl GranFs {
                 ctime,
             } => {
                 if let Some(g) = inodes.get_mut(&ino) {
-                    let map = g.xattrs.get_or_insert_with(|| Box::new(FxHashMap::default()));
+                    let map = g
+                        .xattrs
+                        .get_or_insert_with(|| Box::new(FxHashMap::default()));
                     map.insert(name.into_boxed_slice(), value.into_boxed_slice());
                     g.ctime = ctime;
                 }
@@ -5512,8 +5657,9 @@ impl GranFs {
                                 && logical_offset >= ext.logical_offset
                                 && logical_offset < ext.logical_offset + ext.logical_len as u64
                             {
-                                let start_blk =
-                                    ((logical_offset - ext.logical_offset) / BLOCK_SIZE_U64) as usize;
+                                let start_blk = ((logical_offset - ext.logical_offset)
+                                    / BLOCK_SIZE_U64)
+                                    as usize;
                                 for (i, &c) in crcs.iter().enumerate() {
                                     if let Some(slot) = ext.block_crcs.get_mut(start_blk + i) {
                                         *slot = c;
@@ -5539,8 +5685,14 @@ impl GranFs {
     /// Copies the active checkpoint to the inactive ping-pong slot at `generation + 1` with
     /// updated header generation & recomputed CRC32C, `fdatasync`s it, and then atomically
     /// writes primary & mirror superblocks while preserving `wal_head_seq` & `wal_epoch`.
-    pub fn resize_offline(dev: Arc<BlockDevice>, target_blocks: Option<u64>) -> FsResult<Superblock> {
+    pub fn resize_offline(
+        dev: Arc<BlockDevice>,
+        target_blocks: Option<u64>,
+    ) -> FsResult<Superblock> {
         let sb_pair = inspect_superblock_pair(&dev)?;
+        if sb_pair.sb.version >= crate::format::GRANFS_VERSION_V3 {
+            return crate::fsck_v3::resize_offline_v3(&dev, sb_pair, target_blocks);
+        }
         let sb = sb_pair.sb;
         if sb.version < GRANFS_VERSION {
             return Err(FsError::InvalidArg(
@@ -5835,10 +5987,14 @@ fn check_userspace_cow_collisions(
                                 "phys_block {pblk} compressed/uncompressed collision between inode {o_ino} and {ino}"
                             ));
                             if apply_fixes {
-                                if let Some(o_ext) = inodes.get(&o_ino).and_then(|n| match &n.kind {
-                                    InodeKind::Regular(FileContent::Extents(m)) => m.get(&o_loff),
-                                    _ => None,
-                                }) {
+                                if let Some(o_ext) =
+                                    inodes.get(&o_ino).and_then(|n| match &n.kind {
+                                        InodeKind::Regular(FileContent::Extents(m)) => {
+                                            m.get(&o_loff)
+                                        }
+                                        _ => None,
+                                    })
+                                {
                                     let o_ok =
                                         scrub_userspace_extent(dev, checksum_mode, o_ext).is_ok();
                                     let c_ok =
@@ -5927,7 +6083,9 @@ fn scrub_userspace_extent(
             || ext.stored_len as usize > phys_bytes
             || ext.logical_len as usize > MAX_RAW_EXTENT
         {
-            return Err(FsError::Corrupt("compressed extent sizes inconsistent".into()));
+            return Err(FsError::Corrupt(
+                "compressed extent sizes inconsistent".into(),
+            ));
         }
         let stored = &raw_buf[..ext.stored_len as usize];
         if !verify_checksum(checksum_mode, stored, ext.extent_checksum) {
@@ -5938,7 +6096,12 @@ fn scrub_userspace_extent(
         }
         with_decompressed_extent(stored, ext.logical_len as usize, |_| Ok(()))?;
     } else {
-        for (b, &expected_crc) in ext.block_crcs.iter().enumerate().take(ext.phys_blocks as usize) {
+        for (b, &expected_crc) in ext
+            .block_crcs
+            .iter()
+            .enumerate()
+            .take(ext.phys_blocks as usize)
+        {
             let slice = &raw_buf[b * BLOCK_SIZE_USIZE..(b + 1) * BLOCK_SIZE_USIZE];
             let actual = block_crc32c(slice);
             if actual != expected_crc {

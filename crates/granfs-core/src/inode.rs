@@ -250,7 +250,14 @@ pub struct Inode {
 }
 
 impl Inode {
-    pub fn new_dir(ino: u64, parent_ino: u64, mode: u32, uid: u32, gid: u32, generation: u64) -> Self {
+    pub fn new_dir(
+        ino: u64,
+        parent_ino: u64,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        generation: u64,
+    ) -> Self {
         let now = Timestamp::now();
         let _ = parent_ino;
         Self {
@@ -318,7 +325,14 @@ impl Inode {
         }
     }
 
-    pub fn new_special(ino: u64, mode: u32, rdev: u32, uid: u32, gid: u32, generation: u64) -> Self {
+    pub fn new_special(
+        ino: u64,
+        mode: u32,
+        rdev: u32,
+        uid: u32,
+        gid: u32,
+        generation: u64,
+    ) -> Self {
         let now = Timestamp::now();
         Self {
             ino,
@@ -361,12 +375,10 @@ impl Inode {
                     v.len().div_ceil(512) as u64
                 }
             }
-            InodeKind::Regular(FileContent::Extents(_)) => {
-                match &self.kind {
-                    InodeKind::Regular(fc) => fc.physical_blocks() * 8,
-                    _ => 0,
-                }
-            }
+            InodeKind::Regular(FileContent::Extents(_)) => match &self.kind {
+                InodeKind::Regular(fc) => fc.physical_blocks() * 8,
+                _ => 0,
+            },
             _ => 0,
         }
     }

@@ -193,11 +193,7 @@ fn two_cstrs(buf: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// Negotiate `FUSE_INIT` capabilities with the Linux 6.18 kernel.
-pub fn handle_init(
-    in_arg: &[u8],
-    allow_uring: bool,
-    reply: &mut ReplyBuf<'_>,
-) -> NegotiatedCaps {
+pub fn handle_init(in_arg: &[u8], allow_uring: bool, reply: &mut ReplyBuf<'_>) -> NegotiatedCaps {
     let init_in = read_struct::<FuseInitIn>(in_arg).unwrap_or_default();
     let kernel_caps: u64 = (init_in.flags as u64) | ((init_in.flags2 as u64) << 32);
     // NOTE (Linux 6.18.65 FUSE DIO interaction):
@@ -286,11 +282,7 @@ pub fn dispatch_request(
     // Helper: get pure name payload for ops without a fixed struct (LOOKUP, UNLINK, RMDIR, SYMLINK, REMOVEXATTR).
     let name_buf = || -> &[u8] {
         if split_mode {
-            if !payload.is_empty() {
-                payload
-            } else {
-                op_in
-            }
+            if !payload.is_empty() { payload } else { op_in }
         } else {
             op_in
         }
@@ -681,16 +673,13 @@ pub fn dispatch_request(
                     let mut pos = 0usize;
                     for ent in entries {
                         if plus {
-                            let rec_sz =
-                                dirent_align(std::mem::size_of::<FuseDirentPlus>() + ent.name.len());
+                            let rec_sz = dirent_align(
+                                std::mem::size_of::<FuseDirentPlus>() + ent.name.len(),
+                            );
                             if pos + rec_sz > max_bytes {
                                 break;
                             }
-                            let entry_out = ent
-                                .attr
-                                .as_ref()
-                                .map(to_entry_out)
-                                .unwrap_or_default();
+                            let entry_out = ent.attr.as_ref().map(to_entry_out).unwrap_or_default();
                             if ent.attr.is_some() {
                                 // Every entry the kernel instantiates from READDIRPLUS counts as a lookup.
                                 fs.pin_lookup(ent.ino, 1);

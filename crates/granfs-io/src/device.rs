@@ -232,7 +232,10 @@ impl BlockDevice {
         if len == 0 {
             return Ok(());
         }
-        if offset.checked_add(len as u64).is_none_or(|end| end > self.size) {
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.size)
+        {
             return Err(IoError::OutOfBounds {
                 offset,
                 len,
@@ -272,7 +275,10 @@ impl BlockDevice {
         if len == 0 {
             return Ok(());
         }
-        if offset.checked_add(len as u64).is_none_or(|end| end > self.size) {
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.size)
+        {
             return Err(IoError::OutOfBounds {
                 offset,
                 len,
@@ -306,14 +312,18 @@ impl BlockDevice {
         if len == 0 {
             return Ok(());
         }
-        if offset.checked_add(len as u64).is_none_or(|end| end > self.size) {
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.size)
+        {
             return Err(IoError::OutOfBounds {
                 offset,
                 len,
                 size: self.size,
             });
         }
-        if self.direct_io && ((offset as usize) & (ALIGNMENT - 1) != 0 || len & (ALIGNMENT - 1) != 0)
+        if self.direct_io
+            && ((offset as usize) & (ALIGNMENT - 1) != 0 || len & (ALIGNMENT - 1) != 0)
         {
             return Err(IoError::Unaligned { offset, len });
         }
@@ -345,14 +355,18 @@ impl BlockDevice {
         if len == 0 {
             return Ok(());
         }
-        if offset.checked_add(len as u64).is_none_or(|end| end > self.size) {
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.size)
+        {
             return Err(IoError::OutOfBounds {
                 offset,
                 len,
                 size: self.size,
             });
         }
-        if self.direct_io && ((offset as usize) & (ALIGNMENT - 1) != 0 || len & (ALIGNMENT - 1) != 0)
+        if self.direct_io
+            && ((offset as usize) & (ALIGNMENT - 1) != 0 || len & (ALIGNMENT - 1) != 0)
         {
             return Err(IoError::Unaligned { offset, len });
         }
@@ -609,7 +623,10 @@ impl BlockDevice {
             match uring_res {
                 Ok(()) => {
                     let unsupported_fsync = pre_idx.is_some_and(|i| {
-                        matches!(-results[i], libc::ENOSYS | libc::EPERM | libc::EINVAL | libc::EOPNOTSUPP)
+                        matches!(
+                            -results[i],
+                            libc::ENOSYS | libc::EPERM | libc::EINVAL | libc::EOPNOTSUPP
+                        )
                     }) || post_idx.is_some_and(|i| {
                         results[write_idx] >= 0
                             && matches!(
@@ -880,7 +897,10 @@ impl BlockDevice {
         let offset = self.block_offset(start_block, data.len())?;
         let aligned_len = align_up(data.len(), ALIGNMENT);
         self.check_extent(offset, aligned_len)?;
-        let mut buf = self.pool.try_acquire(aligned_len).ok_or_else(Self::enomem)?;
+        let mut buf = self
+            .pool
+            .try_acquire(aligned_len)
+            .ok_or_else(Self::enomem)?;
         buf[..data.len()].copy_from_slice(data);
         if aligned_len > data.len() {
             buf.zero_tail(data.len(), aligned_len);
@@ -894,13 +914,14 @@ impl BlockDevice {
     /// any buffer is allocated, so a corrupt on-disk block number or count can neither wrap
     /// around to a different offset nor trigger a huge allocation.
     pub fn read_blocks(&self, start_block: u64, num_blocks: usize) -> IoResult<AlignedBuf> {
-        let byte_len = num_blocks
-            .checked_mul(self.block_size as usize)
-            .ok_or(IoError::OutOfBounds {
-                offset: start_block,
-                len: usize::MAX,
-                size: self.size,
-            })?;
+        let byte_len =
+            num_blocks
+                .checked_mul(self.block_size as usize)
+                .ok_or(IoError::OutOfBounds {
+                    offset: start_block,
+                    len: usize::MAX,
+                    size: self.size,
+                })?;
         let offset = self.block_offset(start_block, byte_len)?;
         self.check_extent(offset, byte_len)?;
         let mut buf = self.pool.try_acquire(byte_len).ok_or_else(Self::enomem)?;
@@ -928,7 +949,10 @@ impl BlockDevice {
     /// `offset + len` must lie inside the device.
     #[inline]
     fn check_extent(&self, offset: u64, len: usize) -> IoResult<()> {
-        if offset.checked_add(len as u64).is_none_or(|end| end > self.size) {
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.size)
+        {
             return Err(IoError::OutOfBounds {
                 offset,
                 len,
@@ -1018,7 +1042,12 @@ impl BlockDevice {
         }
     }
 
-    fn uring_read_raw(&self, mut offset: u64, mut ptr: *mut u8, mut remaining: usize) -> IoResult<()> {
+    fn uring_read_raw(
+        &self,
+        mut offset: u64,
+        mut ptr: *mut u8,
+        mut remaining: usize,
+    ) -> IoResult<()> {
         TL_RING.with(|cell| {
             let mut guard = cell.borrow_mut();
             let Some(ring) = guard.ring.as_mut() else {
@@ -1138,7 +1167,12 @@ impl BlockDevice {
         Ok(())
     }
 
-    fn pwrite_raw(&self, mut offset: u64, mut ptr: *const u8, mut remaining: usize) -> IoResult<()> {
+    fn pwrite_raw(
+        &self,
+        mut offset: u64,
+        mut ptr: *const u8,
+        mut remaining: usize,
+    ) -> IoResult<()> {
         while remaining > 0 {
             let n = unsafe {
                 libc::pwrite(

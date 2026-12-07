@@ -14,16 +14,6 @@ for ldso in /lib64/ld-linux-x86-64.so.2 /usr/lib/ld-linux-x86-64.so.2; do
     [ -e "$ldso" ] && cp -L "$ldso" "$STAGE/usr/lib/ld-linux-x86-64.so.2" && break
 done
 
-# 1. Static BusyBox + core applets
-cp /usr/bin/busybox.static "$STAGE/bin/busybox"
-chmod +x "$STAGE/bin/busybox"
-for app in sh ash mount umount insmod rmmod ls cat mkdir rmdir rm cp mv ln dd sync \
-           sha256sum dmesg poweroff chmod chown stat df free sleep grep awk sed \
-           head tail wc cut tr readlink find uname touch echo printf basename dirname \
-           mktemp truncate seq test expr; do
-    ln -sf busybox "$STAGE/bin/$app"
-done
-
 # Helper to copy dynamically linked binary + all its shared libs
 copy_bin_with_libs() {
     local SRC="$1"
@@ -42,13 +32,42 @@ copy_bin_with_libs() {
     done
 }
 
+# 1. BusyBox + core applets (prefer static busybox if available, else initcpio busybox + host utils)
+if [ -x /usr/bin/busybox.static ]; then
+    cp /usr/bin/busybox.static "$STAGE/bin/busybox"
+    chmod +x "$STAGE/bin/busybox"
+else
+    copy_bin_with_libs /usr/lib/initcpio/busybox "$STAGE/bin"
+fi
+for app in sh ash mount umount insmod rmmod ls cat mkdir rmdir rm cp mv ln dd sync \
+           sha256sum dmesg poweroff chmod chown stat df free sleep grep awk sed \
+           head tail wc cut tr readlink find uname touch echo printf basename dirname \
+           mktemp truncate seq test expr; do
+    if "$STAGE/bin/busybox" --list 2>/dev/null | grep -qx "$app"; then
+        ln -sf busybox "$STAGE/bin/$app"
+    else
+        HOST_APP="$(command -v "$app" || true)"
+        [ -n "$HOST_APP" ] && copy_bin_with_libs "$HOST_APP" "$STAGE/bin"
+    fi
+done
+
 # 2. Copy filesystem formatters & benchmark binaries
 copy_bin_with_libs "$ROOT_DIR/target/release/mkfs-granfs" "$STAGE/usr/bin"
 copy_bin_with_libs "$ROOT_DIR/target/release/granfs" "$STAGE/usr/bin"
 copy_bin_with_libs "$ROOT_DIR/target/release/fsck-granfs" "$STAGE/usr/sbin"
 ln -sf fsck-granfs "$STAGE/usr/sbin/fsck.granfs"
 copy_bin_with_libs "$ROOT_DIR/target/release/meta-bench" "$STAGE/usr/bin"
-copy_bin_with_libs "$(which fio)" "$STAGE/usr/bin"
+FIO_BIN="$(command -v fio || true)"
+if [ -z "$FIO_BIN" ] && [ -f "$ROOT_DIR/kernel/xfstests/rootfs.ext4" ]; then
+    FIO_TMP="$(mktemp)"
+    debugfs -R "dump /usr/bin/fio $FIO_TMP" "$ROOT_DIR/kernel/xfstests/rootfs.ext4" >/dev/null
+    chmod +x "$FIO_TMP"
+    copy_bin_with_libs "$FIO_TMP" "$STAGE/usr/bin"
+    mv "$STAGE/usr/bin/$(basename "$FIO_TMP")" "$STAGE/usr/bin/fio"
+    rm -f "$FIO_TMP"
+else
+    copy_bin_with_libs "$FIO_BIN" "$STAGE/usr/bin"
+fi
 copy_bin_with_libs "$(which mkfs.ext4)" "$STAGE/usr/sbin"
 copy_bin_with_libs "$(which mkfs.xfs)" "$STAGE/usr/sbin"
 copy_bin_with_libs "$(which mkfs.btrfs)" "$STAGE/usr/sbin"

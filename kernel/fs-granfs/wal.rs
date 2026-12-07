@@ -8,6 +8,7 @@ use crate::format::{
     BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, MAX_WAL_BLOCKS,
 };
 use core::cell::UnsafeCell;
+use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::alloc::{KVVec, KVec};
 use kernel::bindings;
@@ -191,6 +192,15 @@ pub enum WalOp<'a> {
         mtime: Timestamp,
         ctime: Timestamp,
     },
+    CloneExtent {
+        ino: u64,
+        logical_offset: u64,
+        logical_len: u64,
+        phys_block: u64,
+        phys_blocks: u64,
+        size: u64,
+        mtime: Timestamp,
+    },
 }
 
 struct SliceWriter<'a> {
@@ -268,7 +278,7 @@ impl WalOp<'_> {
             WalOp::DirInsert { name, .. } => 1 + 8 + 4 + 8 + 12 + name.len(),
             WalOp::DirRemove { name, .. } => 1 + 8 + 4 + 12 + name.len(),
             WalOp::SetInlineData { data, .. } => 1 + 8 + 4 + 8 + 12 + data.len(),
-            WalOp::AddExtent { .. } => 1 + 8 * 6 + 12,
+            WalOp::AddExtent { .. } | WalOp::CloneExtent { .. } => 1 + 8 * 6 + 12,
             WalOp::Truncate { .. } => 1 + 8 + 8 + 12,
             WalOp::SetSymlink { target, .. } => 1 + 8 + 4 + target.len(),
             WalOp::SetXattr { name, value, .. } => 1usize
@@ -484,6 +494,24 @@ impl WalOp<'_> {
                 w.write_ts(mtime)?;
                 w.write_ts(ctime)?;
             }
+            WalOp::CloneExtent {
+                ino,
+                logical_offset,
+                logical_len,
+                phys_block,
+                phys_blocks,
+                size,
+                mtime,
+            } => {
+                w.write_u8(18)?;
+                w.write_u64(ino)?;
+                w.write_u64(logical_offset)?;
+                w.write_u64(logical_len)?;
+                w.write_u64(phys_block)?;
+                w.write_u64(phys_blocks)?;
+                w.write_u64(size)?;
+                w.write_ts(mtime)?;
+            }
         }
         Ok(w.pos)
     }
@@ -640,7 +668,7 @@ impl KernelWal {
         initial_seq: u64,
         initial_cursor: u64,
         live_frames: KVec<FrameInfo>,
-    ) -> Result<Self> {
+    ) -> Result<KBox<Self>> {
         let wal_blocks = wal_block_count.max(16);
         let buf_blocks = (wal_blocks / 4)
             .clamp(18, WAL_STAGING_MAX_BLOCKS)
@@ -668,52 +696,56 @@ impl KernelWal {
             }
         };
 
-        Ok(Self {
-            bdev,
-            uuid,
-            epoch,
-            wal_start_block,
-            wal_block_count: wal_blocks,
-            buf_cap,
-            max_frame_bytes,
-            auto_flush_limit,
-            state_lock: UnsafeCell::new(unsafe { core::mem::zeroed() }),
-            state: UnsafeCell::new(WalState {
-                active_buf,
-                active_frames,
-                cur_off: 0,
-                cur_len: WAL_FRAME_HEADER_LEN,
-                cur_count: 0,
-                cur_base_seq: initial_seq + 1,
-                cur_has_extents: false,
-                overflow: KVVec::new(),
-                overflow_groups: KVVec::new(),
-                overflow_count: 0,
-                overflow_base_seq: initial_seq + 1,
-                overflow_seal_end: 0,
-                flush_buf,
-                failed_frames,
-                next_seq: initial_seq,
-                flushed_seq: initial_seq,
-                synced_seq: initial_seq,
-                cursor_block: init_cursor,
-                last_frame_seq: initial_seq,
-                live: live_frames,
-                flushing: false,
-                ckpt_phase: CKPT_NONE,
-                sync_failed: None,
-            }),
-            commit_wq: UnsafeCell::new(unsafe { core::mem::zeroed() }),
-            space_wq: UnsafeCell::new(unsafe { core::mem::zeroed() }),
-            data_write_gen: AtomicU64::new(0),
-            data_synced_gen: AtomicU64::new(0),
-            flush_gen: AtomicU64::new(0),
-            flush_done: AtomicU64::new(0),
-            durable_seq_atomic: AtomicU64::new(initial_seq),
-            live_span_atomic: AtomicU64::new(init_span),
-            auto_flush_ready: AtomicBool::new(false),
-            commits: AtomicU64::new(0),
-        })
+        let mut wal_box = KBox::<Self>::new_uninit(GFP_KERNEL)?;
+        let p = wal_box.as_mut_ptr();
+        unsafe {
+            ptr::write_bytes(p, 0, 1);
+            ptr::write(ptr::addr_of_mut!((*p).bdev), bdev);
+            ptr::write(ptr::addr_of_mut!((*p).uuid), uuid);
+            ptr::write(ptr::addr_of_mut!((*p).epoch), epoch);
+            ptr::write(ptr::addr_of_mut!((*p).wal_start_block), wal_start_block);
+            ptr::write(ptr::addr_of_mut!((*p).wal_block_count), wal_blocks);
+            ptr::write(ptr::addr_of_mut!((*p).buf_cap), buf_cap);
+            ptr::write(ptr::addr_of_mut!((*p).max_frame_bytes), max_frame_bytes);
+            ptr::write(ptr::addr_of_mut!((*p).auto_flush_limit), auto_flush_limit);
+            ptr::write(
+                ptr::addr_of_mut!((*p).state),
+                UnsafeCell::new(WalState {
+                    active_buf,
+                    active_frames,
+                    cur_off: 0,
+                    cur_len: WAL_FRAME_HEADER_LEN,
+                    cur_count: 0,
+                    cur_base_seq: initial_seq + 1,
+                    cur_has_extents: false,
+                    overflow: KVVec::new(),
+                    overflow_groups: KVVec::new(),
+                    overflow_count: 0,
+                    overflow_base_seq: initial_seq + 1,
+                    overflow_seal_end: 0,
+                    flush_buf,
+                    failed_frames,
+                    next_seq: initial_seq,
+                    flushed_seq: initial_seq,
+                    synced_seq: initial_seq,
+                    cursor_block: init_cursor,
+                    last_frame_seq: initial_seq,
+                    live: live_frames,
+                    flushing: false,
+                    ckpt_phase: CKPT_NONE,
+                    sync_failed: None,
+                }),
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*p).durable_seq_atomic),
+                AtomicU64::new(initial_seq),
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*p).live_span_atomic),
+                AtomicU64::new(init_span),
+            );
+            Ok(wal_box.assume_init())
+        }
     }
 
     /// Initialize kernel synchronization primitives in-place AFTER `KernelWal` is pinned.
@@ -1170,7 +1202,10 @@ impl KernelWal {
                             ov[rec_off + 2],
                             ov[rec_off + 3],
                         ]) as usize;
-                        if rl > 0 && rec_off + 4 < next && ov[rec_off + 4] == 7 {
+                        if rl > 0
+                            && rec_off + 4 < next
+                            && (ov[rec_off + 4] == 7 || ov[rec_off + 4] == 18)
+                        {
                             has_ext = true;
                         }
                         rec_off = rec_off.saturating_add(4).saturating_add(rl);

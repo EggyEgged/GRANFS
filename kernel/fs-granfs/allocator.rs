@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Sharded per-AG contiguous extent allocator with split-capable CoW refcounts
-//! and H1 crash-safe deferred block reclamation keyed by WAL sequence number.
+//! (implicit refcount = 1; `ref_runs` stores ONLY shared runs with refcount >= 2),
+//! H1 deferred block reclamation keyed by WAL sequence number, and v3 `AllocTree`
+//! dirty-AG incremental persistence.
 
 use crate::format::{NofsGuard, BLOCK_SIZE_U64};
 use crate::wal::KernelWal;
@@ -48,31 +50,36 @@ struct AllocGroupInner {
     start_block: u64,
     total_blocks: u64,
     free_blocks: u64,
+    dirty: bool,
     /// Free runs indexed by `start_block -> len` for O(log N) coalescing.
     free_by_offset: RBTree<u64, u64>,
     /// Free runs indexed by `(len, start_block)` for O(log N) best-fit allocation.
     free_by_len: RBTree<(u64, u64), ()>,
-    /// Allocated physical runs indexed by `start_block -> RefRun` for O(log N) CoW split/merge.
+    /// Shared allocated physical runs (`refcount >= 2`) indexed by `start_block -> RefRun`.
+    /// Allocated blocks absent from both `free_by_offset` and `ref_runs` have implicit `refcount = 1`.
     ref_runs: RBTree<u64, RefRun>,
     /// Binary min-heap of quarantined runs `(wal_seq, start_block, count)` (H1).
     deferred: KVec<(u64, u64, u64)>,
 }
 
 impl AllocGroupInner {
-    fn new(start_block: u64, total_blocks: u64) -> Result<Self> {
+    fn new(start_block: u64, total_blocks: u64, populate_free: bool) -> Result<Self> {
         let _nofs = NofsGuard::new();
         let mut free_by_offset = RBTree::new();
         let mut free_by_len = RBTree::new();
-        if total_blocks > 0 {
+        let mut free_blocks = 0u64;
+        if populate_free && total_blocks > 0 {
             free_by_offset.try_create_and_insert(start_block, total_blocks, GFP_KERNEL)?;
             free_by_len.try_create_and_insert((total_blocks, start_block), (), GFP_KERNEL)?;
+            free_blocks = total_blocks;
         }
         let ref_runs = RBTree::new();
         let deferred = KVec::with_capacity(64, GFP_KERNEL)?;
         Ok(Self {
             start_block,
             total_blocks,
-            free_blocks: total_blocks,
+            free_blocks,
+            dirty: false,
             free_by_offset,
             free_by_len,
             ref_runs,
@@ -128,7 +135,7 @@ impl AllocGroupInner {
         top
     }
 
-    /// Allocate `count` contiguous 4 KiB blocks (best-fit O(log N)) with refcount = 1.
+    /// Allocate `count` contiguous 4 KiB blocks (best-fit O(log N)) with implicit refcount = 1.
     fn alloc_contiguous(&mut self, count: u64) -> Result<Option<u64>> {
         if count == 0 || self.free_blocks < count {
             return Ok(None);
@@ -141,10 +148,6 @@ impl AllocGroupInner {
             return Ok(None);
         };
 
-        // Pre-allocate RefRun node BEFORE mutating free trees so ENOMEM cannot leave partial state.
-        let _nofs = NofsGuard::new();
-        let ref_res = RBTreeNodeReservation::<u64, RefRun>::new(GFP_KERNEL)?;
-
         let len_node = self.free_by_len.remove_node(&(ext_len, ext_start));
         let off_node = self.free_by_offset.remove_node(&ext_start);
 
@@ -156,6 +159,7 @@ impl AllocGroupInner {
                     .free_by_offset
                     .insert(n.into_reservation().into_node(rem_start, rem_len));
             } else {
+                let _nofs = NofsGuard::new();
                 self.free_by_offset
                     .try_create_and_insert(rem_start, rem_len, GFP_KERNEL)?;
             }
@@ -164,54 +168,140 @@ impl AllocGroupInner {
                     .free_by_len
                     .insert(n.into_reservation().into_node((rem_len, rem_start), ()));
             } else {
+                let _nofs = NofsGuard::new();
                 self.free_by_len
                     .try_create_and_insert((rem_len, rem_start), (), GFP_KERNEL)?;
             }
         }
 
         self.free_blocks -= count;
-        self.insert_ref_run_with_res(ext_start, count, 1, ref_res);
+        self.dirty = true;
         Ok(Some(ext_start))
     }
 
-    fn insert_ref_run_with_res(
-        &mut self,
-        mut start: u64,
-        mut len: u64,
-        refcount: u32,
-        mut res: RBTreeNodeReservation<u64, RefRun>,
-    ) {
-        if let Some((prev_start, prev_run)) = rb_find_lt(&mut self.ref_runs, start) {
-            if prev_start + prev_run.len == start && prev_run.refcount == refcount {
-                if let Some(prev_mut) = self.ref_runs.get_mut(&prev_start) {
-                    prev_mut.len += len;
+    /// Reserve `count` contiguous blocks from the **tail** of a free run `[S .. S + L)` with `L > count`
+    /// so key `S` stays unchanged in `AllocTree`. Returns `(pool_start, old_len)` if found.
+    fn tail_reserve(&mut self, count: u64) -> Result<Option<(u64, u64)>> {
+        if count == 0 || self.free_blocks <= count {
+            return Ok(None);
+        }
+        // Prefer strictly larger free run (`>= count + 1`) so key `ext_start` stays in `AllocTree`.
+        let found = self
+            .free_by_len
+            .cursor_lower_bound(&(count + 1, 0))
+            .map(|c| *c.current().0);
+        let Some((ext_len, ext_start)) = found else {
+            return Ok(None);
+        };
+
+        let _nofs = NofsGuard::new();
+        let len_node = self.free_by_len.remove_node(&(ext_len, ext_start));
+        let new_len = ext_len - count;
+        if let Some(o_mut) = self.free_by_offset.get_mut(&ext_start) {
+            *o_mut = new_len;
+        }
+        if let Some(n) = len_node {
+            let _ = self
+                .free_by_len
+                .insert(n.into_reservation().into_node((new_len, ext_start), ()));
+        } else {
+            self.free_by_len
+                .try_create_and_insert((new_len, ext_start), (), GFP_KERNEL)?;
+        }
+        self.free_blocks -= count;
+        self.dirty = true;
+        Ok(Some((ext_start + new_len, ext_len)))
+    }
+
+    fn tail_reserve_up_to(&mut self, max_count: u64) -> Result<Option<(u64, u64)>> {
+        if max_count == 0 {
+            return Ok(None);
+        }
+        let Some((ext_len, _)) = self.free_by_len.cursor_back().map(|c| *c.current().0) else {
+            return Ok(None);
+        };
+        if ext_len < 2 {
+            return Ok(None);
+        }
+        let take = max_count.min(ext_len - 1);
+        let Some((pool_start, _)) = self.tail_reserve(take)? else {
+            return Ok(None);
+        };
+        Ok(Some((pool_start, take)))
+    }
+
+    fn heap_rebuild(&mut self) {
+        let len = self.deferred.len();
+        if len <= 1 {
+            return;
+        }
+        let mut start = len / 2;
+        while start > 0 {
+            start -= 1;
+            let mut i = start;
+            loop {
+                let l = 2 * i + 1;
+                let r = 2 * i + 2;
+                let mut smallest = i;
+                if l < len && self.deferred[l].0 < self.deferred[smallest].0 {
+                    smallest = l;
                 }
-                start = prev_start;
-                len += prev_run.len;
-                let end = start + len;
-                if let Some(&next_run) = self.ref_runs.get(&end) {
-                    if next_run.refcount == refcount {
-                        let _ = self.ref_runs.remove(&end);
-                        if let Some(prev_mut) = self.ref_runs.get_mut(&start) {
-                            prev_mut.len += next_run.len;
-                        }
+                if r < len && self.deferred[r].0 < self.deferred[smallest].0 {
+                    smallest = r;
+                }
+                if smallest == i {
+                    break;
+                }
+                self.deferred.swap(i, smallest);
+                i = smallest;
+            }
+        }
+    }
+
+    fn undo_dec_ref_checkpoint_range(&mut self, start: u64, count: u64) -> Result<u64> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let end = start.checked_add(count).ok_or(EINVAL)?;
+        let mut cur = start;
+        let mut removed_deferred = 0u64;
+        let mut modified_heap = false;
+        while cur < end {
+            let mut best: Option<(usize, u64, u64)> = None;
+            for (i, &(seq, ds, dl)) in self.deferred.iter().enumerate() {
+                if seq == u64::MAX && dl > 0 && ds < end && ds.saturating_add(dl) > cur {
+                    if best.map_or(true, |(_, bds, _)| ds < bds) {
+                        best = Some((i, ds, dl));
                     }
                 }
-                return;
             }
-        }
-
-        let end = start + len;
-        if let Some(&next_run) = self.ref_runs.get(&end) {
-            if next_run.refcount == refcount {
-                if let Some(next_node) = self.ref_runs.remove_node(&end) {
-                    res = next_node.into_reservation();
-                }
-                len += next_run.len;
+            let Some((idx, ds, dl)) = best else {
+                self.inc_ref_allocated_range(cur, end - cur)?;
+                break;
+            };
+            if cur < ds {
+                self.inc_ref_allocated_range(cur, ds - cur)?;
             }
+            let ov_s = cur.max(ds);
+            let ov_e = end.min(ds + dl);
+            let last = self.deferred.len() - 1;
+            self.deferred.swap(idx, last);
+            let _ = self.deferred.pop();
+            if ov_s > ds {
+                self.deferred.push((u64::MAX, ds, ov_s - ds), GFP_KERNEL)?;
+            }
+            if ds + dl > ov_e {
+                self.deferred
+                    .push((u64::MAX, ov_e, ds + dl - ov_e), GFP_KERNEL)?;
+            }
+            removed_deferred += ov_e - ov_s;
+            modified_heap = true;
+            cur = ov_e;
         }
-
-        let _ = self.ref_runs.insert(res.into_node(start, RefRun { len, refcount }));
+        if modified_heap {
+            self.heap_rebuild();
+        }
+        Ok(removed_deferred)
     }
 
     fn free_range_raw_with_res(
@@ -225,6 +315,7 @@ impl AllocGroupInner {
             return;
         }
         self.free_blocks += len;
+        self.dirty = true;
 
         if let Some((prev_start, prev_len)) = rb_find_lt(&mut self.free_by_offset, start) {
             if prev_start + prev_len == start {
@@ -254,10 +345,28 @@ impl AllocGroupInner {
         let _ = self.free_by_len.insert(len_res.into_node((len, start), ()));
     }
 
-    fn mark_allocated_from_free(&mut self, start: u64, count: u64) -> Result {
+    fn insert_free_run_direct(&mut self, start: u64, len: u64) -> Result {
+        if len == 0 {
+            return Ok(());
+        }
+        let _nofs = NofsGuard::new();
+        let off_res = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?;
+        let len_res = RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL)?;
+        self.free_range_raw_with_res(start, len, off_res, len_res);
+        Ok(())
+    }
+
+    /// Remove any overlap of `[start .. start + count)` from `free_by_offset` and return the
+    /// sub-ranges that WERE free (newly allocated `0 -> 1`).
+    fn mark_allocated_from_free_collect(
+        &mut self,
+        start: u64,
+        count: u64,
+    ) -> Result<KVec<(u64, u64)>> {
         let _nofs = NofsGuard::new();
         let end = start.checked_add(count).ok_or(EINVAL)?;
         let mut hits: KVec<(u64, u64)> = KVec::new();
+        let mut newly_allocated: KVec<(u64, u64)> = KVec::new();
 
         if let Some((f_start, f_len)) = rb_find_lt(&mut self.free_by_offset, start) {
             if f_start + f_len > start {
@@ -292,9 +401,15 @@ impl AllocGroupInner {
                 self.free_by_len
                     .try_create_and_insert((right_len, end), (), GFP_KERNEL)?;
             }
-            self.free_blocks -= f_end.min(end) - f_start.max(start);
+            let ov_s = f_start.max(start);
+            let ov_e = f_end.min(end);
+            if ov_e > ov_s {
+                self.free_blocks -= ov_e - ov_s;
+                self.dirty = true;
+                newly_allocated.push((ov_s, ov_e - ov_s), GFP_KERNEL)?;
+            }
         }
-        Ok(())
+        Ok(newly_allocated)
     }
 
     fn split_ref_at_with_res(
@@ -349,6 +464,7 @@ impl AllocGroupInner {
         Ok(())
     }
 
+    /// True iff no entry in `ref_runs` (refcount >= 2) overlaps `[start .. start + count)`.
     fn is_exclusive_range(&mut self, start: u64, count: u64) -> bool {
         if count == 0 {
             return true;
@@ -356,29 +472,75 @@ impl AllocGroupInner {
         let Some(end) = start.checked_add(count) else {
             return false;
         };
-        let mut cur = start;
-        while cur < end {
-            let Some((r_start, r_run)) = rb_find_le(&mut self.ref_runs, cur) else {
-                return false;
-            };
-            let r_end = r_start + r_run.len;
-            if r_end <= cur || r_run.refcount != 1 {
+        if let Some((r_start, r_run)) = rb_find_lt(&mut self.ref_runs, start) {
+            if r_start + r_run.len > start {
                 return false;
             }
-            cur = end.min(r_end);
+        }
+        if let Some(cur) = self.ref_runs.cursor_lower_bound(&start) {
+            if *cur.current().0 < end {
+                return false;
+            }
         }
         true
     }
 
-    fn inc_ref_range(&mut self, start: u64, count: u64, mark_from_free: bool) -> Result {
+    fn refcount_of_block(&mut self, blk: u64) -> u32 {
+        if let Some((r_start, r_run)) = rb_find_le(&mut self.ref_runs, blk) {
+            if r_start + r_run.len > blk {
+                return r_run.refcount;
+            }
+        }
+        if let Some((f_start, f_len)) = rb_find_le(&mut self.free_by_offset, blk) {
+            if f_start + f_len > blk {
+                return 0;
+            }
+        }
+        1
+    }
+
+    fn coalesce_ref_around(&mut self, start: u64, end: u64) {
+        let prev_start = rb_find_lt(&mut self.ref_runs, start)
+            .map(|(s, _)| s)
+            .unwrap_or(start);
+        let mut to_merge: KVec<(u64, RefRun)> = KVec::new();
+        let mut cur_opt = self.ref_runs.cursor_lower_bound(&prev_start);
+        while let Some(cur) = cur_opt {
+            let (&s, &r) = cur.current();
+            if s > end {
+                break;
+            }
+            if to_merge.push((s, r), GFP_KERNEL).is_err() {
+                return;
+            }
+            cur_opt = cur.move_next();
+        }
+        if to_merge.len() <= 1 {
+            return;
+        }
+        let mut prev = to_merge[0];
+        for i in 1..to_merge.len() {
+            let cur = to_merge[i];
+            if prev.0 + prev.1.len == cur.0 && prev.1.refcount == cur.1.refcount {
+                let _ = self.ref_runs.remove(&cur.0);
+                if let Some(pm) = self.ref_runs.get_mut(&prev.0) {
+                    pm.len += cur.1.len;
+                }
+                prev.1.len += cur.1.len;
+            } else {
+                prev = cur;
+            }
+        }
+    }
+
+    /// Increment refcount of already-allocated `[start .. start + count)`:
+    /// implicit `1 -> 2` (inserts into `ref_runs`) or `k -> k + 1`!
+    fn inc_ref_allocated_range(&mut self, start: u64, count: u64) -> Result {
         if count == 0 {
             return Ok(());
         }
         let _nofs = NofsGuard::new();
         let end = start.checked_add(count).ok_or(EINVAL)?;
-        if mark_from_free {
-            self.mark_allocated_from_free(start, count)?;
-        }
         self.split_ref_at(start)?;
         self.split_ref_at(end)?;
 
@@ -399,18 +561,43 @@ impl AllocGroupInner {
                     cur,
                     RefRun {
                         len: seg_len,
-                        refcount: 1,
+                        refcount: 2,
                     },
                     GFP_KERNEL,
                 )?;
                 cur = next_s;
             }
         }
+        self.coalesce_ref_around(start, end);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Replay `AddExtent`: sub-ranges in free list become allocated (`0 -> 1`);
+    /// sub-ranges already allocated get `inc_ref` (`k -> k + 1`).
+    fn replay_add_extent_range(&mut self, start: u64, count: u64) -> Result {
+        if count == 0 {
+            return Ok(());
+        }
+        let end = start + count;
+        let freed_segs = self.mark_allocated_from_free_collect(start, count)?;
+        // Any complement of `freed_segs` inside `[start .. end)` was already allocated -> inc_ref!
+        let mut cursor = start;
+        for &(fs, fl) in freed_segs.iter() {
+            if fs > cursor {
+                self.inc_ref_allocated_range(cursor, fs - cursor)?;
+            }
+            cursor = cursor.max(fs + fl);
+        }
+        if cursor < end {
+            self.inc_ref_allocated_range(cursor, end - cursor)?;
+        }
         Ok(())
     }
 
     /// Decrement refcount across `[start .. start + count)`.
-    /// Returns quarantined blocks added when `defer_seq` is `Some(seq)`.
+    /// Sub-ranges with `refcount > 2` become `refcount - 1`; `refcount == 2` drops to implicit `1`;
+    /// implicit `refcount == 1` drops to `0` (deferred or freed).
     fn dec_ref_range_internal(
         &mut self,
         start: u64,
@@ -439,50 +626,46 @@ impl AllocGroupInner {
             None
         };
 
-        // Pre-collect affected keys/counts BEFORE mutating so deferred/free reservations precede mutation.
-        let mut stack_keys = [0u64; 8];
-        let mut stack_len = 0usize;
-        let mut overflow_keys: Option<KVec<u64>> = None;
-        let mut zero_runs = 0usize;
-
+        // Plan segments across [start .. end) AFTER conceptual split:
+        // collect `(seg_start, seg_len, is_shared_ref_entry)`.
+        let mut segs: KVec<(u64, u64, bool)> = KVec::new();
+        let mut cursor = start;
         if let Some((rs, rr)) = rb_find_lt(&mut self.ref_runs, start) {
-            if rs + rr.len > start && rr.refcount <= 1 {
-                zero_runs += 1;
+            let re = (rs + rr.len).min(end);
+            if re > start {
+                segs.push((start, re - start, true), GFP_KERNEL)?;
+                cursor = re;
             }
         }
-        let mut cur_opt = self.ref_runs.cursor_lower_bound(&start);
+        let mut cur_opt = self.ref_runs.cursor_lower_bound(&cursor);
         while let Some(cur) = cur_opt {
-            let (&k, &v) = cur.current();
-            if k >= end {
+            let (&rs, &rr) = cur.current();
+            if rs >= end {
                 break;
             }
-            if v.refcount <= 1 {
-                zero_runs += 1;
+            if rs > cursor {
+                segs.push((cursor, rs - cursor, false), GFP_KERNEL)?;
             }
-            if let Some(ref mut ov) = overflow_keys {
-                ov.push(k, GFP_KERNEL)?;
-            } else if stack_len < stack_keys.len() {
-                stack_keys[stack_len] = k;
-                stack_len += 1;
-            } else {
-                let mut ov = KVec::with_capacity(16, GFP_KERNEL)?;
-                ov.extend_from_slice(&stack_keys, GFP_KERNEL)?;
-                ov.push(k, GFP_KERNEL)?;
-                overflow_keys = Some(ov);
-            }
+            let re = (rs + rr.len).min(end);
+            segs.push((rs, re - rs, true), GFP_KERNEL)?;
+            cursor = re;
             cur_opt = cur.move_next();
         }
+        if cursor < end {
+            segs.push((cursor, end - cursor, false), GFP_KERNEL)?;
+        }
 
+        let implicit_count = segs.iter().filter(|&&(_, _, is_shared)| !is_shared).count();
         let mut free_res_pairs: KVec<(
             RBTreeNodeReservation<u64, u64>,
             RBTreeNodeReservation<(u64, u64), ()>,
         )> = KVec::new();
-        if zero_runs > 0 {
+        if implicit_count > 0 {
             if defer_seq.is_some() {
-                self.deferred.reserve(zero_runs, GFP_KERNEL)?;
+                self.deferred.reserve(implicit_count, GFP_KERNEL)?;
             } else {
-                free_res_pairs.reserve(zero_runs, GFP_KERNEL)?;
-                for _ in 0..zero_runs {
+                free_res_pairs.reserve(implicit_count, GFP_KERNEL)?;
+                for _ in 0..implicit_count {
                     let r1 = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?;
                     let r2 = RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL)?;
                     free_res_pairs.push((r1, r2), GFP_KERNEL)?;
@@ -490,63 +673,35 @@ impl AllocGroupInner {
             }
         }
 
-        // Now perform all mutations infallibly using pre-reserved nodes/buffers.
-        let mut had_split_start = false;
+        // Apply splits infallibly using pre-reserved nodes.
         if let Some(r) = split_res1.take() {
-            let leftover = self.split_ref_at_with_res(start, Some(r));
-            had_split_start = leftover.is_none();
+            let _ = self.split_ref_at_with_res(start, Some(r));
         }
-        let mut had_split_end = false;
         if let Some(r) = split_res2.take() {
-            let leftover = self.split_ref_at_with_res(end, Some(r));
-            had_split_end = leftover.is_none();
+            let _ = self.split_ref_at_with_res(end, Some(r));
         }
 
         let mut deferred_added = 0u64;
-        if had_split_start {
-            // `start` was newly created by splitting `[rs..rs+len)` at `start`.
-            let _ = self.process_dec_key(start, defer_seq, &mut free_res_pairs, &mut deferred_added);
-        }
-        let _ = had_split_end;
-        let keys_slice: &[u64] = match overflow_keys.as_ref() {
-            Some(v) => v.as_slice(),
-            None => &stack_keys[..stack_len],
-        };
-        for &k in keys_slice {
-            if k >= start && k < end {
-                let _ = self.process_dec_key(k, defer_seq, &mut free_res_pairs, &mut deferred_added);
-            }
-        }
-        Ok(deferred_added)
-    }
-
-    fn process_dec_key(
-        &mut self,
-        k: u64,
-        defer_seq: Option<u64>,
-        free_res_pairs: &mut KVec<(
-            RBTreeNodeReservation<u64, u64>,
-            RBTreeNodeReservation<(u64, u64), ()>,
-        )>,
-        deferred_added: &mut u64,
-    ) -> bool {
-        let Some(entry) = self.ref_runs.find_mut(&k) else {
-            return false;
-        };
-        let run = *entry.get();
-        if run.refcount <= 1 {
-            let _ = entry.remove();
-            if let Some(seq) = defer_seq {
-                let _ = self.heap_push((seq, k, run.len));
-                *deferred_added += run.len;
+        for &(seg_s, seg_len, is_shared) in segs.iter() {
+            if is_shared {
+                if let Some(entry) = self.ref_runs.find_mut(&seg_s) {
+                    let rc = entry.get().refcount;
+                    if rc <= 2 {
+                        let _ = entry.remove();
+                    } else {
+                        entry.into_mut().refcount = rc - 1;
+                    }
+                }
+            } else if let Some(seq) = defer_seq {
+                let _ = self.heap_push((seq, seg_s, seg_len));
+                deferred_added += seg_len;
             } else if let Some((off_r, len_r)) = free_res_pairs.pop() {
-                self.free_range_raw_with_res(k, run.len, off_r, len_r);
+                self.free_range_raw_with_res(seg_s, seg_len, off_r, len_r);
             }
-            true
-        } else {
-            entry.into_mut().refcount -= 1;
-            false
         }
+        self.coalesce_ref_around(start, end);
+        self.dirty = true;
+        Ok(deferred_added)
     }
 }
 
@@ -559,18 +714,21 @@ unsafe impl Send for AllocGroup {}
 unsafe impl Sync for AllocGroup {}
 
 impl AllocGroup {
-    fn new(start_block: u64, total_blocks: u64) -> Result<Self> {
+    fn new(start_block: u64, total_blocks: u64, populate_free: bool) -> Result<Self> {
         let lock = UnsafeCell::new(unsafe { core::mem::zeroed() });
         Ok(Self {
             lock,
-            inner: UnsafeCell::new(AllocGroupInner::new(start_block, total_blocks)?),
+            inner: UnsafeCell::new(AllocGroupInner::new(
+                start_block,
+                total_blocks,
+                populate_free,
+            )?),
         })
     }
 
     #[inline]
     fn with_lock<R>(&self, f: impl FnOnce(&mut AllocGroupInner) -> R) -> R {
         let _nofs = NofsGuard::new();
-        // SAFETY: `self.lock` is initialized at mount; `self.inner` is solely guarded by `self.lock`.
         unsafe {
             bindings::granfs_mutex_lock(self.lock.get());
             let res = f(&mut *self.inner.get());
@@ -582,7 +740,6 @@ impl AllocGroup {
     #[inline]
     fn try_with_lock<R>(&self, f: impl FnOnce(&mut AllocGroupInner) -> R) -> Option<R> {
         let _nofs = NofsGuard::new();
-        // SAFETY: `self.lock` is initialized at mount; `self.inner` is solely guarded by `self.lock`.
         if unsafe { bindings::granfs_mutex_trylock(self.lock.get()) } {
             let res = f(unsafe { &mut *self.inner.get() });
             unsafe { bindings::granfs_mutex_unlock(self.lock.get()) };
@@ -595,12 +752,22 @@ impl AllocGroup {
 
 pub const MAX_ALLOC_GROUPS: usize = 64;
 
+/// Snapshot of a dirty AG's exact `AllocTree` items for atomic checkpointing.
+pub struct DirtyAgSnapshot {
+    pub ag_id: u64,
+    pub start_block: u64,
+    pub total_blocks: u64,
+    pub free_runs: KVec<(u64, u64)>,
+    pub shared_runs: KVec<(u64, u64, u32)>,
+}
+
 /// Pre-allocated, rollback-safe online grow plan built under `GFP_NOFS` before mutating state.
 pub struct GrowPlan {
     pub new_total_data_blocks: u64,
     pub added_blocks: u64,
     pub old_groups: usize,
     pub new_groups: usize,
+    pub extend_last_range: Option<(u64, u64)>,
     extend_last: Option<(
         u64,
         u64,
@@ -608,6 +775,17 @@ pub struct GrowPlan {
         RBTreeNodeReservation<(u64, u64), ()>,
     )>,
     new_ags: KVec<(u64, KBox<AllocGroup>)>,
+}
+
+impl GrowPlan {
+    pub fn collect_new_ag_bounds(&self) -> Result<KVec<(u64, u64, u64)>> {
+        let mut out = KVec::with_capacity(self.new_ags.len(), GFP_KERNEL)?;
+        for (i, &(_start, ref ag)) in self.new_ags.iter().enumerate() {
+            let (s, l) = ag.with_lock(|g| (g.start_block, g.total_blocks));
+            out.push(((self.old_groups + i) as u64, s, l), GFP_KERNEL)?;
+        }
+        Ok(out)
+    }
 }
 
 /// Sharded Allocation Group extent allocator with O(log N) CoW refcounts, H1 deferred-free queues,
@@ -635,8 +813,6 @@ impl Drop for ExtentAllocator {
         for slot in self.groups.iter() {
             let ptr = slot.swap(ptr::null_mut(), Ordering::AcqRel);
             if !ptr.is_null() {
-                // SAFETY: Every non-null slot in `self.groups` was allocated via `KBox::into_raw`
-                // and is owned exclusively by this `ExtentAllocator`.
                 drop(unsafe { KBox::from_raw(ptr) });
             }
         }
@@ -644,40 +820,107 @@ impl Drop for ExtentAllocator {
 }
 
 impl ExtentAllocator {
-    pub fn new(data_start_block: u64, total_blocks: u64, num_groups: u32) -> Result<Self> {
+    /// Load allocator directly from v3 `AllocTree` items (`O(free_runs + shared_runs)`).
+    pub fn from_alloc_tree(
+        data_start_block: u64,
+        total_blocks: u64,
+        num_groups: u32,
+        ag_size_blocks: u64,
+        ag_descs: &[(u64, u64, u64)],        // (ag_id, start, total)
+        free_runs: &[(u64, u64, u64)],       // (ag_id, start, len)
+        shared_runs: &[(u64, u64, u64, u32)], // (ag_id, start, len, refcount)
+    ) -> Result<KBox<Self>> {
         let total_data_blocks = total_blocks.saturating_sub(data_start_block);
         let num_groups = (num_groups as usize).clamp(1, MAX_ALLOC_GROUPS);
-        let ag_size = (total_data_blocks / num_groups as u64).max(1);
+        let ag_size = ag_size_blocks.max(1);
 
-        let alloc = Self {
-            data_start_block,
-            total_data_blocks: AtomicU64::new(total_data_blocks),
-            ag_size_blocks: ag_size,
-            active_groups: AtomicUsize::new(num_groups),
-            groups: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ALLOC_GROUPS],
-            ag_starts: [const { AtomicU64::new(0) }; MAX_ALLOC_GROUPS],
-            group_min_seq: [const { AtomicU64::new(u64::MAX) }; MAX_ALLOC_GROUPS],
-            free_blocks_total: AtomicU64::new(total_data_blocks),
-            deferred_blocks: AtomicU64::new(0),
-            global_min_seq: AtomicU64::new(u64::MAX),
-            defer_gen: AtomicU64::new(0),
-            reap_mutex: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+        let mut alloc_box = KBox::<Self>::new_uninit(GFP_KERNEL)?;
+        let alloc = unsafe {
+            let p = alloc_box.as_mut_ptr();
+            ptr::write_bytes(p, 0, 1);
+            ptr::write(ptr::addr_of_mut!((*p).data_start_block), data_start_block);
+            ptr::write(
+                ptr::addr_of_mut!((*p).total_data_blocks),
+                AtomicU64::new(total_data_blocks),
+            );
+            ptr::write(ptr::addr_of_mut!((*p).ag_size_blocks), ag_size);
+            ptr::write(
+                ptr::addr_of_mut!((*p).active_groups),
+                AtomicUsize::new(num_groups),
+            );
+            for slot in (*p).group_min_seq.iter_mut() {
+                *slot.get_mut() = u64::MAX;
+            }
+            ptr::write(
+                ptr::addr_of_mut!((*p).global_min_seq),
+                AtomicU64::new(u64::MAX),
+            );
+            alloc_box.assume_init()
         };
 
+        // Determine AG boundaries from `ag_descs` if complete, else deterministic `ag_size`.
         let mut cur = data_start_block;
         for i in 0..num_groups {
-            let rem = (data_start_block + total_data_blocks).saturating_sub(cur);
-            let len = if i + 1 == num_groups {
-                rem
+            let (ag_start, ag_len) = if let Some(&(_, s, l)) =
+                ag_descs.iter().find(|&&(id, _, _)| id == i as u64)
+            {
+                (s, l)
             } else {
-                ag_size.min(rem)
+                let rem = total_blocks.saturating_sub(cur);
+                let len = if i + 1 == num_groups {
+                    rem
+                } else {
+                    ag_size.min(rem)
+                };
+                cur += len;
+                (cur - len, len)
             };
-            let ag = KBox::new(AllocGroup::new(cur, len)?, GFP_KERNEL)?;
-            // SAFETY: `ag` is heap-pinned in `KBox` and will never move; `ag.lock` is initialized in-place.
+            let ag = KBox::new(AllocGroup::new(ag_start, ag_len, false)?, GFP_KERNEL)?;
             unsafe { bindings::granfs_mutex_init_class(ag.lock.get(), 0) };
-            alloc.ag_starts[i].store(cur, Ordering::Relaxed);
+            alloc.ag_starts[i].store(ag_start, Ordering::Relaxed);
             alloc.groups[i].store(KBox::into_raw(ag), Ordering::Release);
-            cur += len;
+        }
+
+        let mut total_free = 0u64;
+        for &(ag_id, f_start, f_len) in free_runs {
+            let idx = ag_id as usize;
+            if idx >= num_groups {
+                return Err(EINVAL);
+            }
+            alloc.check_range(f_start, f_len)?;
+            alloc.group(idx).with_lock(|g| -> Result {
+                if f_start < g.start_block || f_start + f_len > g.start_block + g.total_blocks {
+                    return Err(EINVAL);
+                }
+                g.insert_free_run_direct(f_start, f_len)?;
+                g.dirty = false;
+                Ok(())
+            })?;
+            total_free = total_free.saturating_add(f_len);
+        }
+        alloc.free_blocks_total.store(total_free, Ordering::Release);
+
+        for &(ag_id, s_start, s_len, rc) in shared_runs {
+            let idx = ag_id as usize;
+            if idx >= num_groups || rc < 2 || s_len == 0 {
+                return Err(EINVAL);
+            }
+            alloc.check_range(s_start, s_len)?;
+            alloc.group(idx).with_lock(|g| -> Result {
+                if s_start < g.start_block || s_start + s_len > g.start_block + g.total_blocks {
+                    return Err(EINVAL);
+                }
+                let _nofs = NofsGuard::new();
+                g.ref_runs.try_create_and_insert(
+                    s_start,
+                    RefRun {
+                        len: s_len,
+                        refcount: rc,
+                    },
+                    GFP_KERNEL,
+                )?;
+                Ok(())
+            })?;
         }
 
         Ok(alloc)
@@ -686,12 +929,9 @@ impl ExtentAllocator {
     #[inline]
     fn group(&self, idx: usize) -> &AllocGroup {
         let ptr = self.groups[idx].load(Ordering::Acquire);
-        // SAFETY: `idx < active_groups` (or published prior to `active_groups` Release store)
-        // and the `AllocGroup` lives until `ExtentAllocator::drop`.
         unsafe { &*ptr }
     }
 
-    /// Initialize `reap_mutex` in-place after `ExtentAllocator` is pinned in `GranfsSb`.
     pub unsafe fn init_locks(&self) {
         unsafe { bindings::granfs_mutex_init_class(self.reap_mutex.get(), 1) };
     }
@@ -711,90 +951,6 @@ impl ExtentAllocator {
         self.deferred_blocks.load(Ordering::Relaxed)
     }
 
-    /// Pre-allocate all new `AllocGroup`s and RBTree node reservations required to expand
-    /// the data region to `new_total_data_blocks` without mutating any live state.
-    pub fn prepare_grow(&self, new_total_data_blocks: u64) -> Result<GrowPlan> {
-        let _nofs = NofsGuard::new();
-        let old_total_data = self.total_data_blocks.load(Ordering::Acquire);
-        if new_total_data_blocks <= old_total_data {
-            return Err(EINVAL);
-        }
-        let added_blocks = new_total_data_blocks - old_total_data;
-        let old_groups = self.active_groups.load(Ordering::Acquire);
-        let mut cur = self.data_start_block.checked_add(old_total_data).ok_or(EINVAL)?;
-        let target_end = self
-            .data_start_block
-            .checked_add(new_total_data_blocks)
-            .ok_or(EINVAL)?;
-
-        let mut new_ags: KVec<(u64, KBox<AllocGroup>)> = KVec::new();
-        while old_groups + new_ags.len() < MAX_ALLOC_GROUPS {
-            let rem = target_end.saturating_sub(cur);
-            if rem < self.ag_size_blocks {
-                break;
-            }
-            let is_last_possible = old_groups + new_ags.len() + 1 == MAX_ALLOC_GROUPS;
-            let len = if is_last_possible || rem < self.ag_size_blocks.saturating_mul(2) {
-                rem
-            } else {
-                self.ag_size_blocks
-            };
-            let ag = KBox::new(AllocGroup::new(cur, len)?, GFP_KERNEL)?;
-            // SAFETY: `ag` is heap-pinned in `KBox`; initialize `ag.lock` before publishing.
-            unsafe { bindings::granfs_mutex_init_class(ag.lock.get(), 0) };
-            new_ags.push((cur, ag), GFP_KERNEL)?;
-            cur += len;
-        }
-
-        let extend_last = if cur < target_end {
-            let ext_len = target_end - cur;
-            let off_res = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?;
-            let len_res = RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL)?;
-            Some((cur, ext_len, off_res, len_res))
-        } else {
-            None
-        };
-
-        let new_groups = old_groups + new_ags.len();
-        Ok(GrowPlan {
-            new_total_data_blocks,
-            added_blocks,
-            old_groups,
-            new_groups,
-            extend_last,
-            new_ags,
-        })
-    }
-
-    /// Infallibly expose a prepared grow plan to live allocators, `statfs`, and `FITRIM`.
-    /// Must be called ONLY after the expanded superblock + checkpoint are durable on disk.
-    pub fn commit_grow(&self, plan: GrowPlan) {
-        let mut idx = plan.old_groups;
-        for (start, ag) in plan.new_ags {
-            self.ag_starts[idx].store(start, Ordering::Relaxed);
-            self.group_min_seq[idx].store(u64::MAX, Ordering::Relaxed);
-            self.groups[idx].store(KBox::into_raw(ag), Ordering::Release);
-            idx += 1;
-        }
-
-        // Publish total_data_blocks and free_blocks_total BEFORE extending the old final AG or
-        // bumping active_groups so concurrent allocators never underflow `free_blocks_total`.
-        self.total_data_blocks
-            .store(plan.new_total_data_blocks, Ordering::Release);
-        self.free_blocks_total
-            .fetch_add(plan.added_blocks, Ordering::Release);
-
-        if let Some((ext_start, ext_len, off_res, len_res)) = plan.extend_last {
-            self.group(plan.old_groups - 1).with_lock(|g| {
-                g.total_blocks += ext_len;
-                g.free_range_raw_with_res(ext_start, ext_len, off_res, len_res);
-            });
-        }
-
-        self.active_groups.store(plan.new_groups, Ordering::Release);
-    }
-
-    /// H5: Reject any `[phys_block, phys_block + count)` not wholly inside `[data_start, data_end)`.
     #[inline]
     pub fn check_range(&self, phys_block: u64, count: u64) -> Result {
         let data_end = self
@@ -805,6 +961,11 @@ impl ExtentAllocator {
             Some(end) if phys_block >= self.data_start_block && end <= data_end => Ok(()),
             _ => Err(EINVAL),
         }
+    }
+
+    #[inline]
+    pub fn ag_index_of(&self, block: u64) -> usize {
+        self.ag_index(block)
     }
 
     #[inline]
@@ -846,8 +1007,6 @@ impl ExtentAllocator {
         Err(ENOSPC)
     }
 
-    /// Allocate `count` blocks; if space is tied up in not-yet-durable deferred frees (H1),
-    /// flush the WAL up to `current_seq` (without waiting for checkpoint capture), reap, and retry.
     pub fn alloc_contiguous_with_reclaim(
         &self,
         hint: u64,
@@ -864,6 +1023,236 @@ impl ExtentAllocator {
             }
             r => r,
         }
+    }
+
+    /// Reserve `count` contiguous blocks from the tail of a free run `[S .. S + L)` (`L > count`).
+    /// Returns `(ag_id, pool_start)` on success.
+    pub fn tail_reserve_pool(&self, count: u64) -> Result<(usize, u64)> {
+        if count == 0 {
+            return Err(EINVAL);
+        }
+        let n = self.active_groups.load(Ordering::Acquire);
+        for idx in 0..n {
+            if let Some((pool_start, _)) = self.group(idx).with_lock(|g| g.tail_reserve(count))? {
+                self.free_blocks_total.fetch_sub(count, Ordering::Relaxed);
+                return Ok((idx, pool_start));
+            }
+        }
+        Err(ENOSPC)
+    }
+
+    /// Reserve up to `count` metadata pool blocks across AGs: tries single contiguous tail run
+    /// first (`tail_reserve_pool`), falling back to largest tail chunks (`L >= 2`) and single
+    /// isolated blocks under heavy fragmentation. Returns `(ag, start, len, is_tail)`.
+    pub fn tail_reserve_chunks(&self, count: u64) -> Result<KVec<(usize, u64, u64, bool)>> {
+        if count == 0 {
+            return Err(EINVAL);
+        }
+        let _nofs = NofsGuard::new();
+        let mut chunks: KVec<(usize, u64, u64, bool)> = KVec::new();
+        if let Ok((ag, start)) = self.tail_reserve_pool(count) {
+            chunks.push((ag, start, count, true), GFP_KERNEL)?;
+            return Ok(chunks);
+        }
+
+        let n = self.active_groups.load(Ordering::Acquire);
+        let mut rem = count;
+        while rem > 0 {
+            let mut progressed = false;
+            for idx in 0..n {
+                if rem == 0 {
+                    break;
+                }
+                if let Some((pstart, take)) =
+                    self.group(idx).with_lock(|g| g.tail_reserve_up_to(rem))?
+                {
+                    self.free_blocks_total.fetch_sub(take, Ordering::Relaxed);
+                    if let Err(e) = chunks.push((idx, pstart, take, true), GFP_KERNEL) {
+                        let _ = self.release_pool_tail(idx, pstart, take);
+                        for &(cag, cstart, clen, _) in chunks.iter() {
+                            let _ = self.release_pool_tail(cag, cstart, clen);
+                        }
+                        return Err(e.into());
+                    }
+                    rem -= take;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        while rem > 0 {
+            let mut allocated_one = false;
+            for idx in 0..n {
+                if rem == 0 {
+                    break;
+                }
+                if let Some(blk) = self.group(idx).with_lock(|g| g.alloc_contiguous(1))? {
+                    self.free_blocks_total.fetch_sub(1, Ordering::Relaxed);
+                    if let Err(e) = chunks.push((idx, blk, 1, false), GFP_KERNEL) {
+                        let _ = self.release_pool_tail(idx, blk, 1);
+                        for &(cag, cstart, clen, _) in chunks.iter() {
+                            let _ = self.release_pool_tail(cag, cstart, clen);
+                        }
+                        return Err(e.into());
+                    }
+                    rem -= 1;
+                    allocated_one = true;
+                }
+            }
+            if !allocated_one {
+                break;
+            }
+        }
+        if chunks.is_empty() {
+            return Err(ENOSPC);
+        }
+        Ok(chunks)
+    }
+
+    /// Return unused blocks from a tail-reserved pool back to its AG free run.
+    pub fn release_pool_tail(&self, ag_idx: usize, start: u64, len: u64) -> Result {
+        if len == 0 {
+            return Ok(());
+        }
+        self.group(ag_idx).with_lock(|g| -> Result {
+            let was_dirty = g.dirty;
+            g.insert_free_run_direct(start, len)?;
+            g.dirty = was_dirty;
+            Ok(())
+        })?;
+        self.free_blocks_total.fetch_add(len, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn coalesce_runs(runs: &mut KVec<(u64, u64)>) {
+        if runs.len() <= 1 {
+            return;
+        }
+        crate::format::heap_sort_by(runs.as_mut_slice(), |a, b| a.0.cmp(&b.0));
+        let mut w = 0usize;
+        for i in 0..runs.len() {
+            let (s, l) = runs[i];
+            if l == 0 {
+                continue;
+            }
+            if w > 0 && runs[w - 1].0 + runs[w - 1].1 == s {
+                runs[w - 1].1 += l;
+            } else {
+                runs[w] = (s, l);
+                w += 1;
+            }
+        }
+        runs.truncate(w);
+    }
+
+    fn snapshot_group_commit(g: &mut AllocGroupInner, ag_id: u64, commit_seq: u64) -> Result<DirtyAgSnapshot> {
+        let mut free_runs = KVec::new();
+        for (&s, &l) in g.free_by_offset.iter() {
+            free_runs.push((s, l), GFP_KERNEL)?;
+        }
+        for &(seq, s, cnt) in g.deferred.iter() {
+            if seq <= commit_seq || seq == u64::MAX {
+                free_runs.push((s, cnt), GFP_KERNEL)?;
+            }
+        }
+        Self::coalesce_runs(&mut free_runs);
+        let mut shared_runs = KVec::new();
+        for (&s, &r) in g.ref_runs.iter() {
+            shared_runs.push((s, r.len, r.refcount), GFP_KERNEL)?;
+        }
+        g.dirty = false;
+        Ok(DirtyAgSnapshot {
+            ag_id,
+            start_block: g.start_block,
+            total_blocks: g.total_blocks,
+            free_runs,
+            shared_runs,
+        })
+    }
+
+    pub fn collect_commit_ag(&self, idx: usize, commit_seq: u64) -> Result<DirtyAgSnapshot> {
+        let _nofs = NofsGuard::new();
+        self.group(idx)
+            .with_lock(|g| Self::snapshot_group_commit(g, idx as u64, commit_seq))
+    }
+
+    /// Snapshot all AGs that are dirty OR hold deferred frees (`seq <= commit_seq` or `u64::MAX`)
+    /// so `AllocTree(gen)` on disk matches post-checkpoint free state without exposing those
+    /// blocks to live RAM allocation until after the superblock FUA completes.
+    pub fn collect_commit_ags(&self, commit_seq: u64) -> Result<KVec<DirtyAgSnapshot>> {
+        let _nofs = NofsGuard::new();
+        let n = self.active_groups.load(Ordering::Acquire);
+        let mut out: KVec<DirtyAgSnapshot> = KVec::new();
+        for idx in 0..n {
+            let snap_opt = self.group(idx).with_lock(|g| -> Result<Option<DirtyAgSnapshot>> {
+                let has_commit_def = g
+                    .deferred
+                    .iter()
+                    .any(|&(seq, _, _)| seq <= commit_seq || seq == u64::MAX);
+                if !g.dirty && !has_commit_def {
+                    return Ok(None);
+                }
+                Ok(Some(Self::snapshot_group_commit(g, idx as u64, commit_seq)?))
+            })?;
+            if let Some(s) = snap_opt {
+                out.push(s, GFP_KERNEL)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Snapshot all dirty AGs (`dirty == true`) and clear their dirty flags.
+    pub fn collect_dirty_ags(&self) -> Result<KVec<DirtyAgSnapshot>> {
+        let _nofs = NofsGuard::new();
+        let n = self.active_groups.load(Ordering::Acquire);
+        let mut out: KVec<DirtyAgSnapshot> = KVec::new();
+        for idx in 0..n {
+            let snap_opt = self.group(idx).with_lock(|g| -> Result<Option<DirtyAgSnapshot>> {
+                if !g.dirty {
+                    return Ok(None);
+                }
+                let mut free_runs = KVec::new();
+                for (&s, &l) in g.free_by_offset.iter() {
+                    free_runs.push((s, l), GFP_KERNEL)?;
+                }
+                let mut shared_runs = KVec::new();
+                for (&s, &r) in g.ref_runs.iter() {
+                    shared_runs.push((s, r.len, r.refcount), GFP_KERNEL)?;
+                }
+                g.dirty = false;
+                Ok(Some(DirtyAgSnapshot {
+                    ag_id: idx as u64,
+                    start_block: g.start_block,
+                    total_blocks: g.total_blocks,
+                    free_runs,
+                    shared_runs,
+                }))
+            })?;
+            if let Some(s) = snap_opt {
+                out.push(s, GFP_KERNEL)?;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn mark_ags_dirty(&self, ag_ids: &[u64]) {
+        let n = self.active_groups.load(Ordering::Acquire);
+        for &id in ag_ids {
+            let idx = id as usize;
+            if idx < n {
+                self.group(idx).with_lock(|g| g.dirty = true);
+            }
+        }
+    }
+
+    pub fn refcount_of(&self, phys_block: u64) -> u32 {
+        if self.check_range(phys_block, 1).is_err() {
+            return 0;
+        }
+        let idx = self.ag_index(phys_block);
+        self.group(idx).with_lock(|g| g.refcount_of_block(phys_block))
     }
 
     pub fn is_exclusive(&self, phys_block: u64, count: u64) -> bool {
@@ -901,38 +1290,57 @@ impl ExtentAllocator {
             .data_start_block
             .saturating_add(self.total_data_blocks.load(Ordering::Acquire));
         let cap = max_blks.min(data_end.saturating_sub(phys_block));
-        let mut run = 1u64;
+        let mut run = 0u64;
         while run < cap {
             let cur = phys_block + run;
             let idx = self.ag_index(cur);
             let step = self.group(idx).with_lock(|g| {
-                let ag_end = g.start_block + g.total_blocks;
+                let ag_end = (g.start_block + g.total_blocks).min(phys_block + cap);
                 if let Some((r_start, r_run)) = rb_find_le(&mut g.ref_runs, cur) {
                     let r_end = (r_start + r_run.len).min(ag_end);
                     if r_end > cur {
-                        let shared = r_run.refcount != 1;
-                        return (shared == first_shared, r_end - cur);
+                        return (first_shared, r_end - cur);
                     }
                 }
-                (!first_shared, 1)
+                let next_shared = g
+                    .ref_runs
+                    .cursor_lower_bound(&cur)
+                    .map(|c| (*c.current().0).min(ag_end))
+                    .unwrap_or(ag_end);
+                (!first_shared, next_shared.saturating_sub(cur).max(1))
             });
             if !step.0 {
                 break;
             }
             run = (run + step.1).min(cap);
         }
-        (first_shared, run)
+        (first_shared, run.max(1))
     }
 
     pub fn inc_ref(&self, phys_block: u64, count: u64) -> Result {
-        self.inc_ref_internal(phys_block, count, false)
+        if count == 0 {
+            return Ok(());
+        }
+        self.check_range(phys_block, count)?;
+        let mut cur = phys_block;
+        let end = phys_block + count;
+        while cur < end {
+            let idx = self.ag_index(cur);
+            let next_cur = self.group(idx).with_lock(|g| -> Result<u64> {
+                let ag_end = g.start_block + g.total_blocks;
+                let seg_end = end.min(ag_end);
+                if seg_end <= cur {
+                    return Err(EINVAL);
+                }
+                g.inc_ref_allocated_range(cur, seg_end - cur)?;
+                Ok(seg_end)
+            })?;
+            cur = next_cur;
+        }
+        Ok(())
     }
 
-    pub fn register_existing(&self, phys_block: u64, count: u64) -> Result {
-        self.inc_ref_internal(phys_block, count, true)
-    }
-
-    fn inc_ref_internal(&self, phys_block: u64, count: u64, mark_from_free: bool) -> Result {
+    pub fn replay_mark_allocated(&self, phys_block: u64, count: u64) -> Result {
         if count == 0 {
             return Ok(());
         }
@@ -948,7 +1356,7 @@ impl ExtentAllocator {
                     return Err(EINVAL);
                 }
                 let before = g.free_blocks;
-                g.inc_ref_range(cur, seg_end - cur, mark_from_free)?;
+                let _ = g.mark_allocated_from_free_collect(cur, seg_end - cur)?;
                 Ok((before.saturating_sub(g.free_blocks), seg_end))
             })?;
             if delta > 0 {
@@ -959,7 +1367,6 @@ impl ExtentAllocator {
         Ok(())
     }
 
-    /// Quarantine freed blocks until `wal_seq` is durable on disk (H1).
     pub fn dec_ref_deferred(&self, phys_block: u64, count: u64, wal_seq: u64) -> Result {
         if count == 0 {
             return Ok(());
@@ -989,7 +1396,6 @@ impl ExtentAllocator {
         Ok(())
     }
 
-    /// Reap all quarantined runs with `seq <= durable_seq`, issuing discard only AFTER durability!
     pub fn release_deferred(
         &self,
         durable_seq: u64,
@@ -1019,7 +1425,7 @@ impl ExtentAllocator {
                 if gmin <= durable_seq {
                     let (freed_cnt, new_gmin) = self.group(idx).with_lock(|g| {
                         let mut freed_cnt = 0u64;
-                        while let Some((seq, start, n)) = g.heap_peek() {
+                        while let Some((seq, start, cnt)) = g.heap_peek() {
                             if seq > durable_seq {
                                 break;
                             }
@@ -1033,13 +1439,14 @@ impl ExtentAllocator {
                                 break;
                             };
                             let _ = g.heap_pop();
-                            g.free_range_raw_with_res(start, n, off_res, len_res);
-                            freed_cnt += n;
+                            g.free_range_raw_with_res(start, cnt, off_res, len_res);
+                            freed_cnt += cnt;
                             if !discard_bdev.is_null() {
-                                let _ = to_discard.push((start, n), GFP_KERNEL);
+                                let _ = to_discard.push((start, cnt), GFP_KERNEL);
                             }
                         }
                         if freed_cnt > 0 {
+                            g.dirty = true;
                             self.free_blocks_total
                                 .fetch_add(freed_cnt, Ordering::Relaxed);
                             self.deferred_blocks.fetch_sub(freed_cnt, Ordering::Release);
@@ -1080,7 +1487,112 @@ impl ExtentAllocator {
         total_released
     }
 
-    /// Immediate decrement ONLY for rolling back allocations that were NEVER published to metadata.
+    /// Release all deferred frees (`seq <= commit_seq` or `u64::MAX`) after checkpoint SB FUA
+    /// WITHOUT marking `g.dirty = true` (already committed into on-disk `AllocTree`).
+    pub fn release_checkpoint_deferred(
+        &self,
+        commit_seq: u64,
+        discard_bdev: *mut bindings::block_device,
+    ) -> u64 {
+        if self.deferred_blocks.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let _nofs = NofsGuard::new();
+        let mut to_discard: KVec<(u64, u64)> = KVec::new();
+        let mut total_released = 0u64;
+
+        unsafe { bindings::granfs_mutex_lock(self.reap_mutex.get()) };
+        let gen_before = self.defer_gen.load(Ordering::SeqCst);
+        let mut next_global = u64::MAX;
+        let n = self.active_groups.load(Ordering::Acquire);
+
+        for idx in 0..n {
+            let (freed_cnt, new_gmin) = self.group(idx).with_lock(|g| {
+                if g.deferred.is_empty() {
+                    return (0u64, u64::MAX);
+                }
+                let mut freed_cnt = 0u64;
+                let mut kept: KVec<(u64, u64, u64)> = KVec::new();
+                let old_def = core::mem::take(&mut g.deferred);
+                for (seq, start, cnt) in old_def.into_iter() {
+                    if seq <= commit_seq || seq == u64::MAX {
+                        if let (Ok(off_res), Ok(len_res)) = (
+                            RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL),
+                            RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL),
+                        ) {
+                            g.free_range_raw_with_res(start, cnt, off_res, len_res);
+                            freed_cnt += cnt;
+                            if !discard_bdev.is_null() {
+                                let _ = to_discard.push((start, cnt), GFP_KERNEL);
+                            }
+                        } else {
+                            let _ = kept.push((seq, start, cnt), GFP_KERNEL);
+                        }
+                    } else {
+                        let _ = kept.push((seq, start, cnt), GFP_KERNEL);
+                    }
+                }
+                for item in kept {
+                    let _ = g.heap_push(item);
+                }
+                if freed_cnt > 0 {
+                    self.free_blocks_total
+                        .fetch_add(freed_cnt, Ordering::Relaxed);
+                    self.deferred_blocks.fetch_sub(freed_cnt, Ordering::Release);
+                }
+                let ng = g.heap_peek().map(|(s, _, _)| s).unwrap_or(u64::MAX);
+                (freed_cnt, ng)
+            });
+            total_released += freed_cnt;
+            self.group_min_seq[idx].store(new_gmin, Ordering::Release);
+            next_global = next_global.min(new_gmin);
+        }
+
+        if self.defer_gen.load(Ordering::SeqCst) == gen_before {
+            self.global_min_seq.store(next_global, Ordering::Release);
+        }
+        unsafe { bindings::granfs_mutex_unlock(self.reap_mutex.get()) };
+
+        if !discard_bdev.is_null() {
+            for &(blk, cnt) in to_discard.iter() {
+                unsafe {
+                    let _ = bindings::granfs_bdev_discard(
+                        discard_bdev,
+                        blk * BLOCK_SIZE_U64,
+                        cnt * BLOCK_SIZE_U64,
+                    );
+                }
+            }
+        }
+        total_released
+    }
+
+    pub fn undo_dec_ref_checkpoint(&self, phys_block: u64, count: u64) -> Result {
+        if count == 0 {
+            return Ok(());
+        }
+        self.check_range(phys_block, count)?;
+        let mut cur = phys_block;
+        let end = phys_block + count;
+        while cur < end {
+            let idx = self.ag_index(cur);
+            let (rem_def, next_cur) = self.group(idx).with_lock(|g| -> Result<(u64, u64)> {
+                let ag_end = g.start_block + g.total_blocks;
+                let seg_end = end.min(ag_end);
+                if seg_end <= cur {
+                    return Err(EINVAL);
+                }
+                let rem = g.undo_dec_ref_checkpoint_range(cur, seg_end - cur)?;
+                Ok((rem, seg_end))
+            })?;
+            if rem_def > 0 {
+                self.deferred_blocks.fetch_sub(rem_def, Ordering::Release);
+            }
+            cur = next_cur;
+        }
+        Ok(())
+    }
+
     pub fn dec_ref(&self, phys_block: u64, count: u64) -> Result {
         if count == 0 {
             return Ok(());
@@ -1108,7 +1620,86 @@ impl ExtentAllocator {
         Ok(())
     }
 
-    /// `FITRIM` ioctl: issue `blkdev_issue_discard` for all currently free (non-quarantined) extents.
+    pub fn prepare_grow(&self, new_total_data_blocks: u64) -> Result<GrowPlan> {
+        let _nofs = NofsGuard::new();
+        let old_total_data = self.total_data_blocks.load(Ordering::Acquire);
+        if new_total_data_blocks <= old_total_data {
+            return Err(EINVAL);
+        }
+        let added_blocks = new_total_data_blocks - old_total_data;
+        let old_groups = self.active_groups.load(Ordering::Acquire);
+        let mut cur = self.data_start_block.checked_add(old_total_data).ok_or(EINVAL)?;
+        let target_end = self
+            .data_start_block
+            .checked_add(new_total_data_blocks)
+            .ok_or(EINVAL)?;
+
+        let mut new_ags: KVec<(u64, KBox<AllocGroup>)> = KVec::new();
+        while old_groups + new_ags.len() < MAX_ALLOC_GROUPS {
+            let rem = target_end.saturating_sub(cur);
+            if rem < self.ag_size_blocks {
+                break;
+            }
+            let is_last_possible = old_groups + new_ags.len() + 1 == MAX_ALLOC_GROUPS;
+            let len = if is_last_possible || rem < self.ag_size_blocks.saturating_mul(2) {
+                rem
+            } else {
+                self.ag_size_blocks
+            };
+            let ag = KBox::new(AllocGroup::new(cur, len, true)?, GFP_KERNEL)?;
+            unsafe { bindings::granfs_mutex_init_class(ag.lock.get(), 0) };
+            ag.with_lock(|g| g.dirty = true);
+            new_ags.push((cur, ag), GFP_KERNEL)?;
+            cur += len;
+        }
+
+        let mut extend_last_range = None;
+        let extend_last = if cur < target_end {
+            let ext_len = target_end - cur;
+            let off_res = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?;
+            let len_res = RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL)?;
+            extend_last_range = Some((cur, ext_len));
+            Some((cur, ext_len, off_res, len_res))
+        } else {
+            None
+        };
+
+        let new_groups = old_groups + new_ags.len();
+        Ok(GrowPlan {
+            new_total_data_blocks,
+            added_blocks,
+            old_groups,
+            new_groups,
+            extend_last_range,
+            extend_last,
+            new_ags,
+        })
+    }
+
+    pub fn commit_grow(&self, plan: GrowPlan) {
+        let mut idx = plan.old_groups;
+        for (start, ag) in plan.new_ags {
+            self.ag_starts[idx].store(start, Ordering::Relaxed);
+            self.group_min_seq[idx].store(u64::MAX, Ordering::Relaxed);
+            self.groups[idx].store(KBox::into_raw(ag), Ordering::Release);
+            idx += 1;
+        }
+
+        self.total_data_blocks
+            .store(plan.new_total_data_blocks, Ordering::Release);
+        self.free_blocks_total
+            .fetch_add(plan.added_blocks, Ordering::Release);
+
+        if let Some((ext_start, ext_len, off_res, len_res)) = plan.extend_last {
+            self.group(plan.old_groups - 1).with_lock(|g| {
+                g.total_blocks += ext_len;
+                g.free_range_raw_with_res(ext_start, ext_len, off_res, len_res);
+            });
+        }
+
+        self.active_groups.store(plan.new_groups, Ordering::Release);
+    }
+
     pub fn trim_free_extents(
         &self,
         bdev: *mut bindings::block_device,

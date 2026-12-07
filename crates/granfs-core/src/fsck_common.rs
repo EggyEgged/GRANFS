@@ -2,9 +2,9 @@
 //! userspace (`GCKP`) GRANFS volumes.
 
 use crate::error::{FsError, FsResult};
-use crate::format::{Superblock, BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, ROOT_INO};
-use crate::wal::{parse_frame_header, FrameHeader, WAL_FRAME_HEADER_LEN};
-use granfs_io::{align_up, BlockDevice, WriteSliceOp};
+use crate::format::{BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, ROOT_INO, Superblock};
+use crate::wal::{FrameHeader, WAL_FRAME_HEADER_LEN, parse_frame_header};
+use granfs_io::{BlockDevice, WriteSliceOp, align_up};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 pub const WAL_FRAME_MAGIC_BYTES: [u8; 4] = *b"GWAL";

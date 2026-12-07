@@ -14,18 +14,28 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// `None` => FUSE cannot be used on this host (reason printed).
 fn fuse_unavailable() -> Option<String> {
-    if OpenOptions::new().read(true).write(true).open("/dev/fuse").is_err() {
+    if OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
+        .is_err()
+    {
         return Some("/dev/fuse is not available or not accessible".into());
     }
-    let helper = ["/usr/bin/fusermount3", "/usr/bin/fusermount", "/bin/fusermount3", "/bin/fusermount"]
-        .iter()
-        .any(|p| Path::new(p).exists());
+    let helper = [
+        "/usr/bin/fusermount3",
+        "/usr/bin/fusermount",
+        "/bin/fusermount3",
+        "/bin/fusermount",
+    ]
+    .iter()
+    .any(|p| Path::new(p).exists());
     if !helper && unsafe { libc::geteuid() } != 0 {
         return Some("no fusermount helper and not running as root".into());
     }
@@ -49,7 +59,8 @@ impl Mounted {
             eprintln!("SKIPPED {name}: {why}");
             return None;
         }
-        let base = std::env::temp_dir().join(format!("granfs_live_{}_{}", name, std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("granfs_live_{}_{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let img = base.join("vol.img");
@@ -84,7 +95,13 @@ impl Mounted {
             .unwrap();
             fs.unmount().unwrap();
         }
-        let m = Mounted { mp, img, dev, core: None, server: None };
+        let m = Mounted {
+            mp,
+            img,
+            dev,
+            core: None,
+            server: None,
+        };
         m.serve()
     }
 
@@ -103,20 +120,28 @@ impl Mounted {
             threads: 4,
         };
         let shutdown = Arc::new(AtomicBool::new(false));
-        self.server = Some(std::thread::spawn(move || GranFsServer::serve(fs, mp, cfg, shutdown)));
+        self.server = Some(std::thread::spawn(move || {
+            GranFsServer::serve(fs, mp, cfg, shutdown)
+        }));
 
         // wait until the mountpoint is a different filesystem than its parent
         let parent_dev = fs::metadata(self.mp.parent().unwrap()).unwrap().dev();
         let t = Instant::now();
         loop {
-            if fs::metadata(&self.mp).map(|m| m.dev() != parent_dev).unwrap_or(false) {
+            if fs::metadata(&self.mp)
+                .map(|m| m.dev() != parent_dev)
+                .unwrap_or(false)
+            {
                 return Some(self);
             }
             if self.server.as_ref().unwrap().is_finished() {
                 let r = self.server.take().unwrap().join().unwrap();
                 panic!("FUSE server exited before the mount became ready: {r:?}");
             }
-            assert!(t.elapsed() < Duration::from_secs(15), "mount did not become ready");
+            assert!(
+                t.elapsed() < Duration::from_secs(15),
+                "mount did not become ready"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -137,7 +162,10 @@ impl Mounted {
         if let Some(h) = self.server.take() {
             let t = Instant::now();
             while !h.is_finished() {
-                assert!(t.elapsed() < Duration::from_secs(30), "FUSE server did not shut down");
+                assert!(
+                    t.elapsed() < Duration::from_secs(30),
+                    "FUSE server did not shut down"
+                );
                 std::thread::sleep(Duration::from_millis(50));
             }
             h.join().unwrap().expect("server returned an error");
@@ -184,14 +212,19 @@ fn bfree(mp: &Path) -> u64 {
 fn wait_until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
     let t = Instant::now();
     while !cond() {
-        assert!(t.elapsed() < Duration::from_secs(secs), "timed out waiting for: {what}");
+        assert!(
+            t.elapsed() < Duration::from_secs(secs),
+            "timed out waiting for: {what}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
 #[test]
 fn live_h8_o_trunc_is_honoured_on_a_real_mount() {
-    let Some(m) = Mounted::start("trunc") else { return };
+    let Some(m) = Mounted::start("trunc") else {
+        return;
+    };
     let core = m.core.clone().unwrap();
     let f = m.mp.join("f");
     // What the *server* currently stores for `f` (the kernel may serve size/data from its caches).
@@ -211,27 +244,58 @@ fn live_h8_o_trunc_is_honoured_on_a_real_mount() {
     fs::write(&f, "hello world\n").unwrap();
     assert_eq!(fs::read(&f).unwrap(), b"hello world\n");
     fs::write(&f, "hi\n").unwrap();
-    OpenOptions::new().write(true).open(&f).unwrap().sync_all().unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .sync_all()
+        .unwrap();
     let content = fs::read(&f).unwrap();
     let size = fs::metadata(&f).unwrap().len();
     let (srv_size, srv_content) = server_view(Some(3));
-    println!("[live H8] kernel view: content={content:?} size={size}; server view: content={srv_content:?} size={srv_size}");
+    println!(
+        "[live H8] kernel view: content={content:?} size={size}; server view: content={srv_content:?} size={srv_size}"
+    );
     assert_eq!(content, b"hi\n");
     assert_eq!(size, 3);
-    assert_eq!((srv_size, srv_content.as_slice()), (3, &b"hi\n"[..]), "server kept the old bytes: O_TRUNC never reached it");
+    assert_eq!(
+        (srv_size, srv_content.as_slice()),
+        (3, &b"hi\n"[..]),
+        "server kept the old bytes: O_TRUNC never reached it"
+    );
 
     // larger, extent-backed file truncated by open(O_TRUNC) alone (no write at all)
     fs::write(&f, vec![b'x'; 200_000]).unwrap();
-    OpenOptions::new().write(true).open(&f).unwrap().sync_all().unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .sync_all()
+        .unwrap();
     assert_eq!(server_view(Some(200_000)).0, 200_000);
-    drop(OpenOptions::new().write(true).truncate(true).open(&f).unwrap());
+    drop(
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&f)
+            .unwrap(),
+    );
     assert_eq!(fs::metadata(&f).unwrap().len(), 0);
     assert!(fs::read(&f).unwrap().is_empty());
-    assert_eq!(server_view(Some(0)).0, 0, "open(O_TRUNC) did not truncate the file on the server");
+    assert_eq!(
+        server_view(Some(0)).0,
+        0,
+        "open(O_TRUNC) did not truncate the file on the server"
+    );
 
     // opening WITHOUT O_TRUNC leaves the data alone
     fs::write(&f, vec![b'k'; 10_000]).unwrap();
-    OpenOptions::new().write(true).open(&f).unwrap().sync_all().unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .sync_all()
+        .unwrap();
     drop(OpenOptions::new().read(true).write(true).open(&f).unwrap());
     assert_eq!(fs::read(&f).unwrap(), vec![b'k'; 10_000]);
     assert_eq!(server_view(Some(10_000)).1, vec![b'k'; 10_000]);
@@ -250,26 +314,44 @@ fn live_h8_o_trunc_is_honoured_on_a_real_mount() {
 
 #[test]
 fn live_h7_open_unlinked_file_keeps_working_and_frees_its_blocks() {
-    let Some(mut m) = Mounted::start("unlinked") else { return };
+    let Some(mut m) = Mounted::start("unlinked") else {
+        return;
+    };
     let dir = m.mp.join("d");
     fs::create_dir(&dir).unwrap();
-    File::create(dir.join("sync_anchor")).unwrap().sync_all().unwrap();
+    File::create(dir.join("sync_anchor"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
     let baseline = bfree(&m.mp);
 
     let path = dir.join("victim");
     let data: Vec<u8> = (0..65536u32).map(|i| (i / 7) as u8).collect();
-    let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
     f.write_all(&data).unwrap();
     f.sync_all().unwrap();
 
     fs::remove_file(&path).unwrap();
     let stat_err = fs::metadata(&path).unwrap_err();
-    println!("[live H7] stat(path) after unlink -> {:?}", stat_err.raw_os_error());
+    println!(
+        "[live H7] stat(path) after unlink -> {:?}",
+        stat_err.raw_os_error()
+    );
     assert_eq!(stat_err.raw_os_error(), Some(libc::ENOENT));
 
     // everything still works through the descriptor
     let fst = f.metadata().unwrap();
-    println!("[live H7] fstat after unlink: size={} nlink={}", fst.len(), fst.nlink());
+    println!(
+        "[live H7] fstat after unlink: size={} nlink={}",
+        fst.len(),
+        fst.nlink()
+    );
     assert_eq!((fst.len(), fst.nlink()), (65536, 0));
     let mut back = vec![0u8; 65536];
     f.seek(SeekFrom::Start(0)).unwrap();
@@ -287,17 +369,26 @@ fn live_h7_open_unlinked_file_keeps_working_and_frees_its_blocks() {
     f.read_exact(&mut head).unwrap();
     assert_eq!(head, &data[..8192]);
     // the unlinked file is still charged against the volume
-    assert!(bfree(&m.mp) < baseline, "blocks freed while the file was still open");
+    assert!(
+        bfree(&m.mp) < baseline,
+        "blocks freed while the file was still open"
+    );
 
     // close -> the kernel forgets the inode -> blocks come back
     drop(f);
-    File::create(dir.join("sync_anchor")).unwrap().sync_all().unwrap(); // push the WAL
+    File::create(dir.join("sync_anchor"))
+        .unwrap()
+        .sync_all()
+        .unwrap(); // push the WAL
     let mp = m.mp.clone();
     wait_until("blocks of the closed unlinked file to be freed", 15, || {
         let _ = File::open(mp.join("d/sync_anchor")).and_then(|f| f.sync_all());
         bfree(&mp) == baseline
     });
-    println!("[live H7] bfree baseline={baseline} after close={}", bfree(&m.mp));
+    println!(
+        "[live H7] bfree baseline={baseline} after close={}",
+        bfree(&m.mp)
+    );
     assert_eq!(bfree(&m.mp), baseline);
     m.stop();
     let _ = fs::remove_dir_all(m.img.parent().unwrap());
@@ -310,7 +401,9 @@ fn live_h7_open_unlinked_file_keeps_working_and_frees_its_blocks() {
 // still walkable" smoke check under heavy concurrent rename/unlink/create traffic.
 #[test]
 fn live_h6_concurrent_rename_and_unlink_never_hang() {
-    let Some(m) = Mounted::start("h6") else { return };
+    let Some(m) = Mounted::start("h6") else {
+        return;
+    };
     let mp = m.mp.clone();
     // deterministic EINVAL from the kernel+server stack for a directory moved below itself
     fs::create_dir_all(mp.join("a/b")).unwrap();
@@ -371,18 +464,27 @@ fn live_h6_concurrent_rename_and_unlink_never_hang() {
         if p != last.0 {
             last = (p, Instant::now());
         }
-        assert!(last.1.elapsed() < Duration::from_secs(10), "no progress for 10s: filesystem hung at {p} ops");
+        assert!(
+            last.1.elapsed() < Duration::from_secs(10),
+            "no progress for 10s: filesystem hung at {p} ops"
+        );
     }
     stop.store(true, Ordering::Relaxed);
     let t = Instant::now();
     for h in hs {
         while !h.is_finished() {
-            assert!(t.elapsed() < Duration::from_secs(20), "worker hung after stop");
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "worker hung after stop"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         h.join().unwrap();
     }
-    println!("[live H6] {} concurrent rename/unlink/create ops completed, no hang", progress.load(Ordering::Relaxed));
+    println!(
+        "[live H6] {} concurrent rename/unlink/create ops completed, no hang",
+        progress.load(Ordering::Relaxed)
+    );
     assert!(progress.load(Ordering::Relaxed) > 100);
     // the tree is still walkable
     fn walk(p: &Path, depth: usize) {
@@ -399,7 +501,9 @@ fn live_h6_concurrent_rename_and_unlink_never_hang() {
 
 #[test]
 fn live_unmount_remount_is_clean_and_leaks_nothing() {
-    let Some(mut m) = Mounted::start("remount") else { return };
+    let Some(mut m) = Mounted::start("remount") else {
+        return;
+    };
     let baseline = bfree(&m.mp);
 
     // a mix of everything: data, deletions, an open-unlinked file at unmount time
@@ -429,7 +533,10 @@ fn live_unmount_remount_is_clean_and_leaks_nothing() {
     let fs2 = GranFs::mount(m.dev.clone(), MountOptions::default()).unwrap();
     let st = fs2.statfs();
     let orphans = fs2.stats.orphans_reaped.load(Ordering::Relaxed);
-    println!("[live remount] bfree now={} (empty volume baseline={baseline}), orphans reaped at mount={orphans}", st.bfree);
+    println!(
+        "[live remount] bfree now={} (empty volume baseline={baseline}), orphans reaped at mount={orphans}",
+        st.bfree
+    );
     assert_eq!(orphans, 0, "clean unmount left orphans behind");
     let rep = GranFs::fsck(m.dev.clone(), true).unwrap();
     assert!(rep.errors.is_empty(), "fsck: {:?}", rep.errors);
@@ -439,8 +546,16 @@ fn live_unmount_remount_is_clean_and_leaks_nothing() {
         .map(|i| ((10_000 + i * 700) as u64).div_ceil(4096))
         .sum::<u64>()
         + 123_456u64.div_ceil(4096);
-    assert_eq!(baseline - st.bfree, expect, "leaked or missing blocks after remount");
-    assert_eq!(fs2.read(fs2.lookup(ROOT_INO, b"tail").unwrap().ino, 0, 8).unwrap(), b"end");
+    assert_eq!(
+        baseline - st.bfree,
+        expect,
+        "leaked or missing blocks after remount"
+    );
+    assert_eq!(
+        fs2.read(fs2.lookup(ROOT_INO, b"tail").unwrap().ino, 0, 8)
+            .unwrap(),
+        b"end"
+    );
     assert!(fs2.lookup(ROOT_INO, b"held").is_err());
     drop(fs2);
     let _ = fs::remove_dir_all(m.img.parent().unwrap());
@@ -449,7 +564,9 @@ fn live_unmount_remount_is_clean_and_leaks_nothing() {
 #[test]
 fn live_posix_locks_release_on_close_under_no_open_and_no_flush() {
     use std::os::fd::AsRawFd;
-    let Some(m) = Mounted::start("locks") else { return };
+    let Some(m) = Mounted::start("locks") else {
+        return;
+    };
     let p = m.mp.join("locked.bin");
     fs::write(&p, b"lock-payload").unwrap();
 
@@ -464,7 +581,10 @@ fn live_posix_locks_release_on_close_under_no_open_and_no_flush() {
         l_len: 12,
         l_pid: 0,
     };
-    assert_eq!(unsafe { libc::fcntl(f1.as_raw_fd(), libc::F_SETLK, &mut lk1) }, 0);
+    assert_eq!(
+        unsafe { libc::fcntl(f1.as_raw_fd(), libc::F_SETLK, &mut lk1) },
+        0
+    );
 
     // Note: POSIX fcntl locks are per-(process, inode) in Linux VFS unless OFD locks are used,
     // OR we test from a child process / F_OFD_SETLK? Wait: FUSE routes POSIX locks by `owner`,
@@ -488,7 +608,10 @@ fn live_posix_locks_release_on_close_under_no_open_and_no_flush() {
     }
     let mut status = 0i32;
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "child acquired conflicting POSIX lock!");
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "child acquired conflicting POSIX lock!"
+    );
 
     // Close f1 in parent -> kernel sends FUSE_SETLK(F_UNLCK) even with no_open + no_flush
     drop(f1);
@@ -510,7 +633,10 @@ fn live_posix_locks_release_on_close_under_no_open_and_no_flush() {
     }
     let mut status2 = 0i32;
     assert_eq!(unsafe { libc::waitpid(pid2, &mut status2, 0) }, pid2);
-    assert!(libc::WIFEXITED(status2) && libc::WEXITSTATUS(status2) == 0, "lock was not released on close!");
+    assert!(
+        libc::WIFEXITED(status2) && libc::WEXITSTATUS(status2) == 0,
+        "lock was not released on close!"
+    );
 
     m.cleanup();
 }

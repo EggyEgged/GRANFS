@@ -61,7 +61,11 @@ impl GranFsServer {
         eprintln!(
             "[GRANFS] Mounted at {} | transport={} | writeback={} | no_open={} | max_write={} KiB | workers={}",
             fuse_mount.mountpoint.display(),
-            if caps.use_uring { "FUSE_OVER_IO_URING" } else { "/dev/fuse-clone" },
+            if caps.use_uring {
+                "FUSE_OVER_IO_URING"
+            } else {
+                "/dev/fuse-clone"
+            },
             caps.writeback_cache,
             caps.no_open,
             caps.max_write / 1024,
@@ -70,7 +74,12 @@ impl GranFsServer {
 
         // Step 2: Serve requests using negotiated transport.
         let result = if caps.use_uring {
-            uring_transport::run_uring_transport(dev_fd, Arc::clone(&fs), caps, Arc::clone(&shutdown))
+            uring_transport::run_uring_transport(
+                dev_fd,
+                Arc::clone(&fs),
+                caps,
+                Arc::clone(&shutdown),
+            )
         } else {
             dev_transport::run_dev_transport(
                 dev_fd,

@@ -29,6 +29,7 @@
 #include <linux/rwsem.h>
 #include <linux/sched/mm.h>
 #include <linux/security.h>
+#include <linux/shrinker.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/splice.h>
@@ -499,12 +500,13 @@ int rust_helper_granfs_bdev_flush(struct block_device *bdev)
 }
 
 /* ---- Locking helpers (rw_semaphore & spinlock & mutex) ---- */
-static struct lock_class_key granfs_rwsem_keys[4];
-static const char *const granfs_rwsem_names[4] = {
+static struct lock_class_key granfs_rwsem_keys[5];
+static const char *const granfs_rwsem_names[5] = {
 	"granfs_shard_rwsem",
 	"granfs_quiesce_rwsem",
 	"granfs_snap_rwsem",
 	"granfs_inode_rwsem",
+	"granfs_treeroot_rwsem",
 };
 
 void rust_helper_granfs_rwsem_init(struct rw_semaphore *sem)
@@ -514,7 +516,7 @@ void rust_helper_granfs_rwsem_init(struct rw_semaphore *sem)
 
 void rust_helper_granfs_rwsem_init_class(struct rw_semaphore *sem, unsigned int cls)
 {
-	unsigned int idx = cls < 4 ? cls : 0;
+	unsigned int idx = cls < 5 ? cls : 0;
 
 	__init_rwsem(sem, granfs_rwsem_names[idx], &granfs_rwsem_keys[idx]);
 }
@@ -554,12 +556,13 @@ void rust_helper_granfs_spin_unlock(spinlock_t *lock)
 	spin_unlock(lock);
 }
 
-static struct lock_class_key granfs_mutex_keys[4];
-static const char *const granfs_mutex_names[4] = {
+static struct lock_class_key granfs_mutex_keys[5];
+static const char *const granfs_mutex_names[5] = {
 	"granfs_ag_mutex",
 	"granfs_reap_mutex",
 	"granfs_sbmeta_mutex",
 	"granfs_wal_mutex",
+	"granfs_metacache_mutex",
 };
 
 void rust_helper_granfs_mutex_init(struct mutex *lock)
@@ -569,7 +572,7 @@ void rust_helper_granfs_mutex_init(struct mutex *lock)
 
 void rust_helper_granfs_mutex_init_class(struct mutex *lock, unsigned int cls)
 {
-	unsigned int idx = cls < 4 ? cls : 0;
+	unsigned int idx = cls < 5 ? cls : 0;
 
 	__mutex_init(lock, granfs_mutex_names[idx], &granfs_mutex_keys[idx]);
 }
@@ -1336,4 +1339,69 @@ ssize_t rust_helper_granfs_iomap_kvec_write(struct kiocb *iocb, const void *buf,
 
 	iov_iter_kvec(&iter, ITER_SOURCE, &iov, 1, len);
 	return iomap_file_buffered_write(iocb, &iter, ops, wops, NULL);
+}
+
+/* ---- Linux 6.18 dynamic shrinker trampoline for MetaCache ---- */
+typedef unsigned long (*granfs_shrink_count_fn)(void *priv);
+typedef unsigned long (*granfs_shrink_scan_fn)(void *priv, unsigned long nr_to_scan);
+
+struct granfs_shrinker_wrap {
+	struct shrinker *shrinker;
+	void *priv;
+	granfs_shrink_count_fn count_cb;
+	granfs_shrink_scan_fn scan_cb;
+};
+
+static unsigned long granfs_shrink_count_trampoline(struct shrinker *s, struct shrink_control *sc)
+{
+	struct granfs_shrinker_wrap *w = s->private_data;
+	(void)sc;
+	if (!w || !w->count_cb)
+		return SHRINK_EMPTY;
+	return w->count_cb(w->priv);
+}
+
+static unsigned long granfs_shrink_scan_trampoline(struct shrinker *s, struct shrink_control *sc)
+{
+	struct granfs_shrinker_wrap *w = s->private_data;
+	if (!w || !w->scan_cb)
+		return SHRINK_STOP;
+	return w->scan_cb(w->priv, sc->nr_to_scan);
+}
+
+void *rust_helper_granfs_shrinker_create(
+	const char *name, void *priv,
+	unsigned long (*count_cb)(void *),
+	unsigned long (*scan_cb)(void *, unsigned long))
+{
+	struct granfs_shrinker_wrap *w;
+	struct shrinker *s;
+
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return NULL;
+	s = shrinker_alloc(0, "%s", name ? name : "granfs-meta");
+	if (!s) {
+		kfree(w);
+		return NULL;
+	}
+	w->shrinker = s;
+	w->priv = priv;
+	w->count_cb = count_cb;
+	w->scan_cb = scan_cb;
+	s->private_data = w;
+	s->count_objects = granfs_shrink_count_trampoline;
+	s->scan_objects = granfs_shrink_scan_trampoline;
+	shrinker_register(s);
+	return w;
+}
+
+void rust_helper_granfs_shrinker_destroy(void *wrap_ptr)
+{
+	struct granfs_shrinker_wrap *w = wrap_ptr;
+	if (!w)
+		return;
+	if (w->shrinker)
+		shrinker_free(w->shrinker);
+	kfree(w);
 }
