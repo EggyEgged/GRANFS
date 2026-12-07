@@ -5,18 +5,20 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KDIR="$ROOT_DIR/kernel/linux-6.18.65"
 BZIMAGE="$KDIR/arch/x86/boot/bzImage"
 IMG="$ROOT_DIR/kernel/kvm_root.img"
+EPHEM_IMG="$ROOT_DIR/kernel/kvm_ephem_crash.img"
 STAGE="$ROOT_DIR/kernel/root_install_stage"
 INST_RD="$ROOT_DIR/kernel/root_installer.cpio.gz"
 LOG="$ROOT_DIR/benches/results/root_boot_test.log"
 
 mkdir -p "$ROOT_DIR/benches/results"
 cleanup() {
-    rm -rf "$STAGE" "$INST_RD" "$IMG"
+    rm -rf "$STAGE" "$INST_RD" "$IMG" "$EPHEM_IMG"
 }
 trap cleanup EXIT
 
-rm -rf "$STAGE" "$IMG"
+rm -rf "$STAGE" "$IMG" "$EPHEM_IMG"
 fallocate -l 512M "$IMG"
+fallocate -l 64M "$EPHEM_IMG"
 
 # Build installer staging tree containing BusyBox + GRANFS CLI + root_verify
 mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/lib,proc,sys,dev,tmp,var/tmp,mnt/root,etc}
@@ -108,6 +110,9 @@ if [ -f /etc/phase2_bitrot ]; then
     fsck-granfs -n /dev/vda || { echo "FAIL: fsck-granfs -n found metadata errors!"; halt_vm; }
     echo "[OK] fsck-granfs -n metadata check CLEAN (0 errors)"
 
+    # 2b. Verify Stage B ephemeral root persisted empty with xattr=1 after clean reboot
+    /usr/bin/root_verify --mode ephemeral_verify_empty --dir /var/tmp/granfs_ephem || { echo "FAIL: ephemeral_verify_empty failed!"; halt_vm; }
+
     # 3. Verify kernel hardware CRC32C detects bit-rot on read -> EIO!
     /usr/bin/root_verify --mode corrupt_read --dir /var/tmp/granfs_verify || { echo "FAIL: kernel did not catch bit-rot!"; halt_vm; }
 
@@ -141,6 +146,9 @@ mount -o remount,rw / || { echo "FAIL: mount -o remount,rw / failed!"; halt_vm; 
 echo "[OK] mount -o remount,rw / succeeded"
 
 /usr/bin/root_verify --mode live --dir /var/tmp/granfs_verify || { echo "FAIL: root_verify failed!"; halt_vm; }
+/usr/bin/root_verify --mode ephemeral_live --dir /var/tmp/granfs_ephem || { echo "FAIL: ephemeral_live failed!"; halt_vm; }
+/usr/bin/root_verify --mode send_autosnap_live --dir /var/tmp/granfs_send_src || { echo "FAIL: send_autosnap_live failed!"; halt_vm; }
+/usr/bin/granfs ephemeral /var/tmp/granfs_ephem/cli_test_dir off 2>/dev/null || true
 
 echo "GRANFS_ROOT_PERSIST_OK" > /etc/persist_check.txt
 touch /etc/phase2_bitrot
@@ -264,4 +272,58 @@ qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
 } | tee "$LOG"
 
 grep -q "ALL ROOT-FS, GROW, REPAIR & SECURITY CHECKS PASSED!" "$LOG"
-echo "VERIFIED: Full Linux root (/) boot + live grow + offline fsck repair + security checks passed!"
+
+echo ""
+echo ">>> Stage E: Abrupt crash-cut test on granfs.ephemeral (/dev/vdb without sync/umount) ..."
+"$ROOT_DIR/target/release/mkfs-granfs" "$EPHEM_IMG" --label GRANFS_EPHEM --compress off --wal-mb 8 --alloc-groups 4
+"$ROOT_DIR/target/release/fsck-granfs" -a "$EPHEM_IMG"
+cat > "$STAGE/init" <<'CRASHEOF'
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LD_LIBRARY_PATH=/usr/lib:/lib64:/lib
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /mnt/ephem
+mount -t granfs /dev/vda /mnt/ephem || exit 1
+if [ -f /mnt/ephem/.stage_e_done ]; then
+    /usr/bin/root_verify --mode ephemeral_verify_empty --dir /mnt/ephem/base || exit 1
+    dmesg | grep -iE "BUG:|Oops:|WARNING:|Kernel panic" && exit 1 || true
+    umount /mnt/ephem
+    echo "=== [STAGE E EPHEMERAL CRASH VERIFIED] ==="
+    sync
+    echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+    echo o > /proc/sysrq-trigger 2>/dev/null || true
+    sleep 5
+    exit 0
+fi
+mkdir -p /mnt/ephem/base
+/usr/bin/root_verify --mode ephemeral_live --dir /mnt/ephem/base || exit 1
+echo "crash_marker" > /mnt/ephem/.stage_e_done
+echo "checkpoint" > /mnt/ephem/.granfs/ctl
+# Abrupt power cut intentionally WITHOUT sync or umount while crash_ephem holds 512K spilled volatile file!
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+echo o > /proc/sysrq-trigger 2>/dev/null || true
+sleep 5
+CRASHEOF
+chmod +x "$STAGE/init"
+(cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -1 > "$INST_RD")
+{
+echo ">>> Stage E1: Populate ephemeral subtree + concurrent checkpoint + abrupt power off ..."
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
+    -kernel "$BZIMAGE" -initrd "$INST_RD" \
+    -append "console=ttyS0 loglevel=4" \
+    -drive "file=$EPHEM_IMG,format=raw,if=virtio,cache=none,aio=io_uring"
+
+echo ">>> Verifying fsck-granfs -n CLEAN on abruptly-crashed ephemeral image ..."
+"$ROOT_DIR/target/release/fsck-granfs" -n "$EPHEM_IMG"
+"$ROOT_DIR/target/release/fsck-granfs" -a "$EPHEM_IMG"
+
+echo ">>> Stage E2: Remount crashed image and verify ephemeral dir persists empty + writable ..."
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
+    -kernel "$BZIMAGE" -initrd "$INST_RD" \
+    -append "console=ttyS0 loglevel=4" \
+    -drive "file=$EPHEM_IMG,format=raw,if=virtio,cache=none,aio=io_uring"
+} | tee -a "$LOG"
+grep -q "STAGE E EPHEMERAL CRASH VERIFIED" "$LOG"
+echo "VERIFIED: Full Linux root (/) boot + live grow + offline fsck repair + ephemeral crash safety passed!"

@@ -38,6 +38,9 @@ pub const MAX_SNAPSHOTS: usize = 256;
 pub const MAX_EXTENTS_PER_INODE: usize = 1_048_576;
 pub const MAX_INLINE_RAM_BUDGET: u64 = 128 * 1024 * 1024;
 pub const MAX_REAL_INO: u64 = (1u64 << 40) - 1;
+pub const EPHEMERAL_INO_BASE: u64 = 1u64 << 59;
+pub const MAX_EPHEMERAL_INO: u64 = (1u64 << 60) - 1;
+pub const DEFAULT_MAX_EPHEMERAL_INODES: u64 = 65_536;
 pub const MAX_SNAPSHOT_ID: u64 = (1u64 << 21) - 1;
 
 /// RAII guard for `memalloc_nofs_save()` / `memalloc_nofs_restore()` so all kernel allocations

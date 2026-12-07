@@ -58,6 +58,11 @@ struct AllocGroupInner {
     /// Shared allocated physical runs (`refcount >= 2`) indexed by `start_block -> RefRun`.
     /// Allocated blocks absent from both `free_by_offset` and `ref_runs` have implicit `refcount = 1`.
     ref_runs: RBTree<u64, RefRun>,
+    /// RAM-only volatile allocations for `granfs.ephemeral` subtrees (`start_block -> len`).
+    /// Subtracted from `free_by_offset`/`free_by_len` in RAM so durable writes never collide,
+    /// and re-merged into `free_runs` during `AllocTree` commits so disk remains blind to them.
+    ephemeral_runs: RBTree<u64, u64>,
+    ephemeral_blocks: u64,
     /// Binary min-heap of quarantined runs `(wal_seq, start_block, count)` (H1).
     deferred: KVec<(u64, u64, u64)>,
 }
@@ -74,6 +79,7 @@ impl AllocGroupInner {
             free_blocks = total_blocks;
         }
         let ref_runs = RBTree::new();
+        let ephemeral_runs = RBTree::new();
         let deferred = KVec::with_capacity(64, GFP_KERNEL)?;
         Ok(Self {
             start_block,
@@ -83,6 +89,8 @@ impl AllocGroupInner {
             free_by_offset,
             free_by_len,
             ref_runs,
+            ephemeral_runs,
+            ephemeral_blocks: 0,
             deferred,
         })
     }
@@ -177,6 +185,142 @@ impl AllocGroupInner {
         self.free_blocks -= count;
         self.dirty = true;
         Ok(Some(ext_start))
+    }
+
+    /// Allocate `count` contiguous blocks strictly in RAM for `granfs.ephemeral` without dirtying `AllocTree`.
+    fn alloc_ephemeral(&mut self, count: u64) -> Result<Option<u64>> {
+        if count == 0 || self.free_blocks < count {
+            return Ok(None);
+        }
+        let Some((ext_len, ext_start)) = self
+            .free_by_len
+            .cursor_lower_bound(&(count, 0))
+            .map(|c| *c.current().0)
+        else {
+            return Ok(None);
+        };
+
+        let _nofs = NofsGuard::new();
+        let mut eph_res = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?;
+        let len_node = self.free_by_len.remove_node(&(ext_len, ext_start));
+        let off_node = self.free_by_offset.remove_node(&ext_start);
+
+        if ext_len > count {
+            let rem_start = ext_start + count;
+            let rem_len = ext_len - count;
+            if let Some(n) = off_node {
+                let _ = self
+                    .free_by_offset
+                    .insert(n.into_reservation().into_node(rem_start, rem_len));
+            } else {
+                self.free_by_offset
+                    .try_create_and_insert(rem_start, rem_len, GFP_KERNEL)?;
+            }
+            if let Some(n) = len_node {
+                let _ = self
+                    .free_by_len
+                    .insert(n.into_reservation().into_node((rem_len, rem_start), ()));
+            } else {
+                self.free_by_len
+                    .try_create_and_insert((rem_len, rem_start), (), GFP_KERNEL)?;
+            }
+        }
+
+        let mut run_start = ext_start;
+        let mut run_len = count;
+        if let Some((prev_start, prev_len)) = rb_find_lt(&mut self.ephemeral_runs, run_start) {
+            if prev_start + prev_len == run_start {
+                if let Some(n) = self.ephemeral_runs.remove_node(&prev_start) {
+                    eph_res = n.into_reservation();
+                }
+                run_start = prev_start;
+                run_len += prev_len;
+            }
+        }
+        let run_end = run_start + run_len;
+        if let Some(&next_len) = self.ephemeral_runs.get(&run_end) {
+            if let Some(n) = self.ephemeral_runs.remove_node(&run_end) {
+                eph_res = n.into_reservation();
+            }
+            run_len += next_len;
+        }
+        let _ = self
+            .ephemeral_runs
+            .insert(eph_res.into_node(run_start, run_len));
+
+        self.free_blocks -= count;
+        self.ephemeral_blocks += count;
+        Ok(Some(ext_start))
+    }
+
+    /// Return `[start .. start + count)` from `ephemeral_runs` directly to `free_by_offset`/`free_by_len`
+    /// without H1 quarantine or dirtying `AllocTree`.
+    fn free_ephemeral_range(&mut self, start: u64, count: u64) -> Result<u64> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let _nofs = NofsGuard::new();
+        let end = start.checked_add(count).ok_or(EINVAL)?;
+        let mut hits: KVec<(u64, u64)> = KVec::new();
+        if let Some((r_start, r_len)) = rb_find_lt(&mut self.ephemeral_runs, start) {
+            if r_start + r_len > start {
+                hits.push((r_start, r_len), GFP_KERNEL)?;
+            }
+        }
+        let mut cur_opt = self.ephemeral_runs.cursor_lower_bound(&start);
+        while let Some(cur) = cur_opt {
+            let (&r_start, &r_len) = cur.current();
+            if r_start >= end {
+                break;
+            }
+            hits.push((r_start, r_len), GFP_KERNEL)?;
+            cur_opt = cur.move_next();
+        }
+        if hits.is_empty() {
+            return Ok(0);
+        }
+
+        let mut total_freed = 0u64;
+        for &(r_start, r_len) in hits.iter() {
+            let r_end = r_start + r_len;
+            let ov_s = r_start.max(start);
+            let ov_e = r_end.min(end);
+            if ov_e <= ov_s {
+                continue;
+            }
+            let off_res = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?;
+            let len_res = RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL)?;
+            let extra_res = if r_start < ov_s && r_end > ov_e {
+                Some(RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?)
+            } else {
+                None
+            };
+
+            let removed = self.ephemeral_runs.remove_node(&r_start);
+            let mut reusable = removed.map(|n| n.into_reservation());
+            if r_start < ov_s {
+                if let Some(res) = reusable.take() {
+                    let _ = self
+                        .ephemeral_runs
+                        .insert(res.into_node(r_start, ov_s - r_start));
+                }
+            }
+            if r_end > ov_e {
+                if let Some(res) = reusable.take().or(extra_res) {
+                    let _ = self
+                        .ephemeral_runs
+                        .insert(res.into_node(ov_e, r_end - ov_e));
+                }
+            }
+
+            let freed = ov_e - ov_s;
+            let was_dirty = self.dirty;
+            self.free_range_raw_with_res(ov_s, freed, off_res, len_res);
+            self.dirty = was_dirty;
+            self.ephemeral_blocks = self.ephemeral_blocks.saturating_sub(freed);
+            total_freed += freed;
+        }
+        Ok(total_freed)
     }
 
     /// Reserve `count` contiguous blocks from the **tail** of a free run `[S .. S + L)` with `L > count`
@@ -799,6 +943,7 @@ pub struct ExtentAllocator {
     ag_starts: [AtomicU64; MAX_ALLOC_GROUPS],
     group_min_seq: [AtomicU64; MAX_ALLOC_GROUPS],
     free_blocks_total: AtomicU64,
+    ephemeral_blocks_total: AtomicU64,
     deferred_blocks: AtomicU64,
     global_min_seq: AtomicU64,
     defer_gen: AtomicU64,
@@ -947,6 +1092,11 @@ impl ExtentAllocator {
     }
 
     #[inline]
+    pub fn ephemeral_blocks(&self) -> u64 {
+        self.ephemeral_blocks_total.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn deferred_blocks(&self) -> u64 {
         self.deferred_blocks.load(Ordering::Relaxed)
     }
@@ -1005,6 +1155,77 @@ impl ExtentAllocator {
             }
         }
         Err(ENOSPC)
+    }
+
+    pub fn alloc_ephemeral(&self, hint: u64, count: u64) -> Result<u64> {
+        if count == 0 {
+            return Err(EINVAL);
+        }
+        let n = self.active_groups.load(Ordering::Acquire);
+        let start_ag = (hint as usize) % n;
+        for pass in 0..2 {
+            for i in 0..n {
+                let ag = self.group((start_ag + i) % n);
+                let res_opt = if pass == 0 {
+                    ag.try_with_lock(|g| g.alloc_ephemeral(count))
+                } else {
+                    Some(ag.with_lock(|g| g.alloc_ephemeral(count)))
+                };
+                if let Some(res) = res_opt {
+                    if let Some(blk) = res? {
+                        self.free_blocks_total.fetch_sub(count, Ordering::Relaxed);
+                        self.ephemeral_blocks_total.fetch_add(count, Ordering::Relaxed);
+                        return Ok(blk);
+                    }
+                }
+            }
+        }
+        Err(ENOSPC)
+    }
+
+    pub fn alloc_ephemeral_with_reclaim(
+        &self,
+        hint: u64,
+        count: u64,
+        wal: &KernelWal,
+        discard_bdev: *mut bindings::block_device,
+    ) -> Result<u64> {
+        match self.alloc_ephemeral(hint, count) {
+            Err(e) if e == ENOSPC && self.deferred_blocks() > 0 => {
+                let seq = wal.current_seq();
+                wal.sync_to_with(seq, false)?;
+                self.release_deferred(wal.durable_seq(), discard_bdev);
+                self.alloc_ephemeral(hint, count)
+            }
+            r => r,
+        }
+    }
+
+    pub fn free_ephemeral(&self, phys_block: u64, count: u64) -> Result {
+        if count == 0 {
+            return Ok(());
+        }
+        self.check_range(phys_block, count)?;
+        let mut cur = phys_block;
+        let end = phys_block + count;
+        while cur < end {
+            let idx = self.ag_index(cur);
+            let (freed, next_cur) = self.group(idx).with_lock(|g| -> Result<(u64, u64)> {
+                let ag_end = g.start_block + g.total_blocks;
+                let seg_end = end.min(ag_end);
+                if seg_end <= cur {
+                    return Err(EINVAL);
+                }
+                let f = g.free_ephemeral_range(cur, seg_end - cur)?;
+                Ok((f, seg_end))
+            })?;
+            if freed > 0 {
+                self.free_blocks_total.fetch_add(freed, Ordering::Relaxed);
+                self.ephemeral_blocks_total.fetch_sub(freed, Ordering::Relaxed);
+            }
+            cur = next_cur;
+        }
+        Ok(())
     }
 
     pub fn alloc_contiguous_with_reclaim(
@@ -1152,6 +1373,9 @@ impl ExtentAllocator {
         for (&s, &l) in g.free_by_offset.iter() {
             free_runs.push((s, l), GFP_KERNEL)?;
         }
+        for (&s, &l) in g.ephemeral_runs.iter() {
+            free_runs.push((s, l), GFP_KERNEL)?;
+        }
         for &(seq, s, cnt) in g.deferred.iter() {
             if seq <= commit_seq || seq == u64::MAX {
                 free_runs.push((s, cnt), GFP_KERNEL)?;
@@ -1217,6 +1441,10 @@ impl ExtentAllocator {
                 for (&s, &l) in g.free_by_offset.iter() {
                     free_runs.push((s, l), GFP_KERNEL)?;
                 }
+                for (&s, &l) in g.ephemeral_runs.iter() {
+                    free_runs.push((s, l), GFP_KERNEL)?;
+                }
+                Self::coalesce_runs(&mut free_runs);
                 let mut shared_runs = KVec::new();
                 for (&s, &r) in g.ref_runs.iter() {
                     shared_runs.push((s, r.len, r.refcount), GFP_KERNEL)?;

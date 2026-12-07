@@ -1,7 +1,12 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use granfs_core::{BLOCK_SIZE_U64, GranFs, MountOptions};
-use granfs_io::BlockDevice;
+use granfs_core::send_recv::{
+    DiffStats, InodeSnapshotBundle, OfflineImageSource, SnapDiffEntry, SnapInfo,
+    SnapshotMetaSource, decode_streamed_meta_items, encode_send_stream, recv_stream,
+};
+use granfs_core::{BLOCK_SIZE_U64, FsError, FsResult, GranFs, MountOptions, Timestamp};
+use granfs_io::{BlockDevice, IoError};
+use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::io::AsRawFd;
@@ -9,11 +14,267 @@ use std::path::{Path, PathBuf};
 
 const GRANFS_SUPER_MAGIC: i64 = 0x4752_414E; // "GRAN"
 const GRANFS_IOC_RESIZE_FS: libc::Ioctl = 0x4010_4701u32 as libc::Ioctl;
+const GRANFS_IOC_SNAP_INFO: libc::Ioctl = 0xC138_4702u32 as libc::Ioctl;
+const GRANFS_IOC_SNAP_DIFF: libc::Ioctl = 0xC040_4703u32 as libc::Ioctl;
+const GRANFS_IOC_SNAP_READ_DATA: libc::Ioctl = 0xC040_4704u32 as libc::Ioctl;
 
 #[repr(C)]
 struct GranfsResizeArgs {
     new_total_blocks: u64,
     flags: u64,
+}
+
+#[repr(C)]
+struct GranfsSnapInfoArgs {
+    snap_name: [u8; 256],
+    name_len: u32,
+    _pad0: u32,
+    snap_id: u64,
+    created_sec: i64,
+    created_nsec: u32,
+    _pad1: u32,
+    snap_gen: u64,
+    vol_uuid: [u8; 16],
+}
+
+#[repr(C)]
+struct GranfsSnapDiffArgs {
+    base_snap_id: u64,
+    tgt_snap_id: u64,
+    resume_ino: u64,
+    out_ptr: u64,
+    out_cap: u32,
+    out_len: u32,
+    has_more: u8,
+    _pad: [u8; 7],
+    nodes_visited: u64,
+    nodes_pruned: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GranfsSnapDiffEntIo {
+    ino: u64,
+    kind: u8,
+    _pad: [u8; 7],
+}
+
+#[repr(C)]
+struct GranfsSnapReadDataArgs {
+    snap_id: u64,
+    ino: u64,
+    offset_or_key: u64,
+    out_ptr: u64,
+    out_cap: u32,
+    out_len: u32,
+    mode: u32,
+    item_type: u8,
+    has_more: u8,
+    _pad: [u8; 2],
+    _reserved: [u64; 2],
+}
+
+struct KernelMountSource {
+    dir_file: File,
+}
+
+impl KernelMountSource {
+    fn open(mountpoint: &Path) -> Result<Self> {
+        let dir_file = File::open(mountpoint)
+            .with_context(|| format!("opening mounted GRANFS path {}", mountpoint.display()))?;
+        let _ = statfs_granfs(dir_file.as_raw_fd())?;
+        Ok(Self { dir_file })
+    }
+}
+
+fn os_to_fs_err(e: std::io::Error) -> FsError {
+    match e.raw_os_error() {
+        Some(libc::ENOENT) => FsError::NotFound,
+        Some(libc::EPERM) | Some(libc::EACCES) => FsError::PermissionDenied,
+        Some(libc::EINVAL) => FsError::InvalidArg("kernel ioctl returned EINVAL"),
+        _ => FsError::Io(IoError::Os(e)),
+    }
+}
+
+impl SnapshotMetaSource for KernelMountSource {
+    fn snap_info(&mut self, name: &str) -> FsResult<SnapInfo> {
+        let nb = name.as_bytes();
+        if nb.is_empty() || nb.len() > 255 {
+            return Err(FsError::InvalidArg("invalid snapshot name length"));
+        }
+        let mut req = GranfsSnapInfoArgs {
+            snap_name: [0u8; 256],
+            name_len: nb.len() as u32,
+            _pad0: 0,
+            snap_id: 0,
+            created_sec: 0,
+            created_nsec: 0,
+            _pad1: 0,
+            snap_gen: 0,
+            vol_uuid: [0u8; 16],
+        };
+        req.snap_name[..nb.len()].copy_from_slice(nb);
+        let rc = unsafe {
+            libc::ioctl(
+                self.dir_file.as_raw_fd(),
+                GRANFS_IOC_SNAP_INFO,
+                &mut req as *mut GranfsSnapInfoArgs,
+            )
+        };
+        if rc < 0 {
+            return Err(os_to_fs_err(std::io::Error::last_os_error()));
+        }
+        Ok(SnapInfo {
+            id: req.snap_id,
+            created_ts: Timestamp {
+                sec: req.created_sec,
+                nsec: req.created_nsec,
+            },
+            meta_root_block: 0,
+            meta_tree_height: 0,
+            snap_gen: req.snap_gen,
+            vol_uuid: req.vol_uuid,
+        })
+    }
+
+    fn diff_inodes(
+        &mut self,
+        base_snap_id: Option<u64>,
+        tgt_snap_id: u64,
+    ) -> FsResult<(Vec<SnapDiffEntry>, DiffStats)> {
+        let mut out = Vec::new();
+        let mut buf = vec![
+            GranfsSnapDiffEntIo {
+                ino: 0,
+                kind: 0,
+                _pad: [0; 7],
+            };
+            4096
+        ];
+        let mut resume_ino = 0u64;
+        let mut total_visited = 0u64;
+        let mut total_pruned = 0u64;
+        loop {
+            let mut req = GranfsSnapDiffArgs {
+                base_snap_id: base_snap_id.unwrap_or(0),
+                tgt_snap_id,
+                resume_ino,
+                out_ptr: buf.as_mut_ptr() as u64,
+                out_cap: buf.len() as u32,
+                out_len: 0,
+                has_more: 0,
+                _pad: [0; 7],
+                nodes_visited: 0,
+                nodes_pruned: 0,
+            };
+            let rc = unsafe {
+                libc::ioctl(
+                    self.dir_file.as_raw_fd(),
+                    GRANFS_IOC_SNAP_DIFF,
+                    &mut req as *mut GranfsSnapDiffArgs,
+                )
+            };
+            if rc < 0 {
+                return Err(os_to_fs_err(std::io::Error::last_os_error()));
+            }
+            total_visited += req.nodes_visited;
+            total_pruned += req.nodes_pruned;
+            for ent in &buf[..req.out_len as usize] {
+                out.push(SnapDiffEntry {
+                    ino: ent.ino,
+                    kind: ent.kind,
+                });
+            }
+            if req.has_more == 0 {
+                break;
+            }
+            resume_ino = req.resume_ino;
+        }
+        let stats = DiffStats {
+            nodes_visited: total_visited,
+            nodes_pruned: total_pruned,
+            changed_inodes: out.len() as u64,
+        };
+        Ok((out, stats))
+    }
+
+    fn read_inode_bundle(&mut self, snap_id: u64, ino: u64) -> FsResult<InodeSnapshotBundle> {
+        let mut raw_all = Vec::new();
+        let mut chunk = vec![0u8; 256 * 1024];
+        let mut item_type = 0u8;
+        let mut key = 0u64;
+        loop {
+            let mut req = GranfsSnapReadDataArgs {
+                snap_id,
+                ino,
+                offset_or_key: key,
+                out_ptr: chunk.as_mut_ptr() as u64,
+                out_cap: chunk.len() as u32,
+                out_len: 0,
+                mode: 1,
+                item_type,
+                has_more: 0,
+                _pad: [0; 2],
+                _reserved: [0; 2],
+            };
+            let rc = unsafe {
+                libc::ioctl(
+                    self.dir_file.as_raw_fd(),
+                    GRANFS_IOC_SNAP_READ_DATA,
+                    &mut req as *mut GranfsSnapReadDataArgs,
+                )
+            };
+            if rc < 0 {
+                return Err(os_to_fs_err(std::io::Error::last_os_error()));
+            }
+            raw_all.extend_from_slice(&chunk[..req.out_len as usize]);
+            if req.has_more == 0 {
+                break;
+            }
+            item_type = req.item_type;
+            key = req.offset_or_key;
+        }
+        decode_streamed_meta_items(&raw_all)
+    }
+
+    fn read_file_range(
+        &mut self,
+        snap_id: u64,
+        ino: u64,
+        offset: u64,
+        len: usize,
+    ) -> FsResult<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let cap = len.min(1024 * 1024);
+        let mut buf = vec![0u8; cap];
+        let mut req = GranfsSnapReadDataArgs {
+            snap_id,
+            ino,
+            offset_or_key: offset,
+            out_ptr: buf.as_mut_ptr() as u64,
+            out_cap: cap as u32,
+            out_len: 0,
+            mode: 0,
+            item_type: 0,
+            has_more: 0,
+            _pad: [0; 2],
+            _reserved: [0; 2],
+        };
+        let rc = unsafe {
+            libc::ioctl(
+                self.dir_file.as_raw_fd(),
+                GRANFS_IOC_SNAP_READ_DATA,
+                &mut req as *mut GranfsSnapReadDataArgs,
+            )
+        };
+        if rc < 0 {
+            return Err(os_to_fs_err(std::io::Error::last_os_error()));
+        }
+        buf.truncate(req.out_len as usize);
+        Ok(buf)
+    }
 }
 
 #[derive(Parser)]
@@ -46,6 +307,41 @@ enum Commands {
         /// New filesystem size (e.g. 1G, 768M, 204800b, or "max"; default: full device capacity)
         new_size: Option<String>,
     },
+    /// Enable or disable crash-volatile (granfs.ephemeral) mode on an empty directory
+    Ephemeral {
+        /// Target empty directory on a mounted GRANFS volume
+        dir: PathBuf,
+        /// "on" (default) or "off"
+        #[arg(default_value = "on")]
+        state: String,
+    },
+    /// Stream a full or incremental birth_gen snapshot delta stream (GSND) to stdout
+    Send {
+        /// Base snapshot name for incremental delta stream
+        #[arg(short = 'p', long = "parent")]
+        base: Option<String>,
+        /// Either <mnt>/.granfs/snapshots/<snap>, or <mnt>/<img_dev> followed by <snap>
+        target: PathBuf,
+        /// Target snapshot name (when <target> is mountpoint or block image)
+        snap: Option<String>,
+    },
+    /// Receive and verify a GSND snapshot stream from stdin into target directory
+    Recv {
+        /// Optional out-of-tree incremental state map path (.gmap)
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Target directory (mounted GRANFS dir or any destination directory)
+        target: PathBuf,
+    },
+    /// Configure rolling logarithmic micro-snapshots (.granfs/ctl auto-snap)
+    AutoSnap {
+        /// Mounted GRANFS mountpoint directory
+        mountpoint: PathBuf,
+        /// Action: "on", "off", or "trigger"
+        action: String,
+        /// Optional interval in seconds when action is "on" (default: 300)
+        interval_secs: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -71,7 +367,6 @@ fn send_ctl(ctl: &Path, cmd: &str) -> Result<()> {
         .open(ctl)
         .with_context(|| format!("opening {}", ctl.display()))?;
     f.write_all(cmd.as_bytes())?;
-    f.sync_all()?;
     Ok(())
 }
 
@@ -354,6 +649,127 @@ fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Ephemeral { dir, state } => {
+            let val = match state.trim() {
+                "on" | "1" | "true" => b"1",
+                "off" | "0" | "false" => b"0",
+                other => {
+                    anyhow::bail!("invalid ephemeral state '{other}' (expected 'on' or 'off')")
+                }
+            };
+            let c_path = std::ffi::CString::new(dir.to_string_lossy().as_bytes())
+                .context("ephemeral directory path contains interior NUL")?;
+            let rc = unsafe {
+                libc::setxattr(
+                    c_path.as_ptr(),
+                    c"user.granfs.ephemeral".as_ptr(),
+                    val.as_ptr().cast(),
+                    val.len(),
+                    0,
+                )
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!("setting user.granfs.ephemeral on {}", dir.display())
+                });
+            }
+            println!(
+                "Set granfs.ephemeral={} on {}",
+                if val == b"1" { "on" } else { "off" },
+                dir.display()
+            );
+        }
+        Commands::Send { base, target, snap } => {
+            let (vol_target, snap_name) = match snap {
+                Some(s) => (target, s),
+                None => {
+                    // Support `<mnt>/.granfs/snapshots/<snap>` directly!
+                    let name = target
+                        .file_name()
+                        .context("missing snapshot name; pass `<mnt> <snap>` or `<mnt>/.granfs/snapshots/<snap>`")?
+                        .to_string_lossy()
+                        .into_owned();
+                    let snaps_dir = target.parent().context("invalid snapshot path")?;
+                    let dot_granfs = snaps_dir.parent().context("invalid snapshot path")?;
+                    anyhow::ensure!(
+                        snaps_dir.file_name().is_some_and(|n| n == "snapshots")
+                            && dot_granfs.file_name().is_some_and(|n| n == ".granfs"),
+                        "pass `<mnt_or_img> <snap>` or `<mnt>/.granfs/snapshots/<snap>`"
+                    );
+                    let mnt = dot_granfs
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("/"));
+                    let mnt = if mnt.as_os_str().is_empty() {
+                        PathBuf::from("/")
+                    } else {
+                        mnt
+                    };
+                    (mnt, name)
+                }
+            };
+            let meta = std::fs::metadata(&vol_target)
+                .with_context(|| format!("stat {}", vol_target.display()))?;
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            let summary = if meta.is_dir() {
+                let mut src = KernelMountSource::open(&vol_target)?;
+                encode_send_stream(&mut src, base.as_deref(), &snap_name, &mut lock)
+                    .with_context(|| format!("live granfs send of '{snap_name}'"))?
+            } else {
+                let dev = BlockDevice::open(&vol_target, true)
+                    .with_context(|| format!("opening {}", vol_target.display()))?;
+                let mut src = OfflineImageSource::open(&dev)?;
+                encode_send_stream(&mut src, base.as_deref(), &snap_name, &mut lock)
+                    .with_context(|| format!("offline granfs send of '{snap_name}'"))?
+            };
+            eprintln!(
+                "Sent snapshot '{snap_name}' (changed_inodes={}, records={}, bytes={}, nodes_visited={}, nodes_pruned={})",
+                summary.changed_inodes,
+                summary.records_sent,
+                summary.data_bytes_sent,
+                summary.nodes_visited,
+                summary.nodes_pruned
+            );
+        }
+        Commands::Recv { state, target } => {
+            let stdin = std::io::stdin();
+            let mut lock = stdin.lock();
+            let summary = recv_stream(&mut lock, &target, state.as_deref())
+                .with_context(|| format!("receiving GSND stream into {}", target.display()))?;
+            println!(
+                "Received snapshot id={} gen={} (records={}, data_bytes={}) into {}",
+                summary.target_snap_id,
+                summary.target_snap_gen,
+                summary.records_applied,
+                summary.data_bytes_written,
+                target.display()
+            );
+        }
+        Commands::AutoSnap {
+            mountpoint,
+            action,
+            interval_secs,
+        } => {
+            let ctl = ctl_path(&mountpoint).with_context(|| {
+                format!("{} is not a mounted GRANFS volume", mountpoint.display())
+            })?;
+            let cmd = match (action.as_str(), interval_secs) {
+                ("on", Some(sec)) => format!("auto-snap on {sec}\n"),
+                ("on", None) => "auto-snap on\n".to_string(),
+                ("off", None) => "auto-snap off\n".to_string(),
+                ("trigger", None) => "auto-snap trigger\n".to_string(),
+                _ => anyhow::bail!(
+                    "invalid auto-snap arguments (expected 'on [secs]', 'off', or 'trigger')"
+                ),
+            };
+            send_ctl(&ctl, &cmd)?;
+            println!(
+                "Applied '{cmd_trim}' on {}",
+                mountpoint.display(),
+                cmd_trim = cmd.trim()
+            );
+        }
     }
     Ok(())
 }

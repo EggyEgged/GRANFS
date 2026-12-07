@@ -10,7 +10,7 @@ use crate::format::{
 use crate::inode::{
     DirDelta, Extent, ExtentList, FastDir, GranfsInode, XattrItem, DIRTY_ATTR, DIRTY_CRCS,
     DIRTY_DELETED, DIRTY_DIR, DIRTY_EXTENTS, DIRTY_INLINE, DIRTY_NEW, DIRTY_ORPHAN, DIRTY_SYMLINK,
-    DIRTY_XATTR,
+    DIRTY_XATTR, EPHEM_ROOT, INODE_F_EPHEMERAL,
 };
 use crate::metacache::{BTreeKey, MetaCache, VerifyCtx};
 use crate::ondisk_btree::{
@@ -178,9 +178,13 @@ pub fn fault_inode_from_meta_tree(
             .iter()
             .any(|e| !allocator.is_exclusive(e.phys_block, e.phys_blocks));
 
-    let dir_empty_init = !is_dir || mi.dir_next_seq == 0;
+    let is_ephem_root = is_dir && (mi.fs_flags & INODE_F_EPHEMERAL) != 0;
+    let dir_empty_init = !is_dir || is_ephem_root || mi.dir_next_seq == 0;
     let ptr = GranfsInode::new_with_rdev(ino, mi.mode, mi.uid, mi.gid, mi.nlink, mi.rdev)?;
     let res = unsafe {
+        if is_ephem_root {
+            (*ptr).ephemeral_state.store(EPHEM_ROOT, Ordering::Release);
+        }
         (*ptr).is_inline_atomic.store(is_inline, Ordering::Release);
         (*ptr).has_shared_extents.store(has_shared, Ordering::Release);
         (*ptr)
@@ -197,7 +201,7 @@ pub fn fault_inode_from_meta_tree(
             m.is_inline = is_inline;
             m.inline_data = inline_data;
             m.extents = extents;
-            m.dir.next_seq = mi.dir_next_seq;
+            m.dir.next_seq = if is_ephem_root { 0 } else { mi.dir_next_seq };
             m.symlink = symlink;
             Ok(())
         })
@@ -899,7 +903,14 @@ pub struct CapturedDirtyInode {
 /// the checkpoint superblock commit succeeds.
 pub fn capture_dirty_inode(gi: &GranfsInode) -> Result<Option<CapturedDirtyInode>> {
     let _nofs = NofsGuard::new();
-    let flags = gi.dirty_flags.load(Ordering::Acquire);
+    if gi.is_ephemeral_child() {
+        return Ok(None);
+    }
+    let is_ephem_root = gi.is_ephemeral_root();
+    let mut flags = gi.dirty_flags.load(Ordering::Acquire);
+    if is_ephem_root {
+        flags &= !DIRTY_DIR;
+    }
     if flags == 0 {
         return Ok(None);
     }
@@ -958,33 +969,36 @@ pub fn capture_dirty_inode(gi: &GranfsInode) -> Result<Option<CapturedDirtyInode
             }
         }
 
-        let mut cap_deltas = KVVec::with_capacity(m.dir_deltas.len(), GFP_KERNEL)?;
-        for d in m.dir_deltas.iter() {
-            let cloned = match d {
-                DirDelta::Insert {
-                    hash,
-                    name,
-                    child_ino,
-                    d_type,
-                    dir_seq,
-                } => DirDelta::Insert {
-                    hash: *hash,
-                    name: clone_kvec(name.as_slice())?,
-                    child_ino: *child_ino,
-                    d_type: *d_type,
-                    dir_seq: *dir_seq,
-                },
-                DirDelta::Remove {
-                    hash,
-                    name,
-                    dir_seq,
-                } => DirDelta::Remove {
-                    hash: *hash,
-                    name: clone_kvec(name.as_slice())?,
-                    dir_seq: *dir_seq,
-                },
-            };
-            cap_deltas.push(cloned, GFP_KERNEL)?;
+        let mut cap_deltas = KVVec::new();
+        if !is_ephem_root {
+            cap_deltas.reserve(m.dir_deltas.len(), GFP_KERNEL)?;
+            for d in m.dir_deltas.iter() {
+                let cloned = match d {
+                    DirDelta::Insert {
+                        hash,
+                        name,
+                        child_ino,
+                        d_type,
+                        dir_seq,
+                    } => DirDelta::Insert {
+                        hash: *hash,
+                        name: clone_kvec(name.as_slice())?,
+                        child_ino: *child_ino,
+                        d_type: *d_type,
+                        dir_seq: *dir_seq,
+                    },
+                    DirDelta::Remove {
+                        hash,
+                        name,
+                        dir_seq,
+                    } => DirDelta::Remove {
+                        hash: *hash,
+                        name: clone_kvec(name.as_slice())?,
+                        dir_seq: *dir_seq,
+                    },
+                };
+                cap_deltas.push(cloned, GFP_KERNEL)?;
+            }
         }
 
         let has_xattrs = if gi.xattrs_loaded.load(Ordering::Acquire) {
@@ -1004,7 +1018,7 @@ pub fn capture_dirty_inode(gi: &GranfsInode) -> Result<Option<CapturedDirtyInode
             mode: m.mode,
             uid: m.uid,
             gid: m.gid,
-            nlink: m.nlink,
+            nlink: if is_ephem_root { 2 } else { m.nlink },
             rdev: m.rdev,
             fs_flags: m.fs_flags,
             size: m.size,
@@ -1014,7 +1028,7 @@ pub fn capture_dirty_inode(gi: &GranfsInode) -> Result<Option<CapturedDirtyInode
             is_inline: m.is_inline,
             has_xattrs,
             has_crcs,
-            dir_next_seq: m.dir.next_seq,
+            dir_next_seq: if is_ephem_root { 0 } else { m.dir.next_seq },
             extent_count_hint: m.extents.len() as u32,
             inline_data: cap_inline,
             extents: cap_extents,

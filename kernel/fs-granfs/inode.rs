@@ -7,7 +7,7 @@ use crate::format::{
     nonzero_crc, BinReader, BinWriter, NofsGuard, Timestamp, BLOCK_SIZE_U64, BLOCK_SIZE_USIZE,
 };
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::alloc::{KVVec, KVec};
 use kernel::bindings;
 use kernel::prelude::*;
@@ -22,6 +22,14 @@ pub const DIRTY_XATTR: u32 = 1 << 6;
 pub const DIRTY_DELETED: u32 = 1 << 7;
 pub const DIRTY_ORPHAN: u32 = 1 << 8;
 pub const DIRTY_NEW: u32 = 1 << 9;
+
+/// Internal `fs_flags` bit (bit 24, unused by Linux `FS_*_FL`) persisted on top-level
+/// `granfs.ephemeral` root directories so they remain empty ephemeral roots after crash/remount.
+pub const INODE_F_EPHEMERAL: u32 = 1 << 24;
+
+pub const EPHEM_DURABLE: u8 = 0;
+pub const EPHEM_ROOT: u8 = 1;
+pub const EPHEM_CHILD: u8 = 2;
 
 /// Compact 40-byte extent descriptor stored in a contiguous sorted B-tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -883,6 +891,7 @@ pub struct GranfsInode {
     pub pending_alloc_blks: AtomicU64,
     pub pending_new_blks: AtomicU64,
     pub times_dirty: AtomicBool,
+    pub ephemeral_state: AtomicU8,
     lock: UnsafeCell<bindings::rw_semaphore>,
     meta: UnsafeCell<InodeMeta>,
 }
@@ -920,6 +929,7 @@ impl GranfsInode {
                 pending_alloc_blks: AtomicU64::new(0),
                 pending_new_blks: AtomicU64::new(0),
                 times_dirty: AtomicBool::new(false),
+                ephemeral_state: AtomicU8::new(EPHEM_DURABLE),
                 lock: UnsafeCell::new(unsafe { core::mem::zeroed() }),
                 meta: UnsafeCell::new(InodeMeta {
                     mode,
@@ -987,6 +997,21 @@ impl GranfsInode {
             bindings::granfs_rwsem_up_write(self.lock.get());
             r
         }
+    }
+
+    #[inline]
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral_state.load(Ordering::Acquire) != EPHEM_DURABLE
+    }
+
+    #[inline]
+    pub fn is_ephemeral_root(&self) -> bool {
+        self.ephemeral_state.load(Ordering::Acquire) == EPHEM_ROOT
+    }
+
+    #[inline]
+    pub fn is_ephemeral_child(&self) -> bool {
+        self.ephemeral_state.load(Ordering::Acquire) == EPHEM_CHILD
     }
 
     #[inline]

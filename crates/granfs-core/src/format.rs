@@ -48,6 +48,8 @@ pub const MAX_CHECKPOINT_RAW_BYTES: u64 = 1 << 30;
 pub const MIN_ENCODED_INODE_BYTES: usize = 90;
 
 pub const ROOT_INO: u64 = 1;
+/// Internal `fs_flags` bit (bit 24) persisted on top-level `granfs.ephemeral` directories.
+pub const INODE_F_EPHEMERAL: u32 = 1 << 24;
 pub const VIRTUAL_CONTROL_INO_BASE: u64 = 1u64 << 60;
 pub const VIRTUAL_GRANFS_DIR_INO: u64 = VIRTUAL_CONTROL_INO_BASE;
 pub const VIRTUAL_STATS_INO: u64 = VIRTUAL_CONTROL_INO_BASE + 1;

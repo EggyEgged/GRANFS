@@ -898,7 +898,7 @@ pub fn bulk_load_nodes(
     Ok((level_ptrs[0].child_block, level, written))
 }
 
-fn read_verified_node(dev: &BlockDevice, exp: &NodeExpectation) -> FsResult<DecodedNode> {
+pub fn read_verified_node(dev: &BlockDevice, exp: &NodeExpectation) -> FsResult<DecodedNode> {
     let raw_slice = dev.read_blocks(exp.self_block, 1)?;
     let raw: &[u8; BLOCK_SIZE_USIZE] = raw_slice[..BLOCK_SIZE_USIZE]
         .try_into()

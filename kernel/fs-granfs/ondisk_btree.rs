@@ -7,9 +7,10 @@ use crate::allocator::ExtentAllocator;
 use crate::format::{
     fnv1a_64, hw_crc32c_node, BinReader, BinWriter, NofsGuard, Timestamp, BLOCK_SIZE_U64,
     BLOCK_SIZE_USIZE, BTREE_CHILD_LEN, BTREE_LEAF_SLOT_LEN, BTREE_NODE_HEADER_LEN, GBT3_MAGIC,
-    MAX_BTREE_HEIGHT, MAX_BTREE_ITEM_PAYLOAD, MAX_NAME_LEN, NODE_TYPE_ALLOC, NODE_TYPE_META,
+    MAX_BTREE_HEIGHT, MAX_BTREE_ITEM_PAYLOAD, MAX_NAME_LEN, MAX_REAL_INO, NODE_TYPE_ALLOC,
+    NODE_TYPE_META,
 };
-use crate::metacache::{BTreeKey, MetaCache, NodeExpectation, VerifyCtx};
+use crate::metacache::{BTreeKey, MetaBlockGuard, MetaCache, NodeExpectation, VerifyCtx};
 use kernel::alloc::{KVVec, KVec};
 use kernel::bindings;
 use kernel::ffi::c_void;
@@ -1699,7 +1700,7 @@ pub fn prepare_alloc_tree_commit(
     }
     let k_max = ((approx_dirty_leaves * (alloc_height as usize + 3)) + 32) as u64;
 
-    let pool_chunks = match allocator.tail_reserve_chunks(k_max) {
+    let mut pool_chunks = match allocator.tail_reserve_chunks(k_max) {
         Ok(c) => c,
         Err(e) => {
             let mut ids = KVec::with_capacity(dirty_ags.len(), GFP_KERNEL)?;
@@ -1764,7 +1765,7 @@ pub fn prepare_alloc_tree_commit(
     let mut final_res: Option<CowMutateResult> = None;
     let mut final_cursors: KVec<u64> = KVec::new();
 
-    for _iter in 0..4 {
+    for _iter in 0..6 {
         let mut work_ags: KVec<crate::allocator::DirtyAgSnapshot> =
             KVec::with_capacity(dirty_ags.len(), GFP_KERNEL)?;
         for d in dirty_ags.iter() {
@@ -1895,7 +1896,36 @@ pub fn prepare_alloc_tree_commit(
         final_cursors = cursors;
         final_res = Some(r);
         if converged {
-            break;
+            // If any completely-unused tail chunk borders a coalesced ephemeral/free run at
+            // `c_start + c_len`, return it to `dirty_ags` and re-run once so `AllocTree`
+            // stays maximally coalesced (`fsck_v3` invariant).
+            let mut dropped_any = false;
+            if let Some(ref res_ref) = final_res {
+                let mut j = pool_chunks.len();
+                while j > 0 {
+                    j -= 1;
+                    let (ag, c_start, c_len, is_tail) = pool_chunks[j];
+                    if final_cursors[j] == c_len
+                        && (!is_tail || nodes_have_free_run_at(&res_ref.nodes, ag as u64, c_start + c_len))
+                    {
+                        let _ = allocator.release_pool_tail(ag, c_start, c_len);
+                        if let Some(pos) = dirty_ags.iter().position(|d| d.ag_id == ag as u64) {
+                            dirty_ags[pos].free_runs.push((c_start, c_len), GFP_KERNEL)?;
+                            ExtentAllocator::coalesce_runs(&mut dirty_ags[pos].free_runs);
+                        } else {
+                            let mut fresh = allocator.collect_commit_ag(ag, wal_seq)?;
+                            fresh.free_runs.push((c_start, c_len), GFP_KERNEL)?;
+                            ExtentAllocator::coalesce_runs(&mut fresh.free_runs);
+                            dirty_ags.push(fresh, GFP_KERNEL)?;
+                        }
+                        let _ = pool_chunks.remove(j);
+                        dropped_any = true;
+                    }
+                }
+            }
+            if !dropped_any {
+                break;
+            }
         }
     }
 
@@ -1904,7 +1934,9 @@ pub fn prepare_alloc_tree_commit(
     for (j, &(ag, c_start, _, is_tail)) in pool_chunks.iter().enumerate() {
         let unused = final_cursors[j];
         if unused > 0 {
-            let patched = if is_tail {
+            let patched = if is_tail
+                && !nodes_have_free_run_at(&res.nodes, ag as u64, c_start + unused)
+            {
                 patch_pool_free_run_in_nodes(&mut res.nodes, ag as u64, c_start, unused)
             } else {
                 false
@@ -1921,6 +1953,20 @@ pub fn prepare_alloc_tree_commit(
         unused_chunks,
         superseded_blocks: prev_old_alloc,
     })
+}
+
+fn nodes_have_free_run_at(nodes: &[WrittenNode], ag_id: u64, start_blk: u64) -> bool {
+    let target = BTreeKey::new(ag_id, ALLOC_ITEM_FREE_RUN, start_blk);
+    for node in nodes.iter() {
+        if node.level != 0 || node.node_type != NODE_TYPE_ALLOC {
+            continue;
+        }
+        let cnt = node_item_count(&node.buf);
+        if leaf_binary_search(&node.buf, cnt, target).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 fn patch_pool_free_run_in_nodes(
@@ -1969,4 +2015,640 @@ fn patch_pool_free_run_in_nodes(
 #[inline]
 pub fn dir_hash_key(dir_ino: u64, name: &[u8]) -> BTreeKey {
     BTreeKey::new(dir_ino, META_ITEM_DIR_HASH, fnv1a_64(name))
+}
+
+// =============================================================================
+// Synchronized Subtree-Pruned MetaTree Diff (O(changed_inodes * log N))
+// =============================================================================
+
+pub const SNAP_DIFF_ADDED: u8 = 1;
+pub const SNAP_DIFF_MODIFIED: u8 = 2;
+pub const SNAP_DIFF_DELETED: u8 = 3;
+
+#[derive(Clone, Copy)]
+pub struct SnapDiffEnt {
+    pub ino: u64,
+    pub kind: u8,
+}
+
+pub struct SnapDiffResult {
+    pub entries: KVVec<SnapDiffEnt>,
+    pub next_resume_ino: u64,
+    pub has_more: bool,
+    pub nodes_visited: u64,
+    pub nodes_pruned: u64,
+}
+
+struct CursorLevel {
+    exp: NodeExpectation,
+    guard: Option<MetaBlockGuard>,
+    next_idx: usize,
+    cnt: usize,
+    min_key: BTreeKey,
+    end_key: Option<BTreeKey>,
+}
+
+#[derive(Clone, Copy)]
+enum CursorFront {
+    Subtree {
+        level: u8,
+        block: u64,
+        min_key: BTreeKey,
+        end_key: Option<BTreeKey>,
+    },
+    LeafItem {
+        key: BTreeKey,
+    },
+    Eof,
+}
+
+struct MetaDiffCursor {
+    stack: [Option<CursorLevel>; MAX_BTREE_HEIGHT as usize],
+    sp: usize,
+    nodes_visited: u64,
+}
+
+impl MetaDiffCursor {
+    fn new(root_block: u64, tree_height: u8, max_gen: u64) -> Self {
+        let mut stack: [Option<CursorLevel>; MAX_BTREE_HEIGHT as usize] = [const { None }; MAX_BTREE_HEIGHT as usize];
+        let mut sp = 0usize;
+        if root_block != 0 && tree_height > 0 && (tree_height as usize) <= MAX_BTREE_HEIGHT as usize {
+            stack[0] = Some(CursorLevel {
+                exp: NodeExpectation {
+                    node_type: NODE_TYPE_META,
+                    expected_level: tree_height - 1,
+                    expected_gen: None,
+                    max_parent_gen: max_gen,
+                    self_block: root_block,
+                    key_lo: None,
+                    key_hi: None,
+                },
+                guard: None,
+                next_idx: 0,
+                cnt: 0,
+                min_key: BTreeKey::new(0, 0, 0),
+                end_key: None,
+            });
+            sp = 1;
+        }
+        Self {
+            stack,
+            sp,
+            nodes_visited: 0,
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            stack: [const { None }; MAX_BTREE_HEIGHT as usize],
+            sp: 0,
+            nodes_visited: 0,
+        }
+    }
+
+    #[inline]
+    fn clear_eof(&mut self) {
+        while self.sp > 0 {
+            self.sp -= 1;
+            self.stack[self.sp] = None;
+        }
+    }
+
+    fn normalize(&mut self) {
+        while self.sp > 0 {
+            let Some(ref top) = self.stack[self.sp - 1] else {
+                self.sp -= 1;
+                continue;
+            };
+            if top.guard.is_some() && top.next_idx >= top.cnt {
+                self.sp -= 1;
+                self.stack[self.sp] = None;
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn peek(&mut self) -> CursorFront {
+        self.normalize();
+        if self.sp == 0 {
+            return CursorFront::Eof;
+        }
+        let Some(ref top) = self.stack[self.sp - 1] else {
+            return CursorFront::Eof;
+        };
+        let Some(ref guard) = top.guard else {
+            return CursorFront::Subtree {
+                level: top.exp.expected_level,
+                block: top.exp.self_block,
+                min_key: top.min_key,
+                end_key: top.end_key,
+            };
+        };
+        let raw = guard.as_bytes();
+        if top.exp.expected_level == 0 {
+            let (k, _) = read_leaf_slot(raw, top.next_idx);
+            if k.obj_id > MAX_REAL_INO {
+                self.clear_eof();
+                return CursorFront::Eof;
+            }
+            return CursorFront::LeafItem { key: k };
+        }
+        let c = read_internal_child(raw, top.next_idx);
+        if c.min_key.obj_id > MAX_REAL_INO {
+            self.clear_eof();
+            return CursorFront::Eof;
+        }
+        let c_end = if top.next_idx + 1 < top.cnt {
+            Some(read_internal_child(raw, top.next_idx + 1).min_key)
+        } else {
+            top.end_key
+        };
+        CursorFront::Subtree {
+            level: top.exp.expected_level - 1,
+            block: c.child_block,
+            min_key: c.min_key,
+            end_key: c_end,
+        }
+    }
+
+    fn current_leaf_val(&self) -> &[u8] {
+        let Some(ref top) = self.stack[self.sp - 1] else {
+            return &[];
+        };
+        let Some(ref guard) = top.guard else {
+            return &[];
+        };
+        let (_, val) = read_leaf_slot(guard.as_bytes(), top.next_idx);
+        val
+    }
+
+    fn skip_subtree(&mut self) {
+        if self.sp == 0 {
+            return;
+        }
+        let is_unopened_root = self.stack[self.sp - 1]
+            .as_ref()
+            .map_or(false, |t| t.guard.is_none());
+        if is_unopened_root {
+            self.clear_eof();
+            return;
+        }
+        if let Some(ref mut top) = self.stack[self.sp - 1] {
+            top.next_idx += 1;
+        }
+        self.normalize();
+    }
+
+    fn advance_leaf(&mut self) {
+        if self.sp > 0 {
+            if let Some(ref mut top) = self.stack[self.sp - 1] {
+                top.next_idx += 1;
+            }
+            self.normalize();
+        }
+    }
+
+    fn descend(
+        &mut self,
+        cache: &MetaCache,
+        bdev: *mut bindings::block_device,
+        ctx: &VerifyCtx,
+    ) -> Result {
+        self.normalize();
+        if self.sp == 0 {
+            return Ok(());
+        }
+        let unopened_root = self.stack[self.sp - 1]
+            .as_ref()
+            .map_or(false, |t| t.guard.is_none());
+        if unopened_root {
+            let exp = self.stack[self.sp - 1].as_ref().ok_or(EIO)?.exp;
+            let guard = cache.read_verified_block(bdev, ctx, &exp)?;
+            self.nodes_visited += 1;
+            let cnt = node_item_count(guard.as_bytes());
+            if let Some(ref mut top) = self.stack[self.sp - 1] {
+                top.guard = Some(guard);
+                top.cnt = cnt;
+                top.next_idx = 0;
+            }
+            self.normalize();
+            return Ok(());
+        }
+        if self.sp >= MAX_BTREE_HEIGHT as usize {
+            return Err(EIO);
+        }
+        let (child_exp, child_min, child_end) = {
+            let Some(ref mut top) = self.stack[self.sp - 1] else {
+                return Err(EIO);
+            };
+            if top.exp.expected_level == 0 || top.next_idx >= top.cnt {
+                return Err(EIO);
+            }
+            let Some(ref guard) = top.guard else {
+                return Err(EIO);
+            };
+            let raw = guard.as_bytes();
+            let c = read_internal_child(raw, top.next_idx);
+            let c_end = if top.next_idx + 1 < top.cnt {
+                Some(read_internal_child(raw, top.next_idx + 1).min_key)
+            } else {
+                top.end_key
+            };
+            let parent_gen = guard.generation();
+            let c_exp = NodeExpectation {
+                node_type: NODE_TYPE_META,
+                expected_level: top.exp.expected_level - 1,
+                expected_gen: Some(c.child_gen),
+                max_parent_gen: parent_gen,
+                self_block: c.child_block,
+                key_lo: Some(c.min_key),
+                key_hi: c_end,
+            };
+            top.next_idx += 1;
+            (c_exp, c.min_key, c_end)
+        };
+        let guard = cache.read_verified_block(bdev, ctx, &child_exp)?;
+        self.nodes_visited += 1;
+        let cnt = node_item_count(guard.as_bytes());
+        self.stack[self.sp] = Some(CursorLevel {
+            exp: child_exp,
+            guard: Some(guard),
+            next_idx: 0,
+            cnt,
+            min_key: child_min,
+            end_key: child_end,
+        });
+        self.sp += 1;
+        self.normalize();
+        Ok(())
+    }
+
+    fn seek_to(
+        &mut self,
+        cache: &MetaCache,
+        bdev: *mut bindings::block_device,
+        ctx: &VerifyCtx,
+        target: BTreeKey,
+    ) -> Result {
+        if target.obj_id > MAX_REAL_INO {
+            self.clear_eof();
+            return Ok(());
+        }
+        while self.sp > 0 {
+            self.normalize();
+            if self.sp == 0 {
+                break;
+            }
+            let top_end = self.stack[self.sp - 1].as_ref().and_then(|t| t.end_key);
+            if let Some(ek) = top_end {
+                if ek <= target {
+                    self.sp -= 1;
+                    self.stack[self.sp] = None;
+                    continue;
+                }
+            }
+            let unopened = self.stack[self.sp - 1]
+                .as_ref()
+                .map_or(false, |t| t.guard.is_none());
+            if unopened {
+                if target == BTreeKey::new(0, 0, 0) {
+                    return Ok(());
+                }
+                self.descend(cache, bdev, ctx)?;
+                continue;
+            }
+            let lvl = self.stack[self.sp - 1]
+                .as_ref()
+                .map_or(0, |t| t.exp.expected_level);
+            if lvl == 0 {
+                if let Some(ref mut top) = self.stack[self.sp - 1] {
+                    if let Some(ref guard) = top.guard {
+                        let raw = guard.as_bytes();
+                        let pos = match leaf_binary_search(raw, top.cnt, target) {
+                            Ok(i) | Err(i) => i,
+                        };
+                        if pos > top.next_idx {
+                            top.next_idx = pos;
+                        }
+                    }
+                }
+                self.normalize();
+                return Ok(());
+            }
+            let need_descend = {
+                let Some(ref mut top) = self.stack[self.sp - 1] else {
+                    break;
+                };
+                let Some(ref guard) = top.guard else {
+                    break;
+                };
+                let raw = guard.as_bytes();
+                let mut pos = internal_find_child_idx(raw, top.cnt, target);
+                if pos < top.next_idx {
+                    pos = top.next_idx;
+                }
+                if pos >= top.cnt {
+                    top.next_idx = top.cnt;
+                    false
+                } else {
+                    top.next_idx = pos;
+                    let c = read_internal_child(raw, pos);
+                    c.min_key < target
+                }
+            };
+            if !need_descend {
+                self.normalize();
+                if self.sp > 0 {
+                    return Ok(());
+                }
+            } else {
+                self.descend(cache, bdev, ctx)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn opt_end_lte_key(end: Option<BTreeKey>, k: BTreeKey) -> bool {
+    match end {
+        Some(ek) => ek <= k,
+        None => false,
+    }
+}
+
+#[inline]
+fn opt_end_cmp_descend_a(end_a: Option<BTreeKey>, end_b: Option<BTreeKey>) -> bool {
+    match (end_a, end_b) {
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => a >= b,
+        (None, None) => true,
+        (Some(_), None) => false,
+    }
+}
+
+/// Read and verify just the root B+tree node generation (`child_gen` bound for snapshot diff).
+pub fn read_tree_root_gen(
+    cache: &MetaCache,
+    bdev: *mut bindings::block_device,
+    ctx: &VerifyCtx,
+    root_block: u64,
+    tree_height: u8,
+    max_gen: u64,
+) -> Result<u64> {
+    if root_block == 0 || tree_height == 0 {
+        return Ok(0);
+    }
+    let exp = NodeExpectation {
+        node_type: NODE_TYPE_META,
+        expected_level: tree_height - 1,
+        expected_gen: None,
+        max_parent_gen: max_gen,
+        self_block: root_block,
+        key_lo: None,
+        key_hi: None,
+    };
+    let guard = cache.read_verified_block(bdev, ctx, &exp)?;
+    Ok(guard.generation())
+}
+
+/// Paginated `O(changed_inodes * log N)` synchronized diff between optional `base` snapshot
+/// `MetaTree` and `tgt` snapshot `MetaTree`, pruning identical physical CoW subtrees in O(1).
+#[inline(never)]
+pub fn diff_meta_trees_pruned(
+    cache: &MetaCache,
+    bdev: *mut bindings::block_device,
+    ctx: &VerifyCtx,
+    base: Option<(u64, u8, u64)>,
+    tgt: (u64, u8, u64),
+    resume_ino: u64,
+    max_entries: usize,
+) -> Result<SnapDiffResult> {
+    let _nofs = NofsGuard::new();
+    let mut entries: KVVec<SnapDiffEnt> = KVVec::new();
+    if max_entries == 0 || resume_ino > MAX_REAL_INO {
+        return Ok(SnapDiffResult {
+            entries,
+            next_resume_ino: resume_ino,
+            has_more: false,
+            nodes_visited: 0,
+            nodes_pruned: 0,
+        });
+    }
+
+    let mut cur_a = match base {
+        Some((rb, th, mg)) => MetaDiffCursor::new(rb, th, mg),
+        None => MetaDiffCursor::empty(),
+    };
+    let mut cur_b = MetaDiffCursor::new(tgt.0, tgt.1, tgt.2);
+    if resume_ino > 0 {
+        let sk = BTreeKey::new(resume_ino, 0, 0);
+        cur_a.seek_to(cache, bdev, ctx, sk)?;
+        cur_b.seek_to(cache, bdev, ctx, sk)?;
+    }
+
+    let mut nodes_pruned = 0u64;
+    let mut next_resume_ino = 0u64;
+    let mut has_more = false;
+
+    loop {
+        let fa = cur_a.peek();
+        let fb = cur_b.peek();
+
+        let record_diff: Option<(u64, u8)> = match (fa, fb) {
+            (CursorFront::Eof, CursorFront::Eof) => break,
+            (CursorFront::Eof, CursorFront::Subtree { .. }) => {
+                cur_b.descend(cache, bdev, ctx)?;
+                None
+            }
+            (CursorFront::Eof, CursorFront::LeafItem { key }) => Some((key.obj_id, SNAP_DIFF_ADDED)),
+            (CursorFront::Subtree { .. }, CursorFront::Eof) => {
+                cur_a.descend(cache, bdev, ctx)?;
+                None
+            }
+            (CursorFront::LeafItem { key }, CursorFront::Eof) => {
+                Some((key.obj_id, SNAP_DIFF_DELETED))
+            }
+            (CursorFront::LeafItem { key: ka }, CursorFront::LeafItem { key: kb }) => {
+                if ka < kb {
+                    let kind = if ka.item_type == META_ITEM_INODE {
+                        SNAP_DIFF_DELETED
+                    } else {
+                        SNAP_DIFF_MODIFIED
+                    };
+                    Some((ka.obj_id, kind))
+                } else if kb < ka {
+                    let kind = if kb.item_type == META_ITEM_INODE {
+                        SNAP_DIFF_ADDED
+                    } else {
+                        SNAP_DIFF_MODIFIED
+                    };
+                    Some((kb.obj_id, kind))
+                } else if cur_a.current_leaf_val() != cur_b.current_leaf_val() {
+                    Some((ka.obj_id, SNAP_DIFF_MODIFIED))
+                } else {
+                    cur_a.advance_leaf();
+                    cur_b.advance_leaf();
+                    None
+                }
+            }
+            (CursorFront::Subtree { min_key, end_key, .. }, CursorFront::LeafItem { key: kb }) => {
+                if opt_end_lte_key(end_key, kb) || kb >= min_key {
+                    cur_a.descend(cache, bdev, ctx)?;
+                    None
+                } else {
+                    let kind = if kb.item_type == META_ITEM_INODE {
+                        SNAP_DIFF_ADDED
+                    } else {
+                        SNAP_DIFF_MODIFIED
+                    };
+                    Some((kb.obj_id, kind))
+                }
+            }
+            (CursorFront::LeafItem { key: ka }, CursorFront::Subtree { min_key, end_key, .. }) => {
+                if opt_end_lte_key(end_key, ka) || ka >= min_key {
+                    cur_b.descend(cache, bdev, ctx)?;
+                    None
+                } else {
+                    let kind = if ka.item_type == META_ITEM_INODE {
+                        SNAP_DIFF_DELETED
+                    } else {
+                        SNAP_DIFF_MODIFIED
+                    };
+                    Some((ka.obj_id, kind))
+                }
+            }
+            (
+                CursorFront::Subtree {
+                    level: la,
+                    block: ba,
+                    min_key: ma,
+                    end_key: ea,
+                },
+                CursorFront::Subtree {
+                    level: lb,
+                    block: bb,
+                    min_key: mb,
+                    end_key: eb,
+                },
+            ) => {
+                if la == lb && ba == bb {
+                    cur_a.skip_subtree();
+                    cur_b.skip_subtree();
+                    nodes_pruned += 1;
+                    None
+                } else if opt_end_lte_key(ea, mb) {
+                    cur_a.descend(cache, bdev, ctx)?;
+                    None
+                } else if opt_end_lte_key(eb, ma) {
+                    cur_b.descend(cache, bdev, ctx)?;
+                    None
+                } else if la > lb {
+                    cur_a.descend(cache, bdev, ctx)?;
+                    None
+                } else if lb > la {
+                    cur_b.descend(cache, bdev, ctx)?;
+                    None
+                } else if ma < mb {
+                    cur_a.descend(cache, bdev, ctx)?;
+                    None
+                } else if mb < ma {
+                    cur_b.descend(cache, bdev, ctx)?;
+                    None
+                } else if ea == eb {
+                    cur_a.descend(cache, bdev, ctx)?;
+                    cur_b.descend(cache, bdev, ctx)?;
+                    None
+                } else if opt_end_cmp_descend_a(ea, eb) {
+                    cur_a.descend(cache, bdev, ctx)?;
+                    None
+                } else {
+                    cur_b.descend(cache, bdev, ctx)?;
+                    None
+                }
+            }
+        };
+
+        if let Some((ino, kind)) = record_diff {
+            if entries.len() >= max_entries {
+                next_resume_ino = ino;
+                has_more = true;
+                break;
+            }
+            entries.push(SnapDiffEnt { ino, kind }, GFP_KERNEL)?;
+            let next_k = BTreeKey::new(ino.saturating_add(1), 0, 0);
+            cur_a.seek_to(cache, bdev, ctx, next_k)?;
+            cur_b.seek_to(cache, bdev, ctx, next_k)?;
+        }
+    }
+
+    Ok(SnapDiffResult {
+        entries,
+        next_resume_ino,
+        has_more,
+        nodes_visited: cur_a.nodes_visited + cur_b.nodes_visited,
+        nodes_pruned,
+    })
+}
+
+/// Paginated streaming of raw `MetaTree` items `[item_type, item_key, val_len, val]` for `ino`.
+pub fn read_snapshot_meta_items(
+    cache: &MetaCache,
+    bdev: *mut bindings::block_device,
+    ctx: &VerifyCtx,
+    root_block: u64,
+    tree_height: u8,
+    max_gen: u64,
+    ino: u64,
+    resume_type: u8,
+    resume_key: u64,
+    max_bytes: usize,
+) -> Result<(KVVec<u8>, bool, u8, u64)> {
+    let _nofs = NofsGuard::new();
+    let mut out: KVVec<u8> = KVVec::new();
+    let mut has_more = false;
+    let mut next_type = 0u8;
+    let mut next_key = 0u64;
+    let mut scan_err: Option<Error> = None;
+
+    scan_range(
+        cache,
+        bdev,
+        ctx,
+        root_block,
+        tree_height,
+        NODE_TYPE_META,
+        max_gen,
+        BTreeKey::new(ino, resume_type, resume_key),
+        BTreeKey::new(ino, u8::MAX, u64::MAX),
+        |k, val| {
+            let need = 13usize.saturating_add(val.len());
+            if out.len().saturating_add(need) > max_bytes {
+                if out.is_empty() {
+                    scan_err = Some(EINVAL);
+                    return Ok(false);
+                }
+                has_more = true;
+                next_type = k.item_type;
+                next_key = k.item_key;
+                return Ok(false);
+            }
+            if out.push(k.item_type, GFP_KERNEL).is_err()
+                || out.extend_from_slice(&k.item_key.to_le_bytes(), GFP_KERNEL).is_err()
+                || out
+                    .extend_from_slice(&(val.len() as u32).to_le_bytes(), GFP_KERNEL)
+                    .is_err()
+                || out.extend_from_slice(val, GFP_KERNEL).is_err()
+            {
+                scan_err = Some(ENOMEM);
+                return Ok(false);
+            }
+            Ok(true)
+        },
+    )?;
+    if let Some(e) = scan_err {
+        return Err(e);
+    }
+    Ok((out, has_more, next_type, next_key))
 }

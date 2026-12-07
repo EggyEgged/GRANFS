@@ -205,6 +205,527 @@ fn main() {
         return;
     }
 
+    if args.mode == "ephemeral_verify_empty" {
+        let ep = base.join("crash_ephem");
+        assert!(
+            ep.is_dir(),
+            "ephemeral root {} missing after reboot/crash",
+            ep.display()
+        );
+        let mut xbuf = [0u8; 16];
+        let cep = cstr(ep.to_str().unwrap());
+        let xr = unsafe {
+            libc::getxattr(
+                cep.as_ptr(),
+                c"user.granfs.ephemeral".as_ptr(),
+                xbuf.as_mut_ptr().cast(),
+                xbuf.len(),
+            )
+        };
+        assert_eq!(xr, 1, "expected user.granfs.ephemeral xattr len 1");
+        assert_eq!(xbuf[0], b'1', "expected user.granfs.ephemeral == '1'");
+        let count = std::fs::read_dir(&ep).unwrap().count();
+        assert_eq!(
+            count,
+            0,
+            "ephemeral root {} was NOT empty after reboot/crash (had {count} entries)",
+            ep.display()
+        );
+        let fresh = ep.join("post_boot_tmp.bin");
+        std::fs::write(&fresh, vec![0x3Cu8; 16384]).unwrap();
+        let rb = std::fs::read(&fresh).unwrap();
+        assert_eq!(rb, vec![0x3Cu8; 16384]);
+        std::fs::remove_file(&fresh).unwrap();
+        println!("[OK] ephemeral root persisted empty with ephemeral flag intact and writable");
+        return;
+    }
+
+    if args.mode == "ephemeral_live" {
+        let _ = std::fs::remove_dir_all(base);
+        std::fs::create_dir_all(base).unwrap();
+        let ep_root = base.join("work");
+        let dur_dir = base.join("durable");
+        std::fs::create_dir_all(&ep_root).unwrap();
+        std::fs::create_dir_all(&dur_dir).unwrap();
+
+        // 1. Non-empty dir rejects user.granfs.ephemeral=1 with ENOTEMPTY
+        let ne_dir = base.join("nonempty");
+        std::fs::create_dir_all(&ne_dir).unwrap();
+        std::fs::write(ne_dir.join("keep.txt"), b"x").unwrap();
+        let c_ne = cstr(ne_dir.to_str().unwrap());
+        let rc_ne = unsafe {
+            libc::setxattr(
+                c_ne.as_ptr(),
+                c"user.granfs.ephemeral".as_ptr(),
+                b"1".as_ptr().cast(),
+                1,
+                0,
+            )
+        };
+        assert!(
+            rc_ne < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTEMPTY)
+        );
+
+        // 2. Enable ephemeral via xattr + verify getxattr & listxattr
+        let c_ep = cstr(ep_root.to_str().unwrap());
+        check(
+            unsafe {
+                libc::setxattr(
+                    c_ep.as_ptr(),
+                    c"user.granfs.ephemeral".as_ptr(),
+                    b"1".as_ptr().cast(),
+                    1,
+                    0,
+                )
+            },
+            "setxattr user.granfs.ephemeral=1",
+        );
+        let mut xbuf = [0u8; 16];
+        let gx = unsafe {
+            libc::getxattr(
+                c_ep.as_ptr(),
+                c"user.granfs.ephemeral".as_ptr(),
+                xbuf.as_mut_ptr().cast(),
+                xbuf.len(),
+            )
+        };
+        assert_eq!(gx, 1);
+        assert_eq!(xbuf[0], b'1');
+        let mut lx_buf = [0u8; 512];
+        let lx =
+            unsafe { libc::listxattr(c_ep.as_ptr(), lx_buf.as_mut_ptr().cast(), lx_buf.len()) };
+        assert!(lx > 0);
+        let lx_str = String::from_utf8_lossy(&lx_buf[..lx as usize]);
+        assert!(
+            lx_str.contains("user.granfs.ephemeral"),
+            "listxattr missing user.granfs.ephemeral: {lx_str:?}"
+        );
+
+        // 3. Test .granfs/ctl ephemeral toggle on another empty dir when .granfs/ctl exists
+        let mnt_root = Path::new("/.granfs/ctl");
+        if mnt_root.exists() {
+            let ctl_dir = base.join("ctl_ephem");
+            std::fs::create_dir_all(&ctl_dir).unwrap();
+            let rel = ctl_dir.strip_prefix("/").unwrap().to_str().unwrap();
+            std::fs::write(mnt_root, format!("ephemeral {rel} on\n")).unwrap();
+            let c_ctl = cstr(ctl_dir.to_str().unwrap());
+            let gx2 = unsafe {
+                libc::getxattr(
+                    c_ctl.as_ptr(),
+                    c"user.granfs.ephemeral".as_ptr(),
+                    xbuf.as_mut_ptr().cast(),
+                    xbuf.len(),
+                )
+            };
+            assert_eq!(gx2, 1);
+            assert_eq!(xbuf[0], b'1');
+            std::fs::write(mnt_root, format!("ephemeral {rel} off\n")).unwrap();
+            let gx3 = unsafe {
+                libc::getxattr(
+                    c_ctl.as_ptr(),
+                    c"user.granfs.ephemeral".as_ptr(),
+                    xbuf.as_mut_ptr().cast(),
+                    xbuf.len(),
+                )
+            };
+            assert!(
+                gx3 < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA)
+            );
+            std::fs::remove_dir(&ctl_dir).unwrap();
+        }
+
+        // 4. Create inline, 2 MiB spilled extent file, subdir, hardlink, symlink, xattr inside ephemeral
+        let sub = ep_root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let f_inline = sub.join("inline.txt");
+        std::fs::write(&f_inline, b"ephem-inline").unwrap();
+        assert_eq!(std::fs::read(&f_inline).unwrap(), b"ephem-inline");
+
+        let f_spill = sub.join("spill.bin");
+        let spill_payload: Vec<u8> = (0..(2 * 1024 * 1024))
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        {
+            let mut f = File::create(&f_spill).unwrap();
+            f.write_all(&spill_payload).unwrap();
+            f.sync_all().unwrap();
+        }
+        assert_eq!(std::fs::read(&f_spill).unwrap(), spill_payload);
+
+        let f_link = sub.join("spill_link.bin");
+        std::fs::hard_link(&f_spill, &f_link).unwrap();
+        assert_eq!(std::fs::read(&f_link).unwrap(), spill_payload);
+
+        let f_sym = sub.join("spill_sym");
+        std::os::unix::fs::symlink("spill.bin", &f_sym).unwrap();
+        assert_eq!(std::fs::read_link(&f_sym).unwrap(), Path::new("spill.bin"));
+
+        // Inherited xattr visible on child
+        let c_spill = cstr(f_spill.to_str().unwrap());
+        assert_eq!(
+            unsafe {
+                libc::getxattr(
+                    c_spill.as_ptr(),
+                    c"user.granfs.ephemeral".as_ptr(),
+                    xbuf.as_mut_ptr().cast(),
+                    xbuf.len(),
+                )
+            },
+            1
+        );
+
+        // 5. Cross-boundary isolation: EXDEV for rename, link, FICLONE both directions
+        let dur_file = dur_dir.join("dur.bin");
+        std::fs::write(&dur_file, vec![0xD1u8; 32768]).unwrap();
+
+        let err_r1 = std::fs::rename(&f_spill, dur_dir.join("escaped.bin")).unwrap_err();
+        assert_eq!(
+            err_r1.raw_os_error(),
+            Some(libc::EXDEV),
+            "rename ephem->durable must be EXDEV"
+        );
+        let err_r2 = std::fs::rename(&dur_file, sub.join("imported.bin")).unwrap_err();
+        assert_eq!(
+            err_r2.raw_os_error(),
+            Some(libc::EXDEV),
+            "rename durable->ephem must be EXDEV"
+        );
+        let err_l1 = std::fs::hard_link(&f_spill, dur_dir.join("escaped_lnk")).unwrap_err();
+        assert_eq!(
+            err_l1.raw_os_error(),
+            Some(libc::EXDEV),
+            "link ephem->durable must be EXDEV"
+        );
+        let err_l2 = std::fs::hard_link(&dur_file, sub.join("imported_lnk")).unwrap_err();
+        assert_eq!(
+            err_l2.raw_os_error(),
+            Some(libc::EXDEV),
+            "link durable->ephem must be EXDEV"
+        );
+
+        const FICLONE: libc::Ioctl = 0x4004_9409u32 as libc::Ioctl;
+        {
+            let src_f = File::open(&f_spill).unwrap();
+            let dst_f = File::create(dur_dir.join("clone_dst.bin")).unwrap();
+            let rc = unsafe { libc::ioctl(dst_f.as_raw_fd(), FICLONE, src_f.as_raw_fd()) };
+            assert!(
+                rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EXDEV),
+                "FICLONE ephem->durable must fail with EXDEV"
+            );
+            let rc2 = unsafe {
+                libc::ioctl(
+                    src_f.as_raw_fd(),
+                    FICLONE,
+                    File::open(&dur_file).unwrap().as_raw_fd(),
+                )
+            };
+            assert!(rc2 < 0);
+        }
+
+        // 6. Concurrent durable checkpoint & snapshot exclusion while ephemeral data is spilled!
+        if mnt_root.exists() {
+            let stats = std::fs::read_to_string("/.granfs/stats").unwrap();
+            assert!(
+                stats.contains("ephemeral_blocks="),
+                "stats missing ephemeral counters: {stats}"
+            );
+            std::fs::write(mnt_root, "checkpoint\n").unwrap();
+            std::fs::write(mnt_root, "snapshot create ephem_check_snap\n").unwrap();
+            let snap_ep_path = Path::new("/.granfs/snapshots/ephem_check_snap")
+                .join(ep_root.strip_prefix("/").unwrap());
+            assert!(
+                snap_ep_path.is_dir(),
+                "ephemeral root missing from snapshot"
+            );
+            assert_eq!(
+                std::fs::read_dir(&snap_ep_path).unwrap().count(),
+                0,
+                "snapshot MUST see ephemeral root as empty"
+            );
+            std::fs::write(mnt_root, "snapshot delete ephem_check_snap\n").unwrap();
+            assert_eq!(std::fs::read(&f_spill).unwrap(), spill_payload);
+            assert_eq!(std::fs::read(&dur_file).unwrap(), vec![0xD1u8; 32768]);
+        }
+
+        // 7. Delete work tree and check stats drop back to 0 ephemeral inodes/blocks
+        std::fs::remove_dir_all(&ep_root).unwrap();
+        if Path::new("/.granfs/stats").exists() {
+            let stats = std::fs::read_to_string("/.granfs/stats").unwrap();
+            assert!(
+                stats.contains("ephemeral_inodes=0 ephemeral_blocks=0"),
+                "ephemeral leak after remove_dir_all: {stats}"
+            );
+        }
+
+        // 8. Leave populated crash_ephem for post-reboot / post-crash emptiness verification
+        let crash_ep = base.join("crash_ephem");
+        std::fs::create_dir_all(&crash_ep).unwrap();
+        let c_crash = cstr(crash_ep.to_str().unwrap());
+        check(
+            unsafe {
+                libc::setxattr(
+                    c_crash.as_ptr(),
+                    c"user.granfs.ephemeral".as_ptr(),
+                    b"1".as_ptr().cast(),
+                    1,
+                    0,
+                )
+            },
+            "setxattr crash_ephem",
+        );
+        std::fs::create_dir_all(crash_ep.join("volatile_sub")).unwrap();
+        std::fs::write(
+            crash_ep.join("volatile_sub/spill.bin"),
+            vec![0xEEu8; 512 * 1024],
+        )
+        .unwrap();
+        println!(
+            "[OK] ephemeral_live verified (xattr/ctl, inline+2M spill, -EXDEV, checkpoint, snap exclusion, cleanup)"
+        );
+        return;
+    }
+
+    if args.mode == "send_autosnap_live" {
+        use std::process::Command;
+
+        let _ = std::fs::remove_dir_all(base);
+        std::fs::create_dir_all(base.join("src/sub")).unwrap();
+        std::fs::write(base.join("src/sub/inline.txt"), b"live-inline-v1").unwrap();
+        let mut big = vec![0x41u8; 256 * 1024];
+        {
+            let mut f = File::create(base.join("src/big.bin")).unwrap();
+            f.write_all(&big).unwrap();
+            f.sync_all().unwrap();
+        }
+        std::os::unix::fs::symlink("sub/inline.txt", base.join("src/sym")).unwrap();
+        std::fs::write(base.join("src/doomed.txt"), b"remove-me").unwrap();
+        let c_doomed = cstr(base.join("src/doomed.txt").to_str().unwrap());
+        check(
+            unsafe {
+                libc::lsetxattr(
+                    c_doomed.as_ptr(),
+                    c"user.send".as_ptr(),
+                    b"v1".as_ptr().cast(),
+                    2,
+                    0,
+                )
+            },
+            "setxattr doomed.txt",
+        );
+
+        let ephem_stage = Path::new("/var/tmp/granfs_send_ephem_stage");
+        let _ = std::fs::remove_dir_all(ephem_stage);
+        std::fs::create_dir_all(ephem_stage).unwrap();
+        let c_ephem_stage = cstr(ephem_stage.to_str().unwrap());
+        check(
+            unsafe {
+                libc::setxattr(
+                    c_ephem_stage.as_ptr(),
+                    c"user.granfs.ephemeral".as_ptr(),
+                    b"1".as_ptr().cast(),
+                    1,
+                    0,
+                )
+            },
+            "setxattr granfs_send_ephem_stage",
+        );
+
+        std::fs::write("/.granfs/ctl", "snapshot create send_s1\n").unwrap();
+
+        // Full live send -> recv (artifacts kept in ephemeral stage so send_s2 only diffs src/)
+        let full_gsnd = ephem_stage.join("live_full.gsnd");
+        let full_out = Command::new("/usr/bin/granfs")
+            .args(["send", "/.granfs/snapshots/send_s1"])
+            .output()
+            .expect("run granfs send full");
+        assert!(
+            full_out.status.success(),
+            "granfs send full failed: {}",
+            String::from_utf8_lossy(&full_out.stderr)
+        );
+        std::fs::write(&full_gsnd, &full_out.stdout).unwrap();
+
+        let mirror = ephem_stage.join("mirror");
+        let state_gmap = ephem_stage.join("live_recv.gmap");
+        let mut recv_cmd = Command::new("/usr/bin/granfs")
+            .args([
+                "recv",
+                "--state",
+                state_gmap.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ])
+            .stdin(std::fs::File::open(&full_gsnd).unwrap())
+            .output()
+            .expect("run granfs recv full");
+        assert!(
+            recv_cmd.status.success(),
+            "granfs recv full failed: {}",
+            String::from_utf8_lossy(&recv_cmd.stderr)
+        );
+        assert!(state_gmap.exists(), "out-of-tree .gmap missing");
+
+        let mirror_sub = mirror.join(base.strip_prefix("/").unwrap()).join("src");
+        assert_eq!(std::fs::read(mirror_sub.join("big.bin")).unwrap(), big);
+        assert_eq!(
+            std::fs::read(mirror_sub.join("sub/inline.txt")).unwrap(),
+            b"live-inline-v1"
+        );
+        assert_eq!(
+            std::fs::read_link(mirror_sub.join("sym")).unwrap(),
+            Path::new("sub/inline.txt")
+        );
+
+        // Mutate ONLY 12 KiB at offset 128 KiB + rename dir + delete doomed + add delta.txt
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(base.join("src/big.bin"))
+                .unwrap();
+            f.seek(SeekFrom::Start(128 * 1024)).unwrap();
+            let patch = vec![0x7Eu8; 12 * 1024];
+            f.write_all(&patch).unwrap();
+            f.sync_all().unwrap();
+            big[128 * 1024..140 * 1024].copy_from_slice(&patch);
+        }
+        std::fs::rename(base.join("src/sub"), base.join("src/sub_mv")).unwrap();
+        std::fs::remove_file(base.join("src/doomed.txt")).unwrap();
+        std::fs::write(base.join("src/delta.txt"), b"incremental-ok").unwrap();
+
+        std::fs::write("/.granfs/ctl", "snapshot create send_s2\n").unwrap();
+
+        let delta_gsnd = ephem_stage.join("live_delta.gsnd");
+        let inc_out = Command::new("/usr/bin/granfs")
+            .args(["send", "-p", "send_s1", "/", "send_s2"])
+            .output()
+            .expect("run granfs send incremental");
+        assert!(
+            inc_out.status.success(),
+            "granfs send delta failed: {}",
+            String::from_utf8_lossy(&inc_out.stderr)
+        );
+        assert!(
+            inc_out.stdout.len() < 128 * 1024,
+            "incremental birth_gen send too large ({} bytes vs 256K file)",
+            inc_out.stdout.len()
+        );
+        std::fs::write(&delta_gsnd, &inc_out.stdout).unwrap();
+
+        recv_cmd = Command::new("/usr/bin/granfs")
+            .args([
+                "recv",
+                "--state",
+                state_gmap.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ])
+            .stdin(std::fs::File::open(&delta_gsnd).unwrap())
+            .output()
+            .expect("run granfs recv delta");
+        assert!(
+            recv_cmd.status.success(),
+            "granfs recv delta failed: {}",
+            String::from_utf8_lossy(&recv_cmd.stderr)
+        );
+
+        assert!(!mirror_sub.join("sub").exists());
+        assert!(!mirror_sub.join("doomed.txt").exists());
+        assert_eq!(
+            std::fs::read(mirror_sub.join("sub_mv/inline.txt")).unwrap(),
+            b"live-inline-v1"
+        );
+        assert_eq!(
+            std::fs::read(mirror_sub.join("delta.txt")).unwrap(),
+            b"incremental-ok"
+        );
+        assert_eq!(std::fs::read(mirror_sub.join("big.bin")).unwrap(), big);
+
+        // .granfs/ctl auto-snap creation + logarithmic retention pruning + cp undo
+        let undo_file = base.join("important.txt");
+        std::fs::write(&undo_file, b"v1-important-data").unwrap();
+        let st = Command::new("/usr/bin/granfs")
+            .args(["auto-snap", "/", "trigger"])
+            .status()
+            .expect("auto-snap trigger");
+        assert!(st.success());
+
+        std::fs::write(&undo_file, b"clobbered!").unwrap();
+        let mut auto_snaps: Vec<String> = std::fs::read_dir("/.granfs/snapshots")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("auto-"))
+            .collect();
+        auto_snaps.sort();
+        assert!(!auto_snaps.is_empty(), "expected auto-* snapshot created");
+        let latest_auto = auto_snaps.last().unwrap();
+        let snap_undo_path = Path::new("/.granfs/snapshots")
+            .join(latest_auto)
+            .join(undo_file.strip_prefix("/").unwrap());
+        assert_eq!(
+            std::fs::read(&snap_undo_path).unwrap(),
+            b"v1-important-data"
+        );
+        std::fs::copy(&snap_undo_path, &undo_file).unwrap();
+        assert_eq!(std::fs::read(&undo_file).unwrap(), b"v1-important-data");
+
+        // Rapid triggers to exercise live kernel retention pruning (<= 12 auto-5m-* snapshots)
+        for _ in 0..15 {
+            let s = Command::new("/usr/bin/granfs")
+                .args(["auto-snap", "/", "trigger"])
+                .status()
+                .unwrap();
+            assert!(s.success());
+        }
+        let cnt_5m = std::fs::read_dir("/.granfs/snapshots")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("auto-5m-"))
+            .count();
+        assert!(
+            cnt_5m <= 12,
+            "expected <= 12 retained auto-5m-* snapshots, got {cnt_5m}"
+        );
+
+        // Periodic background timer on/off sanity
+        assert!(
+            Command::new("/usr/bin/granfs")
+                .args(["auto-snap", "/", "on", "1"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(base.join("tick.txt"), b"tick").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        assert!(
+            Command::new("/usr/bin/granfs")
+                .args(["auto-snap", "/", "off"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Cleanup temporary artifacts
+        std::fs::write("/.granfs/ctl", "snapshot delete send_s1\n").unwrap();
+        std::fs::write("/.granfs/ctl", "snapshot delete send_s2\n").unwrap();
+        for e in std::fs::read_dir("/.granfs/snapshots").unwrap().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("auto-") {
+                let _ = std::fs::write("/.granfs/ctl", format!("snapshot delete {n}\n"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&mirror);
+        let _ = std::fs::remove_file(&full_gsnd);
+        let _ = std::fs::remove_file(&delta_gsnd);
+        let _ = std::fs::remove_file(&state_gmap);
+        let _ = std::fs::remove_dir_all(ephem_stage);
+        let _ = std::fs::remove_dir_all(base);
+
+        println!(
+            "[OK] send_autosnap_live verified (live full/delta GSND send->recv, birth_gen skip, auto-snap + cp undo + 5m/1h/1d retention)"
+        );
+        return;
+    }
+
     if args.mode == "corrupt_read" {
         let p = base.join("victim_crc.bin");
         let mut f = File::open(&p).expect("open victim_crc.bin");

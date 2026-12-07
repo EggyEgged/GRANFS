@@ -31,7 +31,8 @@ const KERNEL_SUPPORTED_FS_FLAGS: u32 = 0x0000_0008 // FS_SYNC_FL
     | 0x0000_0010 // FS_IMMUTABLE_FL
     | 0x0000_0020 // FS_APPEND_FL
     | 0x0000_0040 // FS_NODUMP_FL
-    | 0x0000_0080; // FS_NOATIME_FL
+    | 0x0000_0080 // FS_NOATIME_FL
+    | crate::format::INODE_F_EPHEMERAL;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KExtent {

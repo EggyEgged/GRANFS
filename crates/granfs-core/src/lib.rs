@@ -10,6 +10,7 @@ pub mod fsck_common;
 pub mod fsck_v3;
 pub mod inode;
 pub mod kernel_fsck;
+pub mod send_recv;
 pub mod wal;
 
 pub use error::{FsError, FsResult};
