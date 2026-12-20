@@ -32,6 +32,7 @@ const KERNEL_SUPPORTED_FS_FLAGS: u32 = 0x0000_0008 // FS_SYNC_FL
     | 0x0000_0020 // FS_APPEND_FL
     | 0x0000_0040 // FS_NODUMP_FL
     | 0x0000_0080 // FS_NOATIME_FL
+    | crate::format::INODE_F_VERITY
     | crate::format::INODE_F_EPHEMERAL;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +64,8 @@ pub(crate) struct KInode {
     pub(crate) entries: BTreeMap<Vec<u8>, (u64, u8)>,
     pub(crate) symlink: Vec<u8>,
     pub(crate) xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(crate) verity_root: Option<crate::verity::MetaVerityRootItem>,
+    pub(crate) verity_extents: Vec<KExtent>,
 }
 
 impl KInode {
@@ -95,6 +98,8 @@ impl KInode {
             entries: BTreeMap::new(),
             symlink: Vec::new(),
             xattrs: Vec::new(),
+            verity_root: None,
+            verity_extents: Vec::new(),
         }
     }
 
@@ -314,7 +319,7 @@ pub fn is_kernel_volume(dev: &BlockDevice, sb: &Superblock) -> FsResult<bool> {
     let (cp_blk, cp_bytes) = sb.active_checkpoint_location();
     if cp_bytes >= KERNEL_CKPT_HDR_LEN as u64 && cp_blk < dev_blocks {
         let buf = dev.read_blocks(cp_blk, 1)?;
-        if &buf[0..4] == KERNEL_CKPT_MAGIC_V1 || &buf[0..4] == KERNEL_CKPT_MAGIC_V2 {
+        if buf[0..4] == KERNEL_CKPT_MAGIC_V1 || buf[0..4] == KERNEL_CKPT_MAGIC_V2 {
             return Ok(true);
         }
     }
@@ -333,10 +338,11 @@ pub fn is_kernel_volume(dev: &BlockDevice, sb: &Superblock) -> FsResult<bool> {
             for i in 0..take {
                 let off = i * BLOCK_SIZE_USIZE;
                 let hdr_bytes = &chunk[off..off + WAL_FRAME_HEADER_LEN];
-                if let Some(hdr) = parse_frame_header(hdr_bytes) {
-                    if hdr.uuid == sb.uuid && &hdr_bytes[60..64] == b"KRNL" {
-                        return Ok(true);
-                    }
+                if let Some(hdr) = parse_frame_header(hdr_bytes)
+                    && hdr.uuid == sb.uuid
+                    && &hdr_bytes[60..64] == b"KRNL"
+                {
+                    return Ok(true);
                 }
                 if blk == 0
                     && i == 0
@@ -890,30 +896,25 @@ pub fn fsck_kernel_volume_with_options(
                     let data = dev.read_blocks(ext.phys_block + blk_off, take as usize)?;
                     for b in 0..take {
                         let lblk = start_blk + blk_off + b;
-                        if let Some(&expected) = ki.block_crcs.get(&lblk) {
-                            if expected != 0 {
-                                let off = (b as usize) * BLOCK_SIZE_USIZE;
-                                let slice = &data[off..off + BLOCK_SIZE_USIZE];
-                                let actual = nonzero_crc(crc32c::crc32c(slice));
-                                if actual != expected {
-                                    if opts.zero_corrupt_data && opts.mode == FsckMode::YesRepair {
-                                        let lo = lblk * BLOCK_SIZE_U64;
-                                        splice_kextent(
-                                            &mut ki.extents,
-                                            lo,
-                                            lo + BLOCK_SIZE_U64,
-                                            None,
-                                        );
-                                        ki.block_crcs.remove(&lblk);
-                                        issues.push(format!(
-                                            "zeroed/punched corrupt block {lblk} in inode {ino}"
-                                        ));
-                                        needs_commit = true;
-                                    } else {
-                                        uncorrected_errors.push(format!(
+                        if let Some(&expected) = ki.block_crcs.get(&lblk)
+                            && expected != 0
+                        {
+                            let off = (b as usize) * BLOCK_SIZE_USIZE;
+                            let slice = &data[off..off + BLOCK_SIZE_USIZE];
+                            let actual = nonzero_crc(crc32c::crc32c(slice));
+                            if actual != expected {
+                                if opts.zero_corrupt_data && opts.mode == FsckMode::YesRepair {
+                                    let lo = lblk * BLOCK_SIZE_U64;
+                                    splice_kextent(&mut ki.extents, lo, lo + BLOCK_SIZE_U64, None);
+                                    ki.block_crcs.remove(&lblk);
+                                    issues.push(format!(
+                                        "zeroed/punched corrupt block {lblk} in inode {ino}"
+                                    ));
+                                    needs_commit = true;
+                                } else {
+                                    uncorrected_errors.push(format!(
                                             "inode {ino} bit-rot at blk {lblk}: expected {expected:#x}, got {actual:#x}"
                                         ));
-                                    }
                                 }
                             }
                         }
@@ -1261,6 +1262,8 @@ fn decode_kernel_inode(r: &mut BinReader<'_>, is_v2: bool) -> FsResult<KInode> {
         entries,
         symlink,
         xattrs,
+        verity_root: None,
+        verity_extents: Vec::new(),
     })
 }
 
@@ -1397,6 +1400,22 @@ pub(crate) fn validate_wal_record(tag: u8, r: &mut BinReader<'_>) -> FsResult<()
                 Timestamp::decode(r)?,
             );
         }
+        19 => {
+            let _ = r.read_u64()?;
+            let raw_vr = r.read_bytes(crate::verity::VERITY_ROOT_ENCODED_LEN)?;
+            let _ = crate::verity::MetaVerityRootItem::decode(raw_vr)?;
+            let cnt = r.read_u32()? as usize;
+            if cnt > 8192 {
+                return Err(FsError::Corrupt(
+                    "WAL SetVerity extent count too large".into(),
+                ));
+            }
+            let bytes = cnt
+                .checked_mul(32)
+                .ok_or_else(|| FsError::Corrupt("WAL SetVerity extent overflow".into()))?;
+            let _ = r.read_bytes(bytes)?;
+            let _ = Timestamp::decode(r)?;
+        }
         _ => return Err(FsError::Corrupt(format!("unknown kernel WAL tag {tag}"))),
     }
     Ok(())
@@ -1457,7 +1476,7 @@ pub(crate) fn apply_wal_record(
             let child_ino = r.read_u64()?;
             let mtime = Timestamp::decode(r)?;
             if let Some(ki) = inodes.get_mut(&dir_ino) {
-                ki.entries.insert(name, (child_ino, libc::DT_UNKNOWN as u8));
+                ki.entries.insert(name, (child_ino, libc::DT_UNKNOWN));
                 ki.mtime = mtime;
             }
         }
@@ -1592,10 +1611,11 @@ pub(crate) fn apply_wal_record(
         }
         13 => {
             let ino = r.read_u64()?;
-            let fs_flags = r.read_u32()? & KERNEL_SUPPORTED_FS_FLAGS;
+            let fs_flags =
+                r.read_u32()? & (KERNEL_SUPPORTED_FS_FLAGS & !crate::format::INODE_F_VERITY);
             let mtime = Timestamp::decode(r)?;
             if let Some(ki) = inodes.get_mut(&ino) {
-                ki.fs_flags = fs_flags;
+                ki.fs_flags = (ki.fs_flags & crate::format::INODE_F_VERITY) | fs_flags;
                 ki.mtime = mtime;
             }
         }
@@ -1692,6 +1712,35 @@ pub(crate) fn apply_wal_record(
                 ki.atime = atime;
                 ki.mtime = mtime;
                 ki.ctime = ctime;
+            }
+        }
+        19 => {
+            let ino = r.read_u64()?;
+            let raw_vr = r.read_bytes(crate::verity::VERITY_ROOT_ENCODED_LEN)?;
+            let vr = crate::verity::MetaVerityRootItem::decode(raw_vr)?;
+            let cnt = r.read_u32()? as usize;
+            if cnt > 8192 || cnt.saturating_mul(32) > r.remaining() {
+                return Err(FsError::Corrupt(
+                    "WAL SetVerity extents out of bounds".into(),
+                ));
+            }
+            let mut vexts = Vec::with_capacity(cnt);
+            for _ in 0..cnt {
+                vexts.push(KExtent {
+                    logical_offset: r.read_u64()?,
+                    logical_len: r.read_u64()?,
+                    phys_block: r.read_u64()?,
+                    phys_blocks: r.read_u64()?,
+                    birth_gen: 0,
+                });
+            }
+            let mtime = Timestamp::decode(r)?;
+            if let Some(ki) = inodes.get_mut(&ino) {
+                ki.verity_root = Some(vr);
+                ki.verity_extents = vexts;
+                ki.fs_flags |= crate::format::INODE_F_VERITY;
+                ki.mtime = mtime;
+                ki.ctime = mtime;
             }
         }
         _ => return Err(FsError::Corrupt(format!("unknown kernel WAL tag {tag}"))),

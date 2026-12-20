@@ -22,10 +22,13 @@ pub const DIRTY_XATTR: u32 = 1 << 6;
 pub const DIRTY_DELETED: u32 = 1 << 7;
 pub const DIRTY_ORPHAN: u32 = 1 << 8;
 pub const DIRTY_NEW: u32 = 1 << 9;
+pub const DIRTY_VERITY: u32 = 1 << 10;
 
 /// Internal `fs_flags` bit (bit 24, unused by Linux `FS_*_FL`) persisted on top-level
 /// `granfs.ephemeral` root directories so they remain empty ephemeral roots after crash/remount.
 pub const INODE_F_EPHEMERAL: u32 = 1 << 24;
+/// Linux `FS_VERITY_FL` (bit 20) persisted on verity-sealed regular files.
+pub const INODE_F_VERITY: u32 = 0x0010_0000;
 
 pub const EPHEM_DURABLE: u8 = 0;
 pub const EPHEM_ROOT: u8 = 1;
@@ -90,6 +93,11 @@ impl ExtentList {
     #[inline]
     pub fn iter(&self) -> ExtentBTreeIter<'_> {
         self.tree.iter()
+    }
+
+    #[inline]
+    pub fn set_all_birth_gen(&mut self, birth_gen: u64) {
+        self.tree.set_all_birth_gen(birth_gen);
     }
 
     #[inline]
@@ -449,6 +457,21 @@ impl FastDir {
         let h = fnv1a_hash(name);
         let (idx, _) = self.find_slot_with_hash(name, h)?;
         self.slots[idx].as_ref().map(|e| e.ino)
+    }
+
+    pub fn lookup_with_dtype(&self, name: &[u8]) -> Option<(u64, u8)> {
+        let h = fnv1a_hash(name);
+        let (idx, _) = self.find_slot_with_hash(name, h)?;
+        self.slots[idx].as_ref().map(|e| (e.ino, e.d_type))
+    }
+
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.free_slots.clear();
+        self.count = 0;
+        self.next_seq = 0;
+        self.index.clear();
+        self.index_used = 0;
     }
 
     pub fn lookup_seq(&self, name: &[u8]) -> Option<u64> {
@@ -837,6 +860,8 @@ pub struct InodeMeta {
     pub crc_dirty_all: bool,
     pub symlink: KVec<u8>,
     pub xattrs: KVec<XattrItem>,
+    pub verity_root: Option<crate::ondisk_btree::MetaVerityRootItem>,
+    pub verity_extents: ExtentList,
 }
 
 impl InodeMeta {
@@ -892,6 +917,10 @@ pub struct GranfsInode {
     pub pending_new_blks: AtomicU64,
     pub times_dirty: AtomicBool,
     pub ephemeral_state: AtomicU8,
+    pub is_verity: AtomicBool,
+    pub tx_id: AtomicU64,
+    pub is_tx_root: AtomicBool,
+    pub tx_gen: AtomicU64,
     lock: UnsafeCell<bindings::rw_semaphore>,
     meta: UnsafeCell<InodeMeta>,
 }
@@ -930,6 +959,10 @@ impl GranfsInode {
                 pending_new_blks: AtomicU64::new(0),
                 times_dirty: AtomicBool::new(false),
                 ephemeral_state: AtomicU8::new(EPHEM_DURABLE),
+                is_verity: AtomicBool::new(false),
+                tx_id: AtomicU64::new(0),
+                is_tx_root: AtomicBool::new(false),
+                tx_gen: AtomicU64::new(0),
                 lock: UnsafeCell::new(unsafe { core::mem::zeroed() }),
                 meta: UnsafeCell::new(InodeMeta {
                     mode,
@@ -953,6 +986,8 @@ impl GranfsInode {
                     crc_dirty_all: false,
                     symlink: KVec::new(),
                     xattrs: KVec::new(),
+                    verity_root: None,
+                    verity_extents: ExtentList::new(),
                 }),
             },
             GFP_KERNEL,
@@ -977,6 +1012,11 @@ impl GranfsInode {
         if unsafe { (*ptr).refcount.fetch_sub(1, Ordering::AcqRel) } == 1 {
             drop(unsafe { KBox::from_raw(ptr) });
         }
+    }
+
+    #[inline]
+    pub fn is_tx_staged(&self) -> bool {
+        self.tx_id.load(Ordering::Acquire) != 0
     }
 
     #[inline]

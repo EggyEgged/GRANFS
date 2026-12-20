@@ -57,6 +57,7 @@ copy_bin_with_libs "$ROOT_DIR/target/release/granfs" "$STAGE/usr/bin"
 copy_bin_with_libs "$ROOT_DIR/target/release/fsck-granfs" "$STAGE/usr/sbin"
 ln -sf fsck-granfs "$STAGE/usr/sbin/fsck.granfs"
 copy_bin_with_libs "$ROOT_DIR/target/release/meta-bench" "$STAGE/usr/bin"
+copy_bin_with_libs "$ROOT_DIR/target/release/root_verify" "$STAGE/usr/bin"
 FIO_BIN="$(command -v fio || true)"
 if [ -z "$FIO_BIN" ] && [ -f "$ROOT_DIR/kernel/xfstests/rootfs.ext4" ]; then
     FIO_TMP="$(mktemp)"
@@ -251,6 +252,14 @@ run_bench_suite "nvme" "/dev/vda" 512 256 20000
 if [ -b /dev/ram0 ]; then
     run_bench_suite "ram" "/dev/ram0" 256 256 20000
 fi
+
+# Phase 3: Native BLAKE3 B+Tree Verity Page-In Read Overhead (NVMe)
+echo ""
+echo "=== [PHASE 3] Verity Page-In Read Overhead (/dev/vda) ==="
+mkfs-granfs -f /dev/vda --compress off --wal-mb 64 --alloc-groups 16 >/dev/null
+mount -t granfs -o noatime /dev/vda /mnt/test
+root_verify --mode verity_bench --dir /mnt/test
+umount /mnt/test
 
 echo "=== CHECKING DMESG FOR ANY WARNINGS OR BUGS ==="
 dmesg | grep -iE "BUG:|Oops:|WARNING:|granfs" | tail -n 30 || true

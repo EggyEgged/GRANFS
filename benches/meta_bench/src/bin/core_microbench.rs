@@ -11,7 +11,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -99,7 +99,7 @@ fn bench_blake3() -> (f64, f64) {
     (mbs_4k, mbs_128k)
 }
 
-fn bench_core_read_into(tmp_dir: &PathBuf) -> (f64, usize, f64, f64, f64, f64) {
+fn bench_core_read_into(tmp_dir: &Path) -> (f64, usize, f64, f64, f64, f64) {
     let img = tmp_dir.join(format!("granfs_mb_core_{}.img", std::process::id()));
     let _ = fs::remove_file(&img);
     let dev = BlockDevice::create_image(&img, 128 << 20, true).unwrap();
@@ -274,7 +274,7 @@ fn bench_core_read_into(tmp_dir: &PathBuf) -> (f64, usize, f64, f64, f64, f64) {
     )
 }
 
-fn bench_live_fuse(tmp_dir: &PathBuf) -> Option<(f64, f64, f64, f64, f64)> {
+fn bench_live_fuse(tmp_dir: &Path) -> Option<(f64, f64, f64, f64, f64)> {
     if OpenOptions::new()
         .read(true)
         .write(true)

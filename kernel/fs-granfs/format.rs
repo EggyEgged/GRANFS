@@ -22,6 +22,8 @@ pub const MAX_BTREE_ITEM_PAYLOAD: usize =
 pub const NODE_TYPE_META: u8 = 1;
 pub const NODE_TYPE_ALLOC: u8 = 2;
 pub const NODE_TYPE_SNAP: u8 = 3;
+/// RAM-only `MetaCache` tag for BLAKE3-verified 4 KiB verity Merkle hash blocks.
+pub const NODE_TYPE_VERITY_HASH: u8 = 4;
 
 /// Files <= 3,584 bytes live inline inside `GranfsInode` & WAL — zero block allocation & zero page cache overhead!
 pub const INLINE_MAX_SIZE: usize = 3584;

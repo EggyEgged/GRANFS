@@ -17,6 +17,11 @@ const GRANFS_IOC_RESIZE_FS: libc::Ioctl = 0x4010_4701u32 as libc::Ioctl;
 const GRANFS_IOC_SNAP_INFO: libc::Ioctl = 0xC138_4702u32 as libc::Ioctl;
 const GRANFS_IOC_SNAP_DIFF: libc::Ioctl = 0xC040_4703u32 as libc::Ioctl;
 const GRANFS_IOC_SNAP_READ_DATA: libc::Ioctl = 0xC040_4704u32 as libc::Ioctl;
+const GRANFS_IOC_ENABLE_VERITY: libc::Ioctl = 0xC040_4705u32 as libc::Ioctl;
+const GRANFS_IOC_MEASURE_VERITY: libc::Ioctl = 0x8040_4706u32 as libc::Ioctl;
+const GRANFS_IOC_TX_BEGIN: libc::Ioctl = 0xC020_4707u32 as libc::Ioctl;
+const GRANFS_IOC_TX_COMMIT: libc::Ioctl = 0xC020_4708u32 as libc::Ioctl;
+const GRANFS_IOC_TX_ABORT: libc::Ioctl = 0x0000_4709u32 as libc::Ioctl;
 
 #[repr(C)]
 struct GranfsResizeArgs {
@@ -73,6 +78,51 @@ struct GranfsSnapReadDataArgs {
     _pad: [u8; 2],
     _reserved: [u64; 2],
 }
+
+#[repr(C)]
+struct GranfsVerityEnableArgs {
+    version: u32,
+    hash_alg: u32,
+    block_size: u32,
+    flags: u32,
+    data_size: u64,
+    hash_blocks: u64,
+    root_hash: [u8; 32],
+}
+
+#[repr(C)]
+struct GranfsVerityMeasureArgs {
+    version: u32,
+    hash_alg: u32,
+    block_size: u32,
+    levels: u32,
+    data_size: u64,
+    hash_blocks: u64,
+    root_hash: [u8; 32],
+}
+
+const _: () = assert!(std::mem::size_of::<GranfsVerityEnableArgs>() == 64);
+const _: () = assert!(std::mem::size_of::<GranfsVerityMeasureArgs>() == 64);
+
+#[repr(C)]
+struct GranfsTxBeginArgs {
+    flags: u32,
+    tx_fd: i32,
+    tx_id: u64,
+    reserved: [u64; 2],
+}
+
+#[repr(C)]
+struct GranfsTxCommitArgs {
+    flags: u32,
+    _pad: u32,
+    generation: u64,
+    committed_inodes: u64,
+    reserved: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<GranfsTxBeginArgs>() == 32);
+const _: () = assert!(std::mem::size_of::<GranfsTxCommitArgs>() == 32);
 
 struct KernelMountSource {
     dir_file: File,
@@ -342,6 +392,34 @@ enum Commands {
         /// Optional interval in seconds when action is "on" (default: 300)
         interval_secs: Option<u64>,
     },
+    /// Seal or measure native BLAKE3 B+Tree verity metadata on a regular file
+    Verity {
+        #[command(subcommand)]
+        action: VerityAction,
+    },
+    /// Run a command inside an atomic arbitrary-directory GRANFS transaction
+    Tx {
+        #[command(subcommand)]
+        action: TxAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum TxAction {
+    /// Open a private staging tx_fd on <dir>, run <cmd...>, commit on exit 0 else abort
+    Run {
+        dir: PathBuf,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum VerityAction {
+    /// Seal a regular file read-only with a 4 KiB BLAKE3 Merkle tree
+    Enable { path: PathBuf },
+    /// Read the sealed 32-byte BLAKE3 verity root digest in O(1)
+    Measure { path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -770,6 +848,164 @@ fn main() -> Result<()> {
                 cmd_trim = cmd.trim()
             );
         }
+        Commands::Verity { action } => match action {
+            VerityAction::Enable { path } => {
+                let f = std::fs::File::open(&path)
+                    .with_context(|| format!("opening {} for verity enable", path.display()))?;
+                let mut args = GranfsVerityEnableArgs {
+                    version: granfs_core::verity::VERITY_VERSION as u32,
+                    hash_alg: granfs_core::verity::VERITY_HASH_ALG_BLAKE3 as u32,
+                    block_size: granfs_core::verity::VERITY_BLOCK_SIZE as u32,
+                    flags: 0,
+                    data_size: 0,
+                    hash_blocks: 0,
+                    root_hash: [0u8; 32],
+                };
+                let rc = unsafe {
+                    libc::ioctl(
+                        f.as_raw_fd(),
+                        GRANFS_IOC_ENABLE_VERITY,
+                        &mut args as *mut GranfsVerityEnableArgs,
+                    )
+                };
+                if rc < 0 {
+                    return Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!("GRANFS_IOC_ENABLE_VERITY failed on {}", path.display())
+                    });
+                }
+                let hex: String = args.root_hash.iter().map(|b| format!("{b:02x}")).collect();
+                println!(
+                    "verity enabled: path={} root_hash={hex} data_size={} hash_blocks={}",
+                    path.display(),
+                    args.data_size,
+                    args.hash_blocks
+                );
+            }
+            VerityAction::Measure { path } => {
+                let f = std::fs::File::open(&path)
+                    .with_context(|| format!("opening {} for verity measure", path.display()))?;
+                let mut args = GranfsVerityMeasureArgs {
+                    version: 0,
+                    hash_alg: 0,
+                    block_size: 0,
+                    levels: 0,
+                    data_size: 0,
+                    hash_blocks: 0,
+                    root_hash: [0u8; 32],
+                };
+                let rc = unsafe {
+                    libc::ioctl(
+                        f.as_raw_fd(),
+                        GRANFS_IOC_MEASURE_VERITY,
+                        &mut args as *mut GranfsVerityMeasureArgs,
+                    )
+                };
+                if rc < 0 {
+                    return Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!("GRANFS_IOC_MEASURE_VERITY failed on {}", path.display())
+                    });
+                }
+                let hex: String = args.root_hash.iter().map(|b| format!("{b:02x}")).collect();
+                println!(
+                    "root_hash={hex} version={} hash_alg={} block_size={} levels={} data_size={} hash_blocks={}",
+                    args.version,
+                    args.hash_alg,
+                    args.block_size,
+                    args.levels,
+                    args.data_size,
+                    args.hash_blocks
+                );
+            }
+        },
+        Commands::Tx { action } => match action {
+            TxAction::Run { dir, cmd } => {
+                anyhow::ensure!(!cmd.is_empty(), "command must not be empty");
+                let dir_f = std::fs::File::open(&dir)
+                    .with_context(|| format!("opening target dir {}", dir.display()))?;
+                let mut begin_args = GranfsTxBeginArgs {
+                    flags: 0,
+                    tx_fd: -1,
+                    tx_id: 0,
+                    reserved: [0; 2],
+                };
+                let rc = unsafe {
+                    libc::ioctl(
+                        dir_f.as_raw_fd(),
+                        GRANFS_IOC_TX_BEGIN,
+                        &mut begin_args as *mut GranfsTxBeginArgs,
+                    )
+                };
+                if rc < 0 {
+                    return Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!("GRANFS_IOC_TX_BEGIN failed on {}", dir.display())
+                    });
+                }
+                let tx_fd = begin_args.tx_fd;
+                anyhow::ensure!(tx_fd >= 0, "kernel returned invalid tx_fd {tx_fd}");
+                // Clear FD_CLOEXEC so the child process inherits `tx_fd` and `/proc/self/fd/<fd>`.
+                if unsafe { libc::fcntl(tx_fd, libc::F_SETFD, 0) } < 0 {
+                    let e = std::io::Error::last_os_error();
+                    unsafe {
+                        libc::ioctl(tx_fd, GRANFS_IOC_TX_ABORT, 0);
+                        libc::close(tx_fd);
+                    }
+                    return Err(e).context("clearing FD_CLOEXEC on tx_fd");
+                }
+                let status_res = std::process::Command::new(&cmd[0])
+                    .args(&cmd[1..])
+                    .env("GRANFS_TX_FD", tx_fd.to_string())
+                    .env("GRANFS_TX_DIR", format!("/proc/self/fd/{tx_fd}"))
+                    .status();
+                let status = match status_res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        unsafe {
+                            libc::ioctl(tx_fd, GRANFS_IOC_TX_ABORT, 0);
+                            libc::close(tx_fd);
+                        }
+                        return Err(e).with_context(|| format!("spawning {}", cmd[0]));
+                    }
+                };
+                if status.success() {
+                    let mut commit_args = GranfsTxCommitArgs {
+                        flags: 0,
+                        _pad: 0,
+                        generation: 0,
+                        committed_inodes: 0,
+                        reserved: 0,
+                    };
+                    let crc = unsafe {
+                        libc::ioctl(
+                            tx_fd,
+                            GRANFS_IOC_TX_COMMIT,
+                            &mut commit_args as *mut GranfsTxCommitArgs,
+                        )
+                    };
+                    let commit_err = if crc < 0 {
+                        Some(std::io::Error::last_os_error())
+                    } else {
+                        None
+                    };
+                    unsafe { libc::close(tx_fd) };
+                    if let Some(e) = commit_err {
+                        return Err(e).with_context(|| {
+                            format!("GRANFS_IOC_TX_COMMIT failed on {}", dir.display())
+                        });
+                    }
+                    println!(
+                        "tx committed: tx_id={} generation={} committed_inodes={}",
+                        begin_args.tx_id, commit_args.generation, commit_args.committed_inodes
+                    );
+                } else {
+                    unsafe {
+                        libc::ioctl(tx_fd, GRANFS_IOC_TX_ABORT, 0);
+                        libc::close(tx_fd);
+                    }
+                    let code = status.code().unwrap_or(1);
+                    anyhow::bail!("tx aborted: child exited with status {code}");
+                }
+            }
+        },
     }
     Ok(())
 }

@@ -200,7 +200,7 @@ fn c2_wal_ring_never_wraps_over_uncheckpointed_frames() {
         }
     }
     assert!(
-        written >= 4 && written < 40,
+        (4..40).contains(&written),
         "ring never reported full ({written})"
     );
     // Everything written before the refusal is still intact and replayable from the checkpoint head.

@@ -379,29 +379,28 @@ fn userspace_graph_lost_found_cycle_nlink_and_cow_collision_repair() {
             if let granfs_core::inode::InodeKind::Directory(d) = &mut inode.kind {
                 d.insert(b"cycle_back", d1.ino);
             }
-        } else if inode.ino == thief.ino {
-            if let granfs_core::inode::InodeKind::Regular(
-                granfs_core::inode::FileContent::Extents(m),
-            ) = &mut inode.kind
-            {
-                // Point logical 0 at legit's phys_block with thief's wrong CRC, plus OOB extent at 4096
-                let mut steal = legit_ext.clone();
-                steal.block_crcs = vec![0xDEAD_BEEF];
-                m.insert(0, steal);
-                m.insert(
-                    4096,
-                    granfs_core::inode::Extent {
-                        logical_offset: 4096,
-                        logical_len: 4096,
-                        phys_block: sb.total_blocks + 500,
-                        phys_blocks: 1,
-                        stored_len: 4096,
-                        compressed: false,
-                        extent_checksum: 0,
-                        block_crcs: vec![1],
-                    },
-                );
-            }
+        } else if inode.ino == thief.ino
+            && let granfs_core::inode::InodeKind::Regular(granfs_core::inode::FileContent::Extents(
+                m,
+            )) = &mut inode.kind
+        {
+            // Point logical 0 at legit's phys_block with thief's wrong CRC, plus OOB extent at 4096
+            let mut steal = legit_ext.clone();
+            steal.block_crcs = vec![0xDEAD_BEEF];
+            m.insert(0, steal);
+            m.insert(
+                4096,
+                granfs_core::inode::Extent {
+                    logical_offset: 4096,
+                    logical_len: 4096,
+                    phys_block: sb.total_blocks + 500,
+                    phys_blocks: 1,
+                    stored_len: 4096,
+                    compressed: false,
+                    extent_checksum: 0,
+                    block_crcs: vec![1],
+                },
+            );
         }
     }
     let (seq, ep) = (sb.wal_head_seq, sb.wal_epoch);
@@ -497,10 +496,10 @@ fn kernel_gkc2_volume_full_repair_and_snapshot_preservation() {
         &[],
         &[],
         &[
-            (b"file_a", 2, libc::DT_REG as u8),
-            (b"cow1", 3, libc::DT_REG as u8),
-            (b"cow2", 4, libc::DT_REG as u8),
-            (b"dangling", 999, libc::DT_REG as u8),
+            (b"file_a", 2, libc::DT_REG),
+            (b"cow1", 3, libc::DT_REG),
+            (b"cow2", 4, libc::DT_REG),
+            (b"dangling", 999, libc::DT_REG),
         ],
         &[],
         &[],

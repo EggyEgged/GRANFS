@@ -23,6 +23,9 @@ pub const META_ITEM_DIR_INDEX: u8 = 6;
 pub const META_ITEM_SYMLINK_CHUNK: u8 = 7;
 pub const META_ITEM_XATTR_CHUNK: u8 = 8;
 pub const META_ITEM_ORPHAN: u8 = 9;
+pub const META_ITEM_VERITY_ROOT: u8 = 10;
+pub const META_ITEM_VERITY_EXTENT: u8 = 11;
+pub const META_ITEM_MAX_PER_INODE: u8 = META_ITEM_VERITY_EXTENT;
 pub const ORPHAN_OBJ_ID: u64 = u64::MAX;
 
 // ---- AllocTree Item Types ----
@@ -37,6 +40,7 @@ pub const SNAP_ITEM_DROP: u8 = 2;
 pub const INODE_FLAG_INLINE: u8 = 1 << 0;
 pub const INODE_FLAG_HAS_XATTRS: u8 = 1 << 1;
 pub const INODE_FLAG_HAS_CRCS: u8 = 1 << 2;
+pub const INODE_FLAG_HAS_VERITY: u8 = 1 << 3;
 
 pub const SYMLINK_CHUNK_MAX: usize = 3584;
 pub const XATTR_CHUNK_MAX: usize = 3584;
@@ -578,13 +582,13 @@ pub fn decode_and_verify_node(
             exp.self_block, exp.max_parent_gen
         )));
     }
-    if let Some(eg) = exp.expected_gen {
-        if generation != eg {
-            return Err(FsError::Corrupt(format!(
-                "GBT3 child_gen mismatch at block {} ({generation} != {eg})",
-                exp.self_block
-            )));
-        }
+    if let Some(eg) = exp.expected_gen
+        && generation != eg
+    {
+        return Err(FsError::Corrupt(format!(
+            "GBT3 child_gen mismatch at block {} ({generation} != {eg})",
+            exp.self_block
+        )));
     }
 
     if level >= 1 {
@@ -602,29 +606,29 @@ pub fn decode_and_verify_node(
             let child_block = u64::from_le_bytes(raw[off + 17..off + 25].try_into().unwrap());
             let child_gen = u64::from_le_bytes(raw[off + 25..off + 33].try_into().unwrap());
 
-            if let Some(pk) = prev_key {
-                if min_key <= pk {
-                    return Err(FsError::Corrupt(format!(
-                        "GBT3 internal keys not strictly sorted at block {}",
-                        exp.self_block
-                    )));
-                }
+            if let Some(pk) = prev_key
+                && min_key <= pk
+            {
+                return Err(FsError::Corrupt(format!(
+                    "GBT3 internal keys not strictly sorted at block {}",
+                    exp.self_block
+                )));
             }
-            if let Some(lo) = exp.key_lo {
-                if min_key < lo {
-                    return Err(FsError::Corrupt(format!(
-                        "GBT3 internal key below parent lower bound at block {}",
-                        exp.self_block
-                    )));
-                }
+            if let Some(lo) = exp.key_lo
+                && min_key < lo
+            {
+                return Err(FsError::Corrupt(format!(
+                    "GBT3 internal key below parent lower bound at block {}",
+                    exp.self_block
+                )));
             }
-            if let Some(hi) = exp.key_hi {
-                if min_key >= hi {
-                    return Err(FsError::Corrupt(format!(
-                        "GBT3 internal key >= parent upper bound at block {}",
-                        exp.self_block
-                    )));
-                }
+            if let Some(hi) = exp.key_hi
+                && min_key >= hi
+            {
+                return Err(FsError::Corrupt(format!(
+                    "GBT3 internal key >= parent upper bound at block {}",
+                    exp.self_block
+                )));
             }
             if child_block < exp.data_start_block || child_block >= exp.total_blocks {
                 return Err(FsError::Corrupt(format!(
@@ -670,29 +674,29 @@ pub fn decode_and_verify_node(
             let val_off = u16::from_le_bytes(raw[off + 17..off + 19].try_into().unwrap()) as usize;
             let val_len = u16::from_le_bytes(raw[off + 19..off + 21].try_into().unwrap()) as usize;
 
-            if let Some(pk) = prev_key {
-                if key <= pk {
-                    return Err(FsError::Corrupt(format!(
-                        "GBT3 leaf keys not strictly sorted at block {}",
-                        exp.self_block
-                    )));
-                }
+            if let Some(pk) = prev_key
+                && key <= pk
+            {
+                return Err(FsError::Corrupt(format!(
+                    "GBT3 leaf keys not strictly sorted at block {}",
+                    exp.self_block
+                )));
             }
-            if let Some(lo) = exp.key_lo {
-                if key < lo {
-                    return Err(FsError::Corrupt(format!(
-                        "GBT3 leaf key below lower bound at block {}",
-                        exp.self_block
-                    )));
-                }
+            if let Some(lo) = exp.key_lo
+                && key < lo
+            {
+                return Err(FsError::Corrupt(format!(
+                    "GBT3 leaf key below lower bound at block {}",
+                    exp.self_block
+                )));
             }
-            if let Some(hi) = exp.key_hi {
-                if key >= hi {
-                    return Err(FsError::Corrupt(format!(
-                        "GBT3 leaf key >= upper bound at block {}",
-                        exp.self_block
-                    )));
-                }
+            if let Some(hi) = exp.key_hi
+                && key >= hi
+            {
+                return Err(FsError::Corrupt(format!(
+                    "GBT3 leaf key >= upper bound at block {}",
+                    exp.self_block
+                )));
             }
             let val_end = val_off
                 .checked_add(val_len)
@@ -820,6 +824,7 @@ pub fn leaf_serialized_size(items: &[(BTreeKey, Vec<u8>)]) -> usize {
 
 /// Build a balanced CoW B+tree bottom-up from strictly sorted items.
 /// Returns `(root_block, tree_height, written_nodes)`.
+#[allow(clippy::type_complexity)]
 pub fn bulk_load_nodes(
     mut items: Vec<(BTreeKey, Vec<u8>)>,
     node_type: u8,
@@ -827,7 +832,7 @@ pub fn bulk_load_nodes(
     uuid: [u8; 16],
     alloc_block: &mut dyn FnMut() -> FsResult<u64>,
 ) -> FsResult<(u64, u8, Vec<(u64, [u8; BLOCK_SIZE_USIZE])>)> {
-    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items.sort_by_key(|a| a.0);
     items.dedup_by(|a, b| a.0 == b.0);
 
     let mut written = Vec::new();
@@ -835,6 +840,7 @@ pub fn bulk_load_nodes(
     // while keeping single items up to MAX_BTREE_ITEM_PAYLOAD in their own leaf if needed.
     const BULK_LEAF_TARGET: usize = 3600;
 
+    #[allow(clippy::type_complexity)]
     let mut leaves: Vec<(BTreeKey, Vec<(BTreeKey, Vec<u8>)>)> = Vec::new();
     let mut cur_leaf: Vec<(BTreeKey, Vec<u8>)> = Vec::new();
     let mut cur_bytes = BTREE_NODE_HEADER_LEN;
@@ -1060,7 +1066,7 @@ pub fn collect_meta_forest_refs(
             DecodedNode::Leaf { items, .. } => {
                 let mut exts = Vec::new();
                 for (k, v) in items {
-                    if k.item_type == META_ITEM_EXTENT {
+                    if k.item_type == META_ITEM_EXTENT || k.item_type == META_ITEM_VERITY_EXTENT {
                         let ext = MetaExtentItem::decode(&v)?;
                         if ext.phys_block >= sb.data_start_block
                             && ext
@@ -1109,6 +1115,7 @@ pub struct CowBatchResult {
 }
 
 /// Apply a sorted batch of `BTreeOp`s onto an existing `GBT3` B+tree using shadow paging.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_sorted_ops_cow(
     dev: &BlockDevice,
     sb: &Superblock,
@@ -1123,11 +1130,11 @@ pub fn apply_sorted_ops_cow(
     ops.sort_by_key(BTreeOp::key);
     let mut deduped: Vec<BTreeOp> = Vec::with_capacity(ops.len());
     for op in ops {
-        if let Some(last) = deduped.last_mut() {
-            if last.key() == op.key() {
-                *last = op;
-                continue;
-            }
+        if let Some(last) = deduped.last_mut()
+            && last.key() == op.key()
+        {
+            *last = op;
+            continue;
         }
         deduped.push(op);
     }
@@ -1236,6 +1243,7 @@ pub fn apply_sorted_ops_cow(
     })
 }
 
+#[allow(clippy::type_complexity)]
 fn split_leaf_items(
     mut items: Vec<(BTreeKey, Vec<u8>)>,
 ) -> FsResult<Vec<Vec<(BTreeKey, Vec<u8>)>>> {
@@ -1352,10 +1360,10 @@ fn apply_cow_recursive(
                 };
                 let start = op_idx;
                 while op_idx < ops.len() {
-                    if let Some(nm) = next_min {
-                        if ops[op_idx].key() >= nm {
-                            break;
-                        }
+                    if let Some(nm) = next_min
+                        && ops[op_idx].key() >= nm
+                    {
+                        break;
                     }
                     op_idx += 1;
                 }

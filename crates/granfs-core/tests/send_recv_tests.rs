@@ -106,11 +106,11 @@ fn gsnd_full_and_incremental_birth_gen_roundtrip() {
     let ext_blocks = 16u64; // 64 KiB
     let mut ext_phys = [0u64; 4];
     let mut ext_data = Vec::new();
-    for i in 0..4usize {
-        ext_phys[i] = next_blk;
+    for (i, slot) in ext_phys.iter_mut().enumerate() {
+        *slot = next_blk;
         next_blk += ext_blocks;
         let fill = vec![0x10u8 + i as u8; ext_blocks as usize * BLOCK_SIZE_USIZE];
-        dev.write_blocks(ext_phys[i], &fill).unwrap();
+        dev.write_blocks(*slot, &fill).unwrap();
         ext_data.extend_from_slice(&fill);
     }
     let mut crc_arr = [0u32; 256];
@@ -128,7 +128,7 @@ fn gsnd_full_and_incremental_birth_gen_roundtrip() {
         (
             BTreeKey::new(ROOT_INO, META_ITEM_INODE, 0),
             MetaInodeItem {
-                mode: libc::S_IFDIR as u32 | 0o755,
+                mode: libc::S_IFDIR | 0o755,
                 uid: 0,
                 gid: 0,
                 nlink: 3,
@@ -187,7 +187,7 @@ fn gsnd_full_and_incremental_birth_gen_roundtrip() {
         (
             BTreeKey::new(2, META_ITEM_INODE, 0),
             MetaInodeItem {
-                mode: libc::S_IFDIR as u32 | 0o755,
+                mode: libc::S_IFDIR | 0o755,
                 uid: 0,
                 gid: 0,
                 nlink: 2,
@@ -216,7 +216,7 @@ fn gsnd_full_and_incremental_birth_gen_roundtrip() {
         (
             BTreeKey::new(3, META_ITEM_INODE, 0),
             MetaInodeItem {
-                mode: libc::S_IFREG as u32 | 0o644,
+                mode: libc::S_IFREG | 0o644,
                 uid: 0,
                 gid: 0,
                 nlink: 1,
@@ -239,7 +239,7 @@ fn gsnd_full_and_incremental_birth_gen_roundtrip() {
         (
             BTreeKey::new(4, META_ITEM_INODE, 0),
             MetaInodeItem {
-                mode: libc::S_IFREG as u32 | 0o644,
+                mode: libc::S_IFREG | 0o644,
                 uid: 0,
                 gid: 0,
                 nlink: 1,
@@ -302,7 +302,7 @@ fn gsnd_full_and_incremental_birth_gen_roundtrip() {
         (
             BTreeKey::new(5, META_ITEM_INODE, 0),
             MetaInodeItem {
-                mode: libc::S_IFLNK as u32 | 0o777,
+                mode: libc::S_IFLNK | 0o777,
                 uid: 0,
                 gid: 0,
                 nlink: 1,
@@ -325,7 +325,7 @@ fn gsnd_full_and_incremental_birth_gen_roundtrip() {
         (
             BTreeKey::new(6, META_ITEM_INODE, 0),
             MetaInodeItem {
-                mode: libc::S_IFREG as u32 | 0o644,
+                mode: libc::S_IFREG | 0o644,
                 uid: 0,
                 gid: 0,
                 nlink: 1,
@@ -376,9 +376,7 @@ fn gsnd_full_and_incremental_birth_gen_roundtrip() {
         );
         crc_arr[bi] = if c == 0 { 1 } else { c };
     }
-    for bi in 18..32usize {
-        crc_arr[bi] = 0; // hole
-    }
+    crc_arr[18..32].fill(0); // hole
 
     let delta_ops = vec![
         BTreeOp::Upsert(
@@ -405,7 +403,7 @@ fn gsnd_full_and_incremental_birth_gen_roundtrip() {
         BTreeOp::Upsert(
             BTreeKey::new(4, META_ITEM_INODE, 0),
             MetaInodeItem {
-                mode: libc::S_IFREG as u32 | 0o644,
+                mode: libc::S_IFREG | 0o644,
                 uid: 0,
                 gid: 0,
                 nlink: 1,
@@ -451,7 +449,7 @@ fn gsnd_full_and_incremental_birth_gen_roundtrip() {
         BTreeOp::Upsert(
             BTreeKey::new(7, META_ITEM_INODE, 0),
             MetaInodeItem {
-                mode: libc::S_IFREG as u32 | 0o644,
+                mode: libc::S_IFREG | 0o644,
                 uid: 0,
                 gid: 0,
                 nlink: 1,
@@ -619,7 +617,7 @@ fn gsnd_corrupt_header_record_trailer_and_data_crc_rejection() {
         (
             BTreeKey::new(ROOT_INO, META_ITEM_INODE, 0),
             MetaInodeItem {
-                mode: libc::S_IFDIR as u32 | 0o755,
+                mode: libc::S_IFDIR | 0o755,
                 uid: 0,
                 gid: 0,
                 nlink: 2,
@@ -648,7 +646,7 @@ fn gsnd_corrupt_header_record_trailer_and_data_crc_rejection() {
         (
             BTreeKey::new(2, META_ITEM_INODE, 0),
             MetaInodeItem {
-                mode: libc::S_IFREG as u32 | 0o644,
+                mode: libc::S_IFREG | 0o644,
                 uid: 0,
                 gid: 0,
                 nlink: 1,
@@ -821,7 +819,7 @@ fn child_gen_subtree_pruning_proof_nodes_visited_much_less_than_total() {
     items.push((
         BTreeKey::new(ROOT_INO, META_ITEM_INODE, 0),
         MetaInodeItem {
-            mode: libc::S_IFDIR as u32 | 0o755,
+            mode: libc::S_IFDIR | 0o755,
             uid: 0,
             gid: 0,
             nlink: 2,
@@ -862,7 +860,7 @@ fn child_gen_subtree_pruning_proof_nodes_visited_much_less_than_total() {
         items.push((
             BTreeKey::new(i, META_ITEM_INODE, 0),
             MetaInodeItem {
-                mode: libc::S_IFREG as u32 | 0o644,
+                mode: libc::S_IFREG | 0o644,
                 uid: 0,
                 gid: 0,
                 nlink: 1,

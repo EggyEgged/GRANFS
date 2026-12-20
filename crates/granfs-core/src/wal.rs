@@ -713,10 +713,8 @@ impl WalManager {
             while st.flushing {
                 self.commit_cv.wait(&mut st);
             }
-            if do_sync {
-                if let Some(e) = st.sync_failed {
-                    return Err(errno_err(e));
-                }
+            if do_sync && let Some(e) = st.sync_failed {
+                return Err(errno_err(e));
             }
             if st.pending.is_empty() {
                 if !do_sync || st.synced_seq >= st.flushed_seq {
@@ -748,14 +746,16 @@ impl WalManager {
                 let write_res = self.write_payload(&payload, base_seq, count, may_wait_for_capture);
                 let mut sync_res: FsResult<()> = Ok(());
                 let mut new_sync_failed = None;
-                if write_res.is_ok() && do_sync && self.sync_mode == SyncMode::Strict {
-                    if let Err(e) = self.dev.fdatasync() {
-                        new_sync_failed = Some(match &e {
-                            IoError::Os(os) => os.raw_os_error().unwrap_or(libc::EIO),
-                            _ => libc::EIO,
-                        });
-                        sync_res = Err(e.into());
-                    }
+                if write_res.is_ok()
+                    && do_sync
+                    && self.sync_mode == SyncMode::Strict
+                    && let Err(e) = self.dev.fdatasync()
+                {
+                    new_sync_failed = Some(match &e {
+                        IoError::Os(os) => os.raw_os_error().unwrap_or(libc::EIO),
+                        _ => libc::EIO,
+                    });
+                    sync_res = Err(e.into());
                 }
                 (write_res, sync_res, new_sync_failed)
             };
@@ -809,11 +809,11 @@ impl WalManager {
             return Ok(());
         }
         // data=ordered: data blocks the records may reference must be durable before the frame.
-        if self.sync_mode == SyncMode::Strict {
-            if let Err(e) = self.dev.barrier_data() {
-                self.restore_unwritten(payload, count);
-                return Err(e.into());
-            }
+        if self.sync_mode == SyncMode::Strict
+            && let Err(e) = self.dev.barrier_data()
+        {
+            self.restore_unwritten(payload, count);
+            return Err(e.into());
         }
         let max_payload = self.max_payload_per_frame();
         let mut pos = 0usize;

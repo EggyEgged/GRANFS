@@ -96,16 +96,15 @@ fn main() {
         FsckMode::AutoRepair
     };
 
-    if mode != FsckMode::CheckOnly {
-        if let Some(is_rw) = check_block_dev_mounted(&args.device) {
-            if is_rw {
-                eprintln!(
-                    "fsck.granfs: {} is mounted read-write; refusing offline repair",
-                    args.device.display()
-                );
-                std::process::exit(8);
-            }
-        }
+    if mode != FsckMode::CheckOnly
+        && let Some(is_rw) = check_block_dev_mounted(&args.device)
+        && is_rw
+    {
+        eprintln!(
+            "fsck.granfs: {} is mounted read-write; refusing offline repair",
+            args.device.display()
+        );
+        std::process::exit(8);
     }
 
     let dev = match BlockDevice::open(&args.device, true) {

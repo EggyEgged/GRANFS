@@ -134,6 +134,7 @@ fn fresh_sb(dev: &BlockDevice) -> Superblock {
 
 #[test]
 fn h5_superblock_geometry_is_validated() {
+    #[allow(clippy::type_complexity)]
     let cases: Vec<(&str, Box<dyn Fn(&mut Superblock)>)> = vec![
         (
             "wal_block_count = 2^36",
@@ -981,7 +982,8 @@ fn m7_snapshot_id_space_is_capped_not_wrapped() {
         fs.lookup(snaps.ino, b"last").unwrap().ino
     );
     // inode numbers beyond what a snapshot view can encode are never handed out
-    assert!(MAX_REAL_INO < (1u64 << 60));
+    #[allow(clippy::assertions_on_constants)]
+    const _: () = assert!(MAX_REAL_INO < (1u64 << 60));
     fs.debug_set_next_inode(MAX_REAL_INO);
     let last = fs
         .create_file(ROOT_INO, b"last-inode", 0o644, 0, 0)

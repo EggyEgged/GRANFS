@@ -177,6 +177,9 @@ write_v3_img("fuzz14_gbt3_child_future_gen.img", make_sb(alloc_h=2, gen=2), {
 print("Generated 14 hostile v2/v3/GBT3 fuzz disk images cleanly.")
 PYEOF
 
+# 15..18: Genuine mountable v3 images with crafted hostile verity items on /evil (ino=2)
+"$ROOT_DIR/target/release/root_verify" --mode make_verity_fuzz --dir "$IMGS_DIR"
+
 rm -rf "$STAGE"
 mkdir -p "$STAGE"/{bin,usr/bin,usr/lib,proc,sys,dev,mnt/fuzz}
 ln -sf usr/lib "$STAGE/lib64"
@@ -225,7 +228,7 @@ halt_vm() {
 }
 
 echo "=== GRANFS ZERO-TRUST UNTRUSTED DISK-IMAGE FUZZ SUITE ==="
-for DEV in /dev/vd[a-z]*; do
+for DEV in /dev/vd[a-n]; do
     if [ -b "$DEV" ]; then
         if mount -t granfs "$DEV" /mnt/fuzz 2>/dev/null; then
             echo "FAIL: hostile image $DEV mounted when it MUST have been rejected!"
@@ -236,9 +239,27 @@ for DEV in /dev/vd[a-z]*; do
         fi
     fi
 done
+for DEV in /dev/vd[o-r]; do
+    if [ -b "$DEV" ]; then
+        if mount -t granfs "$DEV" /mnt/fuzz 2>/dev/null; then
+            if cat /mnt/fuzz/evil >/dev/null 2>&1; then
+                echo "FAIL: hostile verity image $DEV allowed reading /evil!"
+                umount /mnt/fuzz
+                halt_vm
+            else
+                echo "[OK] hostile verity image $DEV mounted cleanly and rejected /evil read"
+                umount /mnt/fuzz
+            fi
+        else
+            echo "FAIL: mountable verity fuzz image $DEV unexpectedly failed mount!"
+            halt_vm
+        fi
+    fi
+done
 
 dmesg | grep -iE "BUG:|Oops:|WARNING:|Kernel panic" && { echo "FAIL: kernel Oops/BUG/WARNING during fuzz!"; halt_vm; } || true
 echo "ALL_FUZZ_IMAGES_SAFELY_REJECTED"
+sleep 1
 halt_vm
 INITEOF
 chmod +x "$STAGE/init"
@@ -255,4 +276,4 @@ qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
     "${DRIVES[@]}" | tee "$LOG"
 
 grep -q "ALL_FUZZ_IMAGES_SAFELY_REJECTED" "$LOG"
-echo "VERIFIED: All 14 crafted hostile v2/v3/GBT3 disk images rejected cleanly with zero kernel bugs!"
+echo "VERIFIED: All 18 crafted hostile v2/v3/GBT3/verity disk images rejected cleanly with zero kernel bugs!"

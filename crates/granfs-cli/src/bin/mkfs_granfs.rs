@@ -116,13 +116,14 @@ fn detect_existing_fs(dev: &BlockDevice) -> Option<&'static str> {
             return Some("minix");
         }
     }
-    if b.len() >= 512 && b[510] == 0x55 && b[511] == 0xAA {
-        if (&b[54..59] == b"FAT12" || &b[54..59] == b"FAT16" || &b[82..87] == b"FAT32")
+    if b.len() >= 512
+        && b[510] == 0x55
+        && b[511] == 0xAA
+        && ((&b[54..59] == b"FAT12" || &b[54..59] == b"FAT16" || &b[82..87] == b"FAT32")
             || ((b[0] == 0xEB || b[0] == 0xE9)
-                && matches!(u16::from_le_bytes([b[11], b[12]]), 512 | 1024 | 2048 | 4096))
-        {
-            return Some("vfat/fat");
-        }
+                && matches!(u16::from_le_bytes([b[11], b[12]]), 512 | 1024 | 2048 | 4096)))
+    {
+        return Some("vfat/fat");
     }
     if b.len() >= 4 && (&b[0..4] == b"hsqs" || &b[0..4] == b"sqsh") {
         return Some("squashfs");
@@ -141,10 +142,10 @@ fn detect_existing_fs(dev: &BlockDevice) -> Option<&'static str> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if let Some(bs) = args.block_size {
-        if bs != BLOCK_SIZE_U64 {
-            anyhow::bail!("unsupported block size {bs} (GRANFS requires 4096-byte blocks)");
-        }
+    if let Some(bs) = args.block_size
+        && bs != BLOCK_SIZE_U64
+    {
+        anyhow::bail!("unsupported block size {bs} (GRANFS requires 4096-byte blocks)");
     }
 
     let dev = if let Some(mb) = args.size_mb {
@@ -153,14 +154,14 @@ fn main() -> Result<()> {
     } else {
         let existing = BlockDevice::open(&args.device, true)
             .with_context(|| format!("opening {}", args.device.display()))?;
-        if !args.force {
-            if let Some(fs_name) = detect_existing_fs(&existing) {
-                anyhow::bail!(
-                    "{}: appears to contain an existing filesystem ({}); use -f/--force to overwrite",
-                    args.device.display(),
-                    fs_name
-                );
-            }
+        if !args.force
+            && let Some(fs_name) = detect_existing_fs(&existing)
+        {
+            anyhow::bail!(
+                "{}: appears to contain an existing filesystem ({}); use -f/--force to overwrite",
+                args.device.display(),
+                fs_name
+            );
         }
         existing
     };

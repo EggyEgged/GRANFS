@@ -838,6 +838,7 @@ impl GranFs {
     }
 
     /// Map every directory inode to the directory that contains it.
+    #[allow(clippy::type_complexity)]
     fn compute_dir_parents(
         shards: &[RwLock<FxHashMap<u64, Arc<RwLock<Inode>>>>; INODE_SHARDS],
     ) -> FxHashMap<u64, u64> {
@@ -888,6 +889,7 @@ impl GranFs {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn apply_wal_record_during_mount(
         shards: &[RwLock<FxHashMap<u64, Arc<RwLock<Inode>>>>; INODE_SHARDS],
         snap_map: &mut BTreeMap<String, Arc<Snapshot>>,
@@ -1074,20 +1076,17 @@ impl GranFs {
                 let s = Self::shard_idx(ino);
                 if let Some(arc) = shards[s].read().get(&ino).cloned() {
                     let mut g = arc.write();
-                    if let InodeKind::Regular(FileContent::Extents(map)) = &mut g.kind {
-                        if let Some((_, ext)) = map.range_mut(..=logical_offset).next_back() {
-                            if !ext.compressed
-                                && logical_offset >= ext.logical_offset
-                                && logical_offset < ext.logical_offset + ext.logical_len as u64
-                            {
-                                let start_blk = ((logical_offset - ext.logical_offset)
-                                    / BLOCK_SIZE_U64)
-                                    as usize;
-                                for (i, &c) in crcs.iter().enumerate() {
-                                    if let Some(slot) = ext.block_crcs.get_mut(start_blk + i) {
-                                        *slot = c;
-                                    }
-                                }
+                    if let InodeKind::Regular(FileContent::Extents(map)) = &mut g.kind
+                        && let Some((_, ext)) = map.range_mut(..=logical_offset).next_back()
+                        && !ext.compressed
+                        && logical_offset >= ext.logical_offset
+                        && logical_offset < ext.logical_offset + ext.logical_len as u64
+                    {
+                        let start_blk =
+                            ((logical_offset - ext.logical_offset) / BLOCK_SIZE_U64) as usize;
+                        for (i, &c) in crcs.iter().enumerate() {
+                            if let Some(slot) = ext.block_crcs.get_mut(start_blk + i) {
+                                *slot = c;
                             }
                         }
                     }
@@ -1243,10 +1242,10 @@ impl GranFs {
         }
         {
             let mut last = self.cp_last_attempt.lock();
-            if let Some(t) = *last {
-                if t.elapsed() < CHECKPOINT_RETRY_INTERVAL {
-                    return Err(Self::latched_error(errno));
-                }
+            if let Some(t) = *last
+                && t.elapsed() < CHECKPOINT_RETRY_INTERVAL
+            {
+                return Err(Self::latched_error(errno));
             }
             *last = Some(Instant::now());
         }
@@ -1309,11 +1308,9 @@ impl GranFs {
                         *last = Some(Instant::now());
                     }
                 }
-                if attempt {
-                    if let Some(_guard) = self.checkpoint_lock.try_lock() {
-                        drop(_guard);
-                        let _ = self.checkpoint(); // failure is latched inside
-                    }
+                if attempt && let Some(_guard) = self.checkpoint_lock.try_lock() {
+                    drop(_guard);
+                    let _ = self.checkpoint(); // failure is latched inside
                 }
             }
         }
@@ -1665,17 +1662,18 @@ impl GranFs {
         mut start: u64,
         mut end: u64,
     ) -> (u64, u64) {
-        if let Some(e) = Self::find_extent_covering(map, start) {
-            if e.compressed && e.logical_offset < start {
-                start = e.logical_offset;
-            }
+        if let Some(e) = Self::find_extent_covering(map, start)
+            && e.compressed
+            && e.logical_offset < start
+        {
+            start = e.logical_offset;
         }
-        if end > start {
-            if let Some(e) = Self::find_extent_covering(map, end - 1) {
-                let ee = e.logical_offset + e.logical_len as u64;
-                if e.compressed && ee > end {
-                    end = ee;
-                }
+        if end > start
+            && let Some(e) = Self::find_extent_covering(map, end - 1)
+        {
+            let ee = e.logical_offset + e.logical_len as u64;
+            if e.compressed && ee > end {
+                end = ee;
             }
         }
         (start, end)
@@ -1769,63 +1767,56 @@ impl GranFs {
                     });
                 }
             }
-            InodeKind::Regular(FileContent::Extents(map)) => {
-                if new_size < old_size {
-                    let cut_block = align_up(new_size as usize, BLOCK_SIZE_USIZE) as u64;
-                    let tail_rem = (new_size % BLOCK_SIZE_U64) as usize;
-                    let blk_off = align_down(new_size, BLOCK_SIZE_U64);
-                    let mut replacement: Vec<Extent> = Vec::new();
+            InodeKind::Regular(FileContent::Extents(map)) if new_size < old_size => {
+                let cut_block = align_up(new_size as usize, BLOCK_SIZE_USIZE) as u64;
+                let tail_rem = (new_size % BLOCK_SIZE_U64) as usize;
+                let blk_off = align_down(new_size, BLOCK_SIZE_U64);
+                let mut replacement: Vec<Extent> = Vec::new();
 
-                    let built: FsResult<(u64, u64)> = (|| {
-                        // If `new_size` falls strictly inside a block, rewrite that block with its tail zeroed.
-                        let mut replace_from = cut_block;
-                        if tail_rem != 0 {
-                            if let Some(ext) = Self::find_extent_covering(map, blk_off) {
-                                let mut blk_data = vec![0u8; BLOCK_SIZE_USIZE];
-                                self.read_from_extent(ext, blk_off, &mut blk_data)?;
-                                blk_data[tail_rem..].fill(0);
-                                replacement.push(self.write_new_extent(ino, blk_off, &blk_data)?);
-                                replace_from = blk_off;
-                            }
-                        }
-                        // Never cut through an LZ4 extent: keep what survives of it.
-                        let (wide_start, _) =
-                            Self::widen_for_compressed(map, replace_from, u64::MAX);
-                        if wide_start < replace_from {
-                            self.reemit_surviving(
-                                ino,
-                                map,
-                                (replace_from, u64::MAX),
-                                (wide_start, u64::MAX),
-                                &mut replacement,
-                            )?;
-                        }
-                        Ok((wide_start, u64::MAX))
-                    })();
-                    let (range_start, range_end) = match built {
-                        Ok(r) => r,
-                        Err(e) => {
-                            self.discard_extents(&replacement);
-                            return Err(e);
-                        }
-                    };
+                let built: FsResult<(u64, u64)> = (|| {
+                    // If `new_size` falls strictly inside a block, rewrite that block with its tail zeroed.
+                    let mut replace_from = cut_block;
+                    if tail_rem != 0
+                        && let Some(ext) = Self::find_extent_covering(map, blk_off)
+                    {
+                        let mut blk_data = vec![0u8; BLOCK_SIZE_USIZE];
+                        self.read_from_extent(ext, blk_off, &mut blk_data)?;
+                        blk_data[tail_rem..].fill(0);
+                        replacement.push(self.write_new_extent(ino, blk_off, &blk_data)?);
+                        replace_from = blk_off;
+                    }
+                    // Never cut through an LZ4 extent: keep what survives of it.
+                    let (wide_start, _) = Self::widen_for_compressed(map, replace_from, u64::MAX);
+                    if wide_start < replace_from {
+                        self.reemit_surviving(
+                            ino,
+                            map,
+                            (replace_from, u64::MAX),
+                            (wide_start, u64::MAX),
+                            &mut replacement,
+                        )?;
+                    }
+                    Ok((wide_start, u64::MAX))
+                })();
+                let (range_start, range_end) = match built {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.discard_extents(&replacement);
+                        return Err(e);
+                    }
+                };
 
-                    let freed = Self::splice_extents_in_map(
-                        map,
-                        range_start,
-                        range_end,
-                        replacement.clone(),
-                    );
-                    to_free.extend(freed);
-                    wal_recs.push(WalRecord::ReplaceExtents {
-                        ino,
-                        range_start,
-                        range_end,
-                        new_extents: replacement,
-                        size: new_size,
-                        mtime: now,
-                    });
-                }
+                let freed =
+                    Self::splice_extents_in_map(map, range_start, range_end, replacement.clone());
+                to_free.extend(freed);
+                wal_recs.push(WalRecord::ReplaceExtents {
+                    ino,
+                    range_start,
+                    range_end,
+                    new_extents: replacement,
+                    size: new_size,
+                    mtime: now,
+                });
             }
             _ => {}
         }
@@ -2664,10 +2655,10 @@ impl GranFs {
                         if !src_is_dir {
                             return Err(FsError::IsDir);
                         }
-                        if let InodeKind::Directory(dd) = &g[did].kind {
-                            if !dd.is_empty() {
-                                return Err(FsError::NotEmpty);
-                            }
+                        if let InodeKind::Directory(dd) = &g[did].kind
+                            && !dd.is_empty()
+                        {
+                            return Err(FsError::NotEmpty);
                         }
                     } else if src_is_dir {
                         return Err(FsError::NotDir);
@@ -3183,10 +3174,10 @@ impl GranFs {
             });
         };
 
-        if let Some((_, ext)) = map.range(..=offset).next_back() {
-            if ext.logical_offset + (ext.logical_len as u64) > offset {
-                push_ext(ext, plan);
-            }
+        if let Some((_, ext)) = map.range(..=offset).next_back()
+            && ext.logical_offset + (ext.logical_len as u64) > offset
+        {
+            push_ext(ext, plan);
         }
         for (_, ext) in map.range((offset + 1)..req_end) {
             push_ext(ext, plan);
@@ -3332,15 +3323,15 @@ impl GranFs {
             }
             InodeKind::Regular(FileContent::Extents(map)) => {
                 let req_end = offset + read_len as u64;
-                if let Some((_, ext)) = map.range(..=offset).next_back() {
-                    if ext.logical_offset + (ext.logical_len as u64) > offset {
-                        let ov_start = offset.max(ext.logical_offset);
-                        let ov_end = req_end.min(ext.logical_offset + ext.logical_len as u64);
-                        if ov_start < ov_end {
-                            let d = (ov_start - offset) as usize;
-                            let l = (ov_end - ov_start) as usize;
-                            self.read_from_extent(ext, ov_start, &mut out[d..d + l])?;
-                        }
+                if let Some((_, ext)) = map.range(..=offset).next_back()
+                    && ext.logical_offset + (ext.logical_len as u64) > offset
+                {
+                    let ov_start = offset.max(ext.logical_offset);
+                    let ov_end = req_end.min(ext.logical_offset + ext.logical_len as u64);
+                    if ov_start < ov_end {
+                        let d = (ov_start - offset) as usize;
+                        let l = (ov_end - ov_start) as usize;
+                        self.read_from_extent(ext, ov_start, &mut out[d..d + l])?;
                     }
                 }
                 for (_, ext) in map.range((offset + 1)..req_end) {
@@ -3523,11 +3514,12 @@ impl GranFs {
         // threads BEFORE taking `write_lock(ino)`. `write_lock(ino)` is held only for the tiny
         // metadata splice + WAL buffer step (~2 us), preserving 100% H2 CoW crash-safety while
         // eliminating per-inode serialization across storage I/O.
-        if (offset & (BLOCK_SIZE_U64 - 1)) == 0 && (data.len() & (BLOCK_SIZE_USIZE - 1)) == 0 {
-            if let Some(n) = self.try_parallel_aligned_cow_write(ino, offset, write_end, data)? {
-                self.finish_mutation(q)?;
-                return Ok(n);
-            }
+        if (offset & (BLOCK_SIZE_U64 - 1)) == 0
+            && (data.len() & (BLOCK_SIZE_USIZE - 1)) == 0
+            && let Some(n) = self.try_parallel_aligned_cow_write(ino, offset, write_end, data)?
+        {
+            self.finish_mutation(q)?;
+            return Ok(n);
         }
 
         let (n, to_free, wal_seq) = {
@@ -3547,10 +3539,11 @@ impl GranFs {
         aligned_start: u64,
         aligned_end: u64,
     ) -> bool {
-        if let Some(ext) = Self::find_extent_covering(map, aligned_start) {
-            if ext.compressed && ext.logical_offset < aligned_start {
-                return true;
-            }
+        if let Some(ext) = Self::find_extent_covering(map, aligned_start)
+            && ext.compressed
+            && ext.logical_offset < aligned_start
+        {
+            return true;
         }
         let last_blk_off = aligned_end.saturating_sub(BLOCK_SIZE_U64);
         if let Some(ext) = Self::find_extent_covering(map, last_blk_off) {
@@ -3562,6 +3555,7 @@ impl GranFs {
         false
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn commit_extent_write_under_wl(
         &self,
         arc: &Arc<RwLock<Inode>>,
@@ -3700,6 +3694,7 @@ impl GranFs {
     /// releases them again, so a failed write (ENOSPC, EIO) neither leaks blocks nor alters the
     /// file. Data is never overwritten in place: every overwrite is copy-on-write, so a crash or a
     /// concurrent reader only ever sees the complete old or the complete new version of a block.
+    #[allow(clippy::type_complexity)]
     fn write_locked(
         &self,
         ino: u64,
@@ -3722,32 +3717,32 @@ impl GranFs {
             if !g.is_reg() {
                 return Err(FsError::IsDir);
             }
-            if let InodeKind::Regular(FileContent::Inline(buf)) = &mut g.kind {
-                if (write_end as usize) <= INLINE_MAX_SIZE {
-                    let end = write_end as usize;
-                    if buf.len() < end {
-                        buf.resize(end, 0);
-                    }
-                    buf[offset as usize..end].copy_from_slice(data);
-                    g.extent_gen = g.extent_gen.wrapping_add(1);
-                    g.size = g.size.max(write_end);
-                    g.mtime = now;
-                    g.ctime = now;
-                    let wal_rec = WalRecord::SetInlineData {
-                        ino,
-                        data: buf.clone(),
-                        size: g.size,
-                        mtime: now,
-                    };
-                    drop(g_guard);
-                    let wal_seq = self.wal.buffer_batch(&[wal_rec]);
-                    self.stats.writes.fetch_add(1, Ordering::Relaxed);
-                    self.stats.inline_writes.fetch_add(1, Ordering::Relaxed);
-                    self.stats
-                        .bytes_written
-                        .fetch_add(data.len() as u64, Ordering::Relaxed);
-                    return Ok((data.len(), Vec::new(), wal_seq));
+            if let InodeKind::Regular(FileContent::Inline(buf)) = &mut g.kind
+                && (write_end as usize) <= INLINE_MAX_SIZE
+            {
+                let end = write_end as usize;
+                if buf.len() < end {
+                    buf.resize(end, 0);
                 }
+                buf[offset as usize..end].copy_from_slice(data);
+                g.extent_gen = g.extent_gen.wrapping_add(1);
+                g.size = g.size.max(write_end);
+                g.mtime = now;
+                g.ctime = now;
+                let wal_rec = WalRecord::SetInlineData {
+                    ino,
+                    data: buf.clone(),
+                    size: g.size,
+                    mtime: now,
+                };
+                drop(g_guard);
+                let wal_seq = self.wal.buffer_batch(&[wal_rec]);
+                self.stats.writes.fetch_add(1, Ordering::Relaxed);
+                self.stats.inline_writes.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .bytes_written
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                return Ok((data.len(), Vec::new(), wal_seq));
             }
         }
 
@@ -3765,10 +3760,11 @@ impl GranFs {
                 InodeKind::Regular(FileContent::Extents(map)) => {
                     let mut pres = Vec::new();
                     // Check if any compressed extent is partially overlapped; if so, expand range to cover it cleanly.
-                    if let Some(ext) = Self::find_extent_covering(map, aligned_start) {
-                        if ext.compressed && ext.logical_offset < aligned_start {
-                            aligned_start = ext.logical_offset;
-                        }
+                    if let Some(ext) = Self::find_extent_covering(map, aligned_start)
+                        && ext.compressed
+                        && ext.logical_offset < aligned_start
+                    {
+                        aligned_start = ext.logical_offset;
                     }
                     let last_blk_off = aligned_end.saturating_sub(BLOCK_SIZE_U64);
                     if let Some(ext) = Self::find_extent_covering(map, last_blk_off) {
@@ -4201,10 +4197,10 @@ impl GranFs {
             }
         };
 
-        if let Some((&k, ext)) = map.range(..=range_start).next_back() {
-            if ext.logical_offset + ext.logical_len as u64 > range_start {
-                push_key(k);
-            }
+        if let Some((&k, ext)) = map.range(..=range_start).next_back()
+            && ext.logical_offset + ext.logical_len as u64 > range_start
+        {
+            push_key(k);
         }
         for (&k, _) in map.range((range_start.saturating_add(1))..range_end) {
             push_key(k);
@@ -4326,8 +4322,8 @@ impl GranFs {
         let mut copied = 0u64;
         if !is_virtual_ino(ino_in)
             && ino_in != ino_out
-            && (off_in % BLOCK_SIZE_U64 == 0)
-            && (off_out % BLOCK_SIZE_U64 == 0)
+            && off_in.is_multiple_of(BLOCK_SIZE_U64)
+            && off_out.is_multiple_of(BLOCK_SIZE_U64)
         {
             copied = self.try_reflink(ino_in, off_in, ino_out, off_out, len)?;
         }
@@ -4624,17 +4620,17 @@ impl GranFs {
                         };
                         // Never cut through an LZ4 extent: keep what survives of it.
                         let wide = Self::widen_for_compressed(map, mid_start, mid_end);
-                        if wide != (mid_start, mid_end) {
-                            if let Err(e) = self.reemit_surviving(
+                        if wide != (mid_start, mid_end)
+                            && let Err(e) = self.reemit_surviving(
                                 ino,
                                 map,
                                 (mid_start, mid_end),
                                 wide,
                                 &mut fresh,
-                            ) {
-                                self.discard_extents(&fresh);
-                                return Err(e);
-                            }
+                            )
+                        {
+                            self.discard_extents(&fresh);
+                            return Err(e);
                         }
                         let to_free =
                             Self::splice_extents_in_map(map, wide.0, wide.1, fresh.clone());
@@ -4720,15 +4716,15 @@ impl GranFs {
             },
             InodeKind::Regular(FileContent::Extents(map)) => match whence {
                 SEEK_DATA => {
-                    if let Some((_, ext)) = map.range(..=offset).next_back() {
-                        if ext.logical_offset + ext.logical_len as u64 > offset {
-                            return Ok(offset);
-                        }
+                    if let Some((_, ext)) = map.range(..=offset).next_back()
+                        && ext.logical_offset + ext.logical_len as u64 > offset
+                    {
+                        return Ok(offset);
                     }
-                    if let Some((&next_off, _)) = map.range(offset..).next() {
-                        if next_off < g.size {
-                            return Ok(next_off);
-                        }
+                    if let Some((&next_off, _)) = map.range(offset..).next()
+                        && next_off < g.size
+                    {
+                        return Ok(next_off);
                     }
                     Err(FsError::NoSuchDeviceOrAddr)
                 }
@@ -5533,12 +5529,12 @@ impl GranFs {
                 child_ino,
                 dir_mtime,
             } => {
-                if let Some(g) = inodes.get_mut(&dir_ino) {
-                    if let InodeKind::Directory(dir) = &mut g.kind {
-                        dir.insert(&name, child_ino);
-                        g.mtime = dir_mtime;
-                        g.ctime = dir_mtime;
-                    }
+                if let Some(g) = inodes.get_mut(&dir_ino)
+                    && let InodeKind::Directory(dir) = &mut g.kind
+                {
+                    dir.insert(&name, child_ino);
+                    g.mtime = dir_mtime;
+                    g.ctime = dir_mtime;
                 }
             }
             WalRecord::DirRemove {
@@ -5546,12 +5542,12 @@ impl GranFs {
                 name,
                 dir_mtime,
             } => {
-                if let Some(g) = inodes.get_mut(&dir_ino) {
-                    if let InodeKind::Directory(dir) = &mut g.kind {
-                        dir.remove(&name);
-                        g.mtime = dir_mtime;
-                        g.ctime = dir_mtime;
-                    }
+                if let Some(g) = inodes.get_mut(&dir_ino)
+                    && let InodeKind::Directory(dir) = &mut g.kind
+                {
+                    dir.remove(&name);
+                    g.mtime = dir_mtime;
+                    g.ctime = dir_mtime;
                 }
             }
             WalRecord::SetInlineData {
@@ -5651,20 +5647,17 @@ impl GranFs {
                 mtime,
             } => {
                 if let Some(g) = inodes.get_mut(&ino) {
-                    if let InodeKind::Regular(FileContent::Extents(map)) = &mut g.kind {
-                        if let Some((_, ext)) = map.range_mut(..=logical_offset).next_back() {
-                            if !ext.compressed
-                                && logical_offset >= ext.logical_offset
-                                && logical_offset < ext.logical_offset + ext.logical_len as u64
-                            {
-                                let start_blk = ((logical_offset - ext.logical_offset)
-                                    / BLOCK_SIZE_U64)
-                                    as usize;
-                                for (i, &c) in crcs.iter().enumerate() {
-                                    if let Some(slot) = ext.block_crcs.get_mut(start_blk + i) {
-                                        *slot = c;
-                                    }
-                                }
+                    if let InodeKind::Regular(FileContent::Extents(map)) = &mut g.kind
+                        && let Some((_, ext)) = map.range_mut(..=logical_offset).next_back()
+                        && !ext.compressed
+                        && logical_offset >= ext.logical_offset
+                        && logical_offset < ext.logical_offset + ext.logical_len as u64
+                    {
+                        let start_blk =
+                            ((logical_offset - ext.logical_offset) / BLOCK_SIZE_U64) as usize;
+                        for (i, &c) in crcs.iter().enumerate() {
+                            if let Some(slot) = ext.block_crcs.get_mut(start_blk + i) {
+                                *slot = c;
                             }
                         }
                     }
@@ -5849,7 +5842,7 @@ impl RepairNode for Inode {
         match &self.kind {
             InodeKind::Directory(d) => d
                 .iter()
-                .map(|(n, ino)| (n.to_vec(), ino, libc::DT_UNKNOWN as u8))
+                .map(|(n, ino)| (n.to_vec(), ino, libc::DT_UNKNOWN))
                 .collect(),
             _ => Vec::new(),
         }
@@ -5986,34 +5979,32 @@ fn check_userspace_cow_collisions(
                             issues.push(format!(
                                 "phys_block {pblk} compressed/uncompressed collision between inode {o_ino} and {ino}"
                             ));
-                            if apply_fixes {
-                                if let Some(o_ext) =
+                            if apply_fixes
+                                && let Some(o_ext) =
                                     inodes.get(&o_ino).and_then(|n| match &n.kind {
                                         InodeKind::Regular(FileContent::Extents(m)) => {
                                             m.get(&o_loff)
                                         }
                                         _ => None,
                                     })
-                                {
-                                    let o_ok =
-                                        scrub_userspace_extent(dev, checksum_mode, o_ext).is_ok();
-                                    let c_ok =
-                                        scrub_userspace_extent(dev, checksum_mode, ext).is_ok();
-                                    if o_ok && !c_ok {
-                                        drop_extents.push((ino, loff));
-                                    } else if c_ok && !o_ok {
-                                        drop_extents.push((o_ino, o_loff));
-                                        owners.insert(
-                                            pblk,
-                                            (ino, loff, crc, ext.compressed, ext.extent_checksum),
-                                        );
-                                    } else if mode == FsckMode::YesRepair {
-                                        drop_extents.push((ino, loff));
-                                    } else {
-                                        uncorrected_errors.push(format!(
+                            {
+                                let o_ok =
+                                    scrub_userspace_extent(dev, checksum_mode, o_ext).is_ok();
+                                let c_ok = scrub_userspace_extent(dev, checksum_mode, ext).is_ok();
+                                if o_ok && !c_ok {
+                                    drop_extents.push((ino, loff));
+                                } else if c_ok && !o_ok {
+                                    drop_extents.push((o_ino, o_loff));
+                                    owners.insert(
+                                        pblk,
+                                        (ino, loff, crc, ext.compressed, ext.extent_checksum),
+                                    );
+                                } else if mode == FsckMode::YesRepair {
+                                    drop_extents.push((ino, loff));
+                                } else {
+                                    uncorrected_errors.push(format!(
                                             "ambiguous collision on phys_block {pblk} (pass -y to resolve)"
                                         ));
-                                    }
                                 }
                             }
                         }
@@ -6058,12 +6049,11 @@ fn check_userspace_cow_collisions(
 
     if apply_fixes && !drop_extents.is_empty() {
         for (ino, loff) in drop_extents {
-            if let Some(inode) = inodes.get_mut(&ino) {
-                if let InodeKind::Regular(FileContent::Extents(exts)) = &mut inode.kind {
-                    if exts.remove(&loff).is_some() {
-                        *needs_commit = true;
-                    }
-                }
+            if let Some(inode) = inodes.get_mut(&ino)
+                && let InodeKind::Regular(FileContent::Extents(exts)) = &mut inode.kind
+                && exts.remove(&loff).is_some()
+            {
+                *needs_commit = true;
             }
         }
     }

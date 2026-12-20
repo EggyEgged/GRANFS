@@ -338,14 +338,14 @@ pub fn is_valid_posix_name(name: &[u8]) -> bool {
 #[inline]
 pub fn mode_to_dtype(mode: u32) -> u8 {
     match mode & libc::S_IFMT {
-        libc::S_IFREG => libc::DT_REG as u8,
-        libc::S_IFDIR => libc::DT_DIR as u8,
-        libc::S_IFLNK => libc::DT_LNK as u8,
-        libc::S_IFIFO => libc::DT_FIFO as u8,
-        libc::S_IFCHR => libc::DT_CHR as u8,
-        libc::S_IFBLK => libc::DT_BLK as u8,
-        libc::S_IFSOCK => libc::DT_SOCK as u8,
-        _ => libc::DT_UNKNOWN as u8,
+        libc::S_IFREG => libc::DT_REG,
+        libc::S_IFDIR => libc::DT_DIR,
+        libc::S_IFLNK => libc::DT_LNK,
+        libc::S_IFIFO => libc::DT_FIFO,
+        libc::S_IFCHR => libc::DT_CHR,
+        libc::S_IFBLK => libc::DT_BLK,
+        libc::S_IFSOCK => libc::DT_SOCK,
+        _ => libc::DT_UNKNOWN,
     }
 }
 
@@ -413,11 +413,9 @@ pub fn repair_namespace_graph<N: RepairNode>(
         if !is_dir {
             if !entries.is_empty() {
                 issues.push(format!("non-directory inode {d_ino} has directory entries"));
-                if apply_fixes {
-                    if let Some(n) = inodes.get_mut(&d_ino) {
-                        n.clear_dir_entries();
-                        mutated = true;
-                    }
+                if apply_fixes && let Some(n) = inodes.get_mut(&d_ino) {
+                    n.clear_dir_entries();
+                    mutated = true;
                 }
             }
             continue;
@@ -428,11 +426,9 @@ pub fn repair_namespace_graph<N: RepairNode>(
                     "invalid dirent {:?} in dir {d_ino}",
                     String::from_utf8_lossy(&name)
                 ));
-                if apply_fixes {
-                    if let Some(n) = inodes.get_mut(&d_ino) {
-                        n.remove_dir_entry(&name);
-                        mutated = true;
-                    }
+                if apply_fixes && let Some(n) = inodes.get_mut(&d_ino) {
+                    n.remove_dir_entry(&name);
+                    mutated = true;
                 }
                 continue;
             }
@@ -441,11 +437,9 @@ pub fn repair_namespace_graph<N: RepairNode>(
                     "invalid self/root dirent {:?} in dir {d_ino} -> {child_ino}",
                     String::from_utf8_lossy(&name)
                 ));
-                if apply_fixes {
-                    if let Some(n) = inodes.get_mut(&d_ino) {
-                        n.remove_dir_entry(&name);
-                        mutated = true;
-                    }
+                if apply_fixes && let Some(n) = inodes.get_mut(&d_ino) {
+                    n.remove_dir_entry(&name);
+                    mutated = true;
                 }
                 continue;
             }
@@ -454,25 +448,21 @@ pub fn repair_namespace_graph<N: RepairNode>(
                     "dangling dirent {:?} in dir {d_ino} -> missing ino {child_ino}",
                     String::from_utf8_lossy(&name)
                 ));
-                if apply_fixes {
-                    if let Some(n) = inodes.get_mut(&d_ino) {
-                        n.remove_dir_entry(&name);
-                        mutated = true;
-                    }
+                if apply_fixes && let Some(n) = inodes.get_mut(&d_ino) {
+                    n.remove_dir_entry(&name);
+                    mutated = true;
                 }
                 continue;
             };
             let expected_dt = mode_to_dtype(child_mode);
-            if stored_dt != (libc::DT_UNKNOWN as u8) && stored_dt != expected_dt {
+            if stored_dt != libc::DT_UNKNOWN && stored_dt != expected_dt {
                 issues.push(format!(
                     "dirent {:?} in dir {d_ino} has mismatched d_type ({stored_dt} != {expected_dt})",
                     String::from_utf8_lossy(&name)
                 ));
-                if apply_fixes {
-                    if let Some(n) = inodes.get_mut(&d_ino) {
-                        n.set_dir_entry_dtype(&name, expected_dt);
-                        mutated = true;
-                    }
+                if apply_fixes && let Some(n) = inodes.get_mut(&d_ino) {
+                    n.set_dir_entry_dtype(&name, expected_dt);
+                    mutated = true;
                 }
             }
         }
@@ -511,11 +501,9 @@ pub fn repair_namespace_graph<N: RepairNode>(
                             "directory cycle or multiple parent links to dir {child_ino} via dir {d_ino} entry {:?}",
                             String::from_utf8_lossy(&name)
                         ));
-                        if apply_fixes {
-                            if let Some(n) = inodes.get_mut(&d_ino) {
-                                n.remove_dir_entry(&name);
-                                *mutated = true;
-                            }
+                        if apply_fixes && let Some(n) = inodes.get_mut(&d_ino) {
+                            n.remove_dir_entry(&name);
+                            *mutated = true;
                         }
                     } else {
                         dir_parent.insert(child_ino, d_ino);
@@ -554,15 +542,15 @@ pub fn repair_namespace_graph<N: RepairNode>(
         // Count incoming references among unreachable directories to find subtree roots.
         let mut unreach_dir_in_deg: HashMap<u64, usize> = HashMap::new();
         for &u_ino in &unreachable {
-            if let Some(n) = inodes.get(&u_ino) {
-                if n.is_dir() {
-                    unreach_dir_in_deg.entry(u_ino).or_insert(0);
-                    for (_, c_ino, _) in n.dir_entries() {
-                        if unreachable_set.contains(&c_ino)
-                            && inodes.get(&c_ino).is_some_and(RepairNode::is_dir)
-                        {
-                            *unreach_dir_in_deg.entry(c_ino).or_insert(0) += 1;
-                        }
+            if let Some(n) = inodes.get(&u_ino)
+                && n.is_dir()
+            {
+                unreach_dir_in_deg.entry(u_ino).or_insert(0);
+                for (_, c_ino, _) in n.dir_entries() {
+                    if unreachable_set.contains(&c_ino)
+                        && inodes.get(&c_ino).is_some_and(RepairNode::is_dir)
+                    {
+                        *unreach_dir_in_deg.entry(c_ino).or_insert(0) += 1;
                     }
                 }
             }
@@ -619,7 +607,7 @@ pub fn repair_namespace_graph<N: RepairNode>(
             *next_ino += 1;
             inodes.insert(lf_ino, N::new_dir(lf_ino, libc::S_IFDIR | 0o700));
             if let Some(root) = inodes.get_mut(&ROOT_INO) {
-                root.insert_dir_entry(lf_name, lf_ino, libc::DT_DIR as u8);
+                root.insert_dir_entry(lf_name, lf_ino, libc::DT_DIR);
             }
             visited.insert(lf_ino);
             dir_parent.insert(lf_ino, ROOT_INO);
@@ -665,29 +653,29 @@ pub fn repair_namespace_graph<N: RepairNode>(
                 continue;
             }
             issues.push(format!("unreachable directory inode {d_ino}"));
-            if apply_fixes {
-                if let Some(lf_ino) = ensure_lost_found(
+            if apply_fixes
+                && let Some(lf_ino) = ensure_lost_found(
                     inodes,
                     next_ino,
                     &mut visited,
                     &mut dir_parent,
                     &mut mutated,
-                ) {
-                    let mode = inodes
-                        .get(&d_ino)
-                        .map_or(libc::S_IFDIR | 0o755, RepairNode::mode);
-                    link_into_lost_found(d_ino, mode, lf_ino, inodes, &mut mutated);
-                    visited.insert(d_ino);
-                    dir_parent.insert(d_ino, lf_ino);
-                    bfs_visit(
-                        vec![d_ino],
-                        inodes,
-                        &mut visited,
-                        &mut dir_parent,
-                        &mut issues,
-                        &mut mutated,
-                    );
-                }
+                )
+            {
+                let mode = inodes
+                    .get(&d_ino)
+                    .map_or(libc::S_IFDIR | 0o755, RepairNode::mode);
+                link_into_lost_found(d_ino, mode, lf_ino, inodes, &mut mutated);
+                visited.insert(d_ino);
+                dir_parent.insert(d_ino, lf_ino);
+                bfs_visit(
+                    vec![d_ino],
+                    inodes,
+                    &mut visited,
+                    &mut dir_parent,
+                    &mut issues,
+                    &mut mutated,
+                );
             }
         }
 
@@ -713,17 +701,17 @@ pub fn repair_namespace_graph<N: RepairNode>(
                 }
             } else {
                 issues.push(format!("unreachable inode {u_ino} (nlink={nlink})"));
-                if apply_fixes {
-                    if let Some(lf_ino) = ensure_lost_found(
+                if apply_fixes
+                    && let Some(lf_ino) = ensure_lost_found(
                         inodes,
                         next_ino,
                         &mut visited,
                         &mut dir_parent,
                         &mut mutated,
-                    ) {
-                        link_into_lost_found(u_ino, mode, lf_ino, inodes, &mut mutated);
-                        visited.insert(u_ino);
-                    }
+                    )
+                {
+                    link_into_lost_found(u_ino, mode, lf_ino, inodes, &mut mutated);
+                    visited.insert(u_ino);
                 }
             }
         }
@@ -782,6 +770,7 @@ pub fn repair_namespace_graph<N: RepairNode>(
 /// 3. Write identical Primary (block 0) and Mirror (block 1) superblocks with `new_gen`,
 ///    flipped `active_checkpoint`, updated `wal_head_seq`, `wal_epoch`, and `next_ino`, then `fdatasync`.
 /// 4. Post-flip cleanup: zero any corrupt WAL header blocks and `fdatasync`.
+#[allow(clippy::too_many_arguments)]
 pub fn write_ping_pong_and_flip(
     dev: &BlockDevice,
     sb: &Superblock,

@@ -4,6 +4,10 @@
 //! tail-reserve committer.
 
 use crate::allocator::ExtentAllocator;
+use crate::blake3::{
+    compute_verity_root_hash, MerkleGeometry, VERITY_HASH_ALG_BLAKE3, VERITY_LOG_BLOCK_SIZE,
+    VERITY_MAX_LEVELS, VERITY_ROOT_DESC_LEN, VERITY_ROOT_ENCODED_LEN, VERITY_VERSION,
+};
 use crate::format::{
     fnv1a_64, hw_crc32c_node, BinReader, BinWriter, NofsGuard, Timestamp, BLOCK_SIZE_U64,
     BLOCK_SIZE_USIZE, BTREE_CHILD_LEN, BTREE_LEAF_SLOT_LEN, BTREE_NODE_HEADER_LEN, GBT3_MAGIC,
@@ -31,6 +35,9 @@ pub const META_ITEM_DIR_INDEX: u8 = 6;
 pub const META_ITEM_SYMLINK_CHUNK: u8 = 7;
 pub const META_ITEM_XATTR_CHUNK: u8 = 8;
 pub const META_ITEM_ORPHAN: u8 = 9;
+pub const META_ITEM_VERITY_ROOT: u8 = 10;
+pub const META_ITEM_VERITY_EXTENT: u8 = 11;
+pub const META_ITEM_MAX_PER_INODE: u8 = META_ITEM_VERITY_EXTENT;
 pub const ORPHAN_OBJ_ID: u64 = u64::MAX;
 
 // ---- AllocTree Item Types ----
@@ -45,6 +52,7 @@ pub const SNAP_ITEM_DROP: u8 = 2;
 pub const INODE_FLAG_INLINE: u8 = 1 << 0;
 pub const INODE_FLAG_HAS_XATTRS: u8 = 1 << 1;
 pub const INODE_FLAG_HAS_CRCS: u8 = 1 << 2;
+pub const INODE_FLAG_HAS_VERITY: u8 = 1 << 3;
 
 pub const SYMLINK_CHUNK_MAX: usize = 3584;
 pub const XATTR_CHUNK_MAX: usize = 3584;
@@ -164,6 +172,119 @@ impl MetaExtentItem {
             phys_block: r.read_u64()?,
             phys_blocks: r.read_u64()?,
             birth_gen: r.read_u64()?,
+        })
+    }
+}
+
+/// 88-byte self-authenticating `META_ITEM_VERITY_ROOT` (`item_type = 10`, `item_key = 0`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MetaVerityRootItem {
+    pub version: u8,
+    pub hash_alg: u8,
+    pub log_block_size: u8,
+    pub levels: u8,
+    pub flags: u32,
+    pub data_size: u64,
+    pub hash_block_count: u64,
+    pub merkle_root_hash: [u8; 32],
+    pub root_hash: [u8; 32],
+}
+
+impl MetaVerityRootItem {
+    pub const ENCODED_LEN: usize = VERITY_ROOT_ENCODED_LEN;
+
+    pub fn new(
+        data_size: u64,
+        levels: u8,
+        hash_block_count: u64,
+        merkle_root_hash: [u8; 32],
+    ) -> Self {
+        let mut hdr = [0u8; VERITY_ROOT_DESC_LEN];
+        hdr[0] = VERITY_VERSION;
+        hdr[1] = VERITY_HASH_ALG_BLAKE3;
+        hdr[2] = VERITY_LOG_BLOCK_SIZE;
+        hdr[3] = levels;
+        hdr[4..8].copy_from_slice(&0u32.to_le_bytes());
+        hdr[8..16].copy_from_slice(&data_size.to_le_bytes());
+        hdr[16..24].copy_from_slice(&hash_block_count.to_le_bytes());
+        hdr[24..56].copy_from_slice(&merkle_root_hash);
+        let root_hash = compute_verity_root_hash(&hdr);
+        Self {
+            version: VERITY_VERSION,
+            hash_alg: VERITY_HASH_ALG_BLAKE3,
+            log_block_size: VERITY_LOG_BLOCK_SIZE,
+            levels,
+            flags: 0,
+            data_size,
+            hash_block_count,
+            merkle_root_hash,
+            root_hash,
+        }
+    }
+
+    pub fn encode_fixed(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0] = self.version;
+        out[1] = self.hash_alg;
+        out[2] = self.log_block_size;
+        out[3] = self.levels;
+        out[4..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..16].copy_from_slice(&self.data_size.to_le_bytes());
+        out[16..24].copy_from_slice(&self.hash_block_count.to_le_bytes());
+        out[24..56].copy_from_slice(&self.merkle_root_hash);
+        out[56..88].copy_from_slice(&self.root_hash);
+        out
+    }
+
+    pub fn encode(&self) -> Result<KVec<u8>> {
+        let arr = self.encode_fixed();
+        clone_kvec(&arr)
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        if raw.len() != Self::ENCODED_LEN {
+            return Err(EIO);
+        }
+        let mut r = BinReader::new(raw);
+        let version = r.read_u8()?;
+        let hash_alg = r.read_u8()?;
+        let log_block_size = r.read_u8()?;
+        let levels = r.read_u8()?;
+        let flags = r.read_u32()?;
+        let data_size = r.read_u64()?;
+        let hash_block_count = r.read_u64()?;
+        let merkle_root_hash = r.read_fixed::<32>()?;
+        let root_hash = r.read_fixed::<32>()?;
+        if version != VERITY_VERSION
+            || hash_alg != VERITY_HASH_ALG_BLAKE3
+            || log_block_size != VERITY_LOG_BLOCK_SIZE
+            || flags != 0
+            || (levels as usize) > VERITY_MAX_LEVELS
+        {
+            return Err(EIO);
+        }
+        let geom = MerkleGeometry::compute(data_size).ok_or(EIO)?;
+        if geom.levels != levels || geom.total_hash_blocks != hash_block_count {
+            return Err(EIO);
+        }
+        if data_size == 0 && merkle_root_hash != [0u8; 32] {
+            return Err(EIO);
+        }
+        let mut hdr = [0u8; VERITY_ROOT_DESC_LEN];
+        hdr.copy_from_slice(&raw[..VERITY_ROOT_DESC_LEN]);
+        if compute_verity_root_hash(&hdr) != root_hash {
+            return Err(EIO);
+        }
+        Ok(Self {
+            version,
+            hash_alg,
+            log_block_size,
+            levels,
+            flags,
+            data_size,
+            hash_block_count,
+            merkle_root_hash,
+            root_hash,
         })
     }
 }
@@ -881,7 +1002,7 @@ fn leaf_item_deleted(
     if node_shared {
         return Ok(());
     }
-    if key.item_type == META_ITEM_EXTENT
+    if (key.item_type == META_ITEM_EXTENT || key.item_type == META_ITEM_VERITY_EXTENT)
         && snap_ctx.active_snap_count > 0
         && val.len() == MetaExtentItem::ENCODED_LEN
     {
@@ -909,7 +1030,9 @@ fn leaf_item_survived_shared(
     if !node_shared {
         return Ok(());
     }
-    if key.item_type == META_ITEM_EXTENT && val.len() == MetaExtentItem::ENCODED_LEN {
+    if (key.item_type == META_ITEM_EXTENT || key.item_type == META_ITEM_VERITY_EXTENT)
+        && val.len() == MetaExtentItem::ENCODED_LEN
+    {
         let ext = MetaExtentItem::decode(val)?;
         allocator.inc_ref(ext.phys_block, ext.phys_blocks)?;
         let _ = alloc_log.push(
@@ -1027,7 +1150,9 @@ pub fn reclaim_dropped_snapshot_tree(
         if exp.expected_level == 0 {
             for i in 0..cnt {
                 let (k, v) = read_leaf_slot(raw, i);
-                if k.item_type == META_ITEM_EXTENT && v.len() == MetaExtentItem::ENCODED_LEN {
+                if (k.item_type == META_ITEM_EXTENT || k.item_type == META_ITEM_VERITY_EXTENT)
+                    && v.len() == MetaExtentItem::ENCODED_LEN
+                {
                     let ext = MetaExtentItem::decode(v)?;
                     allocator.dec_ref_deferred(ext.phys_block, ext.phys_blocks, wal_seq)?;
                 }
@@ -1419,7 +1544,7 @@ where
             } else {
                 if let Some(val) = ov {
                     // Replaced: old item deleted; new item inserted.
-                    if ik.item_type == META_ITEM_EXTENT
+                    if (ik.item_type == META_ITEM_EXTENT || ik.item_type == META_ITEM_VERITY_EXTENT)
                         && iv.len() == MetaExtentItem::ENCODED_LEN
                         && val.len() == MetaExtentItem::ENCODED_LEN
                     {

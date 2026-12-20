@@ -12,15 +12,27 @@
 #![allow(dead_code, unreachable_pub, clippy::missing_safety_doc)]
 
 mod allocator;
+mod blake3;
 mod btree;
 mod format;
 mod inode;
 mod metacache;
 mod ondisk_btree;
+mod tx;
 mod v3_meta;
 mod wal;
 
 use allocator::ExtentAllocator;
+use tx::{
+    estale_err, path_depth, validate_tx_rel_path, TxCommitPlan, TxDcacheInval, TxDirAttrSync,
+    TxDirInsertPlan, TxDirRemovePlan, TxInodeNlinkSync, TxState, TxTable, TX_STATE_ABORTED,
+    TX_STATE_COMMITTED, TX_STATE_COMMITTING, TX_STATE_OPEN, TX_UNLINK_MISSING_OK, TX_UNLINK_RMDIR,
+};
+use blake3::{
+    blake3_keyed_le4k, zero_data_leaf_hash, MerkleGeometry, VERITY_BLOCK_SIZE,
+    VERITY_BLOCK_SIZE_U64, VERITY_FANOUT, VERITY_HASH_ALG_BLAKE3, VERITY_HASH_SIZE,
+    VERITY_KEY_LEAF, VERITY_KEY_NODE, VERITY_VERSION,
+};
 use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -33,10 +45,10 @@ use format::{
     VIRTUAL_CTL_INO, VIRTUAL_GRANFS_DIR_INO, VIRTUAL_SNAPSHOTS_DIR_INO, VIRTUAL_STATS_INO,
 };
 use inode::{
-    stat_blocks_from_meta, validate_extent, DirDelta, Extent, GranfsInode, PendingDioExtent,
-    SnapDescriptor, DIRTY_ATTR, DIRTY_CRCS, DIRTY_DIR, DIRTY_EXTENTS, DIRTY_INLINE, DIRTY_NEW,
-    DIRTY_ORPHAN, DIRTY_SYMLINK, DIRTY_XATTR, EPHEM_CHILD, EPHEM_DURABLE, EPHEM_ROOT,
-    INODE_F_EPHEMERAL,
+    stat_blocks_from_meta, validate_extent, DirDelta, Extent, ExtentList, GranfsInode,
+    PendingDioExtent, SnapDescriptor, DIRTY_ATTR, DIRTY_CRCS, DIRTY_DIR, DIRTY_EXTENTS,
+    DIRTY_INLINE, DIRTY_NEW, DIRTY_ORPHAN, DIRTY_SYMLINK, DIRTY_VERITY, DIRTY_XATTR, EPHEM_CHILD,
+    EPHEM_DURABLE, EPHEM_ROOT, INODE_F_EPHEMERAL, INODE_F_VERITY,
 };
 use kernel::alloc::{KVVec, KVec};
 use kernel::bindings;
@@ -47,15 +59,16 @@ use ondisk_btree::{
     apply_ops_cow, decode_block_crc_chunk, diff_meta_trees_pruned, encode_snap_drop,
     encode_snap_live, lookup_item, prepare_alloc_tree_commit, read_snapshot_meta_items,
     read_tree_root_gen, reclaim_dropped_snapshot_tree, rollback_cow_alloc_log, scan_range,
-    write_nodes_plugged, CowOp, CowSnapCtx, ALLOC_ITEM_AG_DESC, ALLOC_ITEM_FREE_RUN,
-    ALLOC_ITEM_SHARED_REF, META_ITEM_BLOCK_CRC, SNAP_ITEM_DROP, SNAP_ITEM_LIVE,
+    write_nodes_plugged, CowOp, CowSnapCtx, MetaVerityRootItem, ALLOC_ITEM_AG_DESC,
+    ALLOC_ITEM_FREE_RUN, ALLOC_ITEM_SHARED_REF, META_ITEM_BLOCK_CRC, SNAP_ITEM_DROP,
+    SNAP_ITEM_LIVE,
 };
 use v3_meta::{
-    append_captured_inode_ops, capture_dirty_inode, clear_dirty_inode_after_commit,
-    collect_orphan_inos_from_tree, dir_has_any_entry_v3, ensure_crcs_loaded, ensure_dir_loaded,
-    ensure_xattrs_loaded, fault_inode_from_meta_tree, lookup_dir_entry_v3, snap_get_inode_attr,
-    snap_lookup_dir, snap_read_inline_or_extents, snap_read_symlink, snap_stream_dir,
-    CapturedDirtyInode, MetaTreeRef,
+    append_captured_inode_ops, capture_dirty_inode, capture_staged_inode_for_commit,
+    clear_dirty_inode_after_commit, collect_orphan_inos_from_tree, dir_has_any_entry_v3,
+    ensure_crcs_loaded, ensure_dir_loaded, ensure_xattrs_loaded, fault_inode_from_meta_tree,
+    lookup_dir_entry_v3, snap_get_inode_attr, snap_lookup_dir, snap_read_inline_or_extents,
+    snap_read_symlink, snap_stream_dir, CapturedDirtyInode, MetaTreeRef,
 };
 use wal::{KernelWal, WalOp, CKPT_NONE, CKPT_PENDING, CKPT_PERSISTING};
 
@@ -96,6 +109,15 @@ const GRANFS_IOC_RESIZE_FS: c_uint = 0x4010_4701;
 const GRANFS_IOC_SNAP_INFO: c_uint = 0xC138_4702;
 const GRANFS_IOC_SNAP_DIFF: c_uint = 0xC040_4703;
 const GRANFS_IOC_SNAP_READ_DATA: c_uint = 0xC040_4704;
+const GRANFS_IOC_ENABLE_VERITY: c_uint = 0xC040_4705;
+const GRANFS_IOC_MEASURE_VERITY: c_uint = 0x8040_4706;
+const GRANFS_IOC_TX_BEGIN: c_uint = 0xC020_4707;
+const GRANFS_IOC_TX_COMMIT: c_uint = 0xC020_4708;
+const GRANFS_IOC_TX_ABORT: c_uint = 0x0000_4709;
+const GRANFS_IOC_TX_UNLINK: c_uint = 0x4018_470A;
+
+/// Sentinel `birth_gen` on staged TX extents reflinked from live files (`tx.reflink_pins` owns them).
+const TX_REFLINK_BIRTH_GEN: u64 = u64::MAX;
 
 const DEFAULT_AUTO_SNAP_INTERVAL_MS: u64 = 300_000;
 const AUTO_SNAP_KEEP_5M: usize = 12;
@@ -164,6 +186,60 @@ const _: () = assert!(core::mem::size_of::<GranfsSnapDiffArgs>() == 64);
 const _: () = assert!(core::mem::size_of::<GranfsSnapDiffEntIo>() == 16);
 const _: () = assert!(core::mem::size_of::<GranfsSnapReadDataArgs>() == 64);
 
+#[repr(C)]
+struct GranfsVerityEnableArgs {
+    version: u32,
+    hash_alg: u32,
+    block_size: u32,
+    flags: u32,
+    data_size: u64,
+    hash_blocks: u64,
+    root_hash: [u8; 32],
+}
+
+#[repr(C)]
+struct GranfsVerityMeasureArgs {
+    version: u32,
+    hash_alg: u32,
+    block_size: u32,
+    levels: u32,
+    data_size: u64,
+    hash_blocks: u64,
+    root_hash: [u8; 32],
+}
+
+const _: () = assert!(core::mem::size_of::<GranfsVerityEnableArgs>() == 64);
+const _: () = assert!(core::mem::size_of::<GranfsVerityMeasureArgs>() == 64);
+
+#[repr(C)]
+struct GranfsTxBeginArgs {
+    flags: u32,
+    tx_fd: i32,
+    tx_id: u64,
+    reserved: [u64; 2],
+}
+
+#[repr(C)]
+struct GranfsTxCommitArgs {
+    flags: u32,
+    _pad: u32,
+    generation: u64,
+    committed_inodes: u64,
+    reserved: u64,
+}
+
+#[repr(C)]
+struct GranfsTxUnlinkArgs {
+    path_ptr: u64,
+    path_len: u32,
+    flags: u32,
+    reserved: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<GranfsTxBeginArgs>() == 32);
+const _: () = assert!(core::mem::size_of::<GranfsTxCommitArgs>() == 32);
+const _: () = assert!(core::mem::size_of::<GranfsTxUnlinkArgs>() == 24);
+
 const GRANFS_SHUTDOWN_DEFAULT: u32 = 0;
 const GRANFS_SHUTDOWN_LOGFLUSH: u32 = 1;
 const GRANFS_SHUTDOWN_NOLOGFLUSH: u32 = 2;
@@ -175,6 +251,7 @@ const GRANFS_SUPPORTED_FS_FLAGS: u32 = (bindings::FS_IMMUTABLE_FL
     | bindings::FS_NOATIME_FL
     | bindings::FS_SYNC_FL
     | bindings::FS_NODUMP_FL) as u32;
+const GRANFS_REPORTED_FS_FLAGS: u32 = GRANFS_SUPPORTED_FS_FLAGS | INODE_F_VERITY;
 const GRANFS_INTERNAL_FS_FLAGS: u32 = INODE_F_EPHEMERAL;
 
 const XATTR_POSIX_ACL_ACCESS: &[u8] = b"system.posix_acl_access";
@@ -365,6 +442,8 @@ impl InodeShard {
         &self,
         ino: u64,
         checkpoint_persisting: &AtomicBool,
+        open_tx_count: u32,
+        min_open_tx_seq: u64,
     ) -> Option<*mut GranfsInode> {
         unsafe {
             bindings::granfs_rwsem_down_write(self.lock.get());
@@ -373,7 +452,11 @@ impl InodeShard {
             if !checkpoint_persisting.load(Ordering::Acquire) {
                 if let Ok(i) = vec.binary_search_by_key(&ino, |&(k, _)| k) {
                     let p = vec[i].1;
+                    let tx_keep = open_tx_count > 0
+                        && (*p).tx_gen.load(Ordering::Acquire) > min_open_tx_seq;
                     let can_evict = !(*p).is_ephemeral_child()
+                        && !(*p).is_tx_staged()
+                        && !tx_keep
                         && (!(*p).is_ephemeral_root() || (*p).read(|m| m.dir.is_empty()));
                     if can_evict
                         && (*p).refcount.load(Ordering::Acquire) == 2
@@ -390,7 +473,7 @@ impl InodeShard {
         }
     }
 
-    fn evict_orphaned_clean(&self) -> (u64, u64) {
+    fn evict_orphaned_clean(&self, open_tx_count: u32, min_open_tx_seq: u64) -> (u64, u64) {
         let mut evicted: KVec<*mut GranfsInode> = KVec::new();
         unsafe {
             bindings::granfs_rwsem_down_write(self.lock.get());
@@ -398,7 +481,11 @@ impl InodeShard {
             let mut write_idx = 0usize;
             for read_idx in 0..vec.len() {
                 let (ino, p) = vec[read_idx];
+                let tx_keep = open_tx_count > 0
+                    && (*p).tx_gen.load(Ordering::Acquire) > min_open_tx_seq;
                 let can_evict = !(*p).is_ephemeral_child()
+                    && !(*p).is_tx_staged()
+                    && !tx_keep
                     && (!(*p).is_ephemeral_root() || (*p).read(|m| m.dir.is_empty()));
                 let evict = ino > ROOT_INO
                     && can_evict
@@ -459,6 +546,7 @@ impl InodeShard {
 struct GranfsDioReq {
     is_shared_lock: bool,
     is_ephemeral: bool,
+    is_tx: bool,
     crc_failed: bool,
     ext_inline: [PendingDioExtent; 2],
     ext_inline_len: usize,
@@ -469,7 +557,7 @@ struct GranfsDioReq {
 }
 
 impl GranfsDioReq {
-    fn new(is_shared_lock: bool, is_ephemeral: bool) -> Result<KBox<Self>> {
+    fn new(is_shared_lock: bool, is_ephemeral: bool, is_tx: bool) -> Result<KBox<Self>> {
         let _nofs = NofsGuard::new();
         const ZERO_PEND: PendingDioExtent = PendingDioExtent {
             logical_offset: 0,
@@ -481,6 +569,7 @@ impl GranfsDioReq {
             Self {
                 is_shared_lock,
                 is_ephemeral,
+                is_tx,
                 crc_failed: false,
                 ext_inline: [ZERO_PEND; 2],
                 ext_inline_len: 0,
@@ -670,6 +759,8 @@ struct GranfsSb {
     next_ephem_ino: AtomicU64,
     ephemeral_inode_count: AtomicU64,
     max_ephemeral_inodes: AtomicU64,
+    tx_table: TxTable,
+    global_dir_seq: AtomicU64,
 }
 
 unsafe impl Send for GranfsSb {}
@@ -840,6 +931,9 @@ impl GranfsSb {
     }
 
     fn mark_dirty(&self, gi: &GranfsInode, flags: u32, wal_seq: u64) {
+        if gi.is_tx_staged() {
+            return;
+        }
         if flags != 0 {
             gi.dirty_flags.fetch_or(flags, Ordering::AcqRel);
         }
@@ -906,10 +1000,12 @@ impl GranfsSb {
     }
 
     fn evict_orphaned_clean_inodes(&self) {
+        let open_tx = self.tx_table.open_tx_count.load(Ordering::Acquire);
+        let min_seq = self.tx_table.min_open_tx_seq.load(Ordering::Acquire);
         let mut evicted_total = 0u64;
         let mut inline_total = 0u64;
         for shard in self.shards.iter() {
-            let (c, il) = shard.evict_orphaned_clean();
+            let (c, il) = shard.evict_orphaned_clean(open_tx, min_seq);
             evicted_total += c;
             inline_total += il;
         }
@@ -1119,6 +1215,95 @@ impl GranfsSb {
         Ok(ino)
     }
 
+    #[inline]
+    fn bump_dir_tx_gen(&self, dir_gi: &GranfsInode) {
+        if !dir_gi.is_ephemeral_child() && !dir_gi.is_tx_staged() {
+            let seq = self
+                .global_dir_seq
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1);
+            dir_gi.tx_gen.store(seq, Ordering::Release);
+        }
+    }
+
+    fn alloc_volatile_with_reclaim(
+        &self,
+        gi: &GranfsInode,
+        hint: u64,
+        count: u64,
+    ) -> Result<u64> {
+        let tx_id = gi.tx_id.load(Ordering::Acquire);
+        if tx_id != 0 {
+            let Some(tx_ptr) = self.tx_table.get(tx_id) else {
+                return Err(estale_err());
+            };
+            let bytes = match count.checked_mul(BLOCK_SIZE_U64) {
+                Some(b) => b,
+                None => {
+                    // SAFETY: `tx_ptr` refcount was acquired from `tx_table.get`.
+                    unsafe { TxTable::put(tx_ptr) };
+                    return Err(ENOSPC);
+                }
+            };
+            // SAFETY: `tx_ptr` refcount is held across this check and released below.
+            let res = unsafe {
+                let tx = &*tx_ptr;
+                if !tx.is_open_or_committing() {
+                    Err(estale_err())
+                } else {
+                    match tx.try_reserve_bytes(bytes) {
+                        Ok(()) => match self.allocator.alloc_tx_with_reclaim(
+                            hint,
+                            count,
+                            &self.wal,
+                            self.discard_bdev(),
+                        ) {
+                            Ok(phys) => Ok(phys),
+                            Err(e) => {
+                                tx.release_bytes(bytes);
+                                Err(e)
+                            }
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            // SAFETY: balances `tx_table.get`.
+            unsafe { TxTable::put(tx_ptr) };
+            return res;
+        }
+        self.allocator
+            .alloc_ephemeral_with_reclaim(hint, count, &self.wal, self.discard_bdev())
+    }
+
+    fn free_volatile(&self, gi: &GranfsInode, phys: u64, count: u64) -> Result {
+        let tx_id = gi.tx_id.load(Ordering::Acquire);
+        if tx_id != 0 {
+            self.allocator.free_tx_range(phys, count)?;
+            if let Some(tx_ptr) = self.tx_table.get(tx_id) {
+                // SAFETY: `tx_ptr` refcount is held across `release_bytes`.
+                unsafe {
+                    (*tx_ptr).release_bytes(count.saturating_mul(BLOCK_SIZE_U64));
+                    TxTable::put(tx_ptr);
+                }
+            }
+            return Ok(());
+        }
+        self.allocator.free_ephemeral(phys, count)
+    }
+
+    fn free_volatile_ranges(&self, gi: &GranfsInode, ranges: &[(u64, u64, u64)]) -> Result {
+        let is_tx = gi.is_tx_staged();
+        for &(phys, len, birth_gen) in ranges {
+            if is_tx && birth_gen == TX_REFLINK_BIRTH_GEN {
+                self.allocator.release_tx_pinned_range(phys, len)?;
+                continue;
+            }
+            self.free_volatile(gi, phys, len)?;
+        }
+        Ok(())
+    }
+
     fn free_ephemeral_ranges(&self, ranges: &[(u64, u64, u64)]) -> Result {
         for &(phys, len, _) in ranges {
             self.allocator.free_ephemeral(phys, len)?;
@@ -1167,6 +1352,7 @@ impl GranfsSb {
                 let vec = &*shard.entries.get();
                 for &(ino, p) in vec.iter() {
                     if ino > ROOT_INO
+                        && !(*p).is_tx_staged()
                         && (*p).refcount.load(Ordering::Acquire) == 1
                         && (*p).read(|m| m.nlink == 0)
                         && !candidate_inos.iter().any(|&o| o == ino)
@@ -1186,7 +1372,9 @@ impl GranfsSb {
                 continue;
             };
             let should_reap = unsafe {
-                (*p).refcount.load(Ordering::Acquire) <= 2 && (*p).read(|m| m.nlink == 0)
+                !(*p).is_tx_staged()
+                    && (*p).refcount.load(Ordering::Acquire) <= 2
+                    && (*p).read(|m| m.nlink == 0)
             };
             if !should_reap {
                 unsafe { GranfsInode::dec_ref(p) };
@@ -1217,7 +1405,24 @@ impl GranfsSb {
                                 res = Err(e);
                             }
                         }
+                        for ext in m.verity_extents.iter() {
+                            for b in 0..ext.phys_blocks {
+                                self.metacache.invalidate_block(ext.phys_block + b);
+                            }
+                            if self.is_extent_protected_by_snap(ext.birth_gen) {
+                                continue;
+                            }
+                            if let Err(e) = self.allocator.dec_ref_deferred(
+                                ext.phys_block,
+                                ext.phys_blocks,
+                                del_seq,
+                            ) {
+                                res = Err(e);
+                            }
+                        }
                         m.extents.clear();
+                        m.verity_extents.clear();
+                        m.verity_root = None;
                         m.block_crcs.clear();
                     });
                 }
@@ -1392,9 +1597,29 @@ impl GranfsSb {
     fn write_checkpoint_locked_full(
         &self,
         grow: Option<(&crate::allocator::GrowPlan, u64, u32)>,
-        mut extra_snap_ops: KVVec<CowOp>,
+        extra_snap_ops: KVVec<CowOp>,
         snap_create: Option<(&[u8], u64, Timestamp)>,
     ) -> Result {
+        let _ = self.write_checkpoint_locked_full_inner(grow, extra_snap_ops, snap_create, None)?;
+        Ok(())
+    }
+
+    fn write_checkpoint_locked_with_tx(
+        &self,
+        tx_ptr: *mut TxState,
+    ) -> Result<(u64, TxCommitPlan)> {
+        let (gen, plan_opt) =
+            self.write_checkpoint_locked_full_inner(None, KVVec::new(), None, Some(tx_ptr))?;
+        Ok((gen, plan_opt.ok_or(EIO)?))
+    }
+
+    fn write_checkpoint_locked_full_inner(
+        &self,
+        grow: Option<(&crate::allocator::GrowPlan, u64, u32)>,
+        mut extra_snap_ops: KVVec<CowOp>,
+        snap_create: Option<(&[u8], u64, Timestamp)>,
+        tx_commit: Option<*mut TxState>,
+    ) -> Result<(u64, Option<TxCommitPlan>)> {
         let _nofs = NofsGuard::new();
         if self.wal.has_pending_to_flush() {
             let _ = self.wal.flush_all(false);
@@ -1453,6 +1678,13 @@ impl GranfsSb {
         let mut meta_res_opt: Option<crate::ondisk_btree::CowMutateResult> = None;
         let mut snap_res_opt: Option<crate::ondisk_btree::CowMutateResult> = None;
         let mut alloc_res_opt: Option<crate::ondisk_btree::AllocCommitResult> = None;
+        let mut tx_plan_opt: Option<TxCommitPlan> = None;
+        let mut tx_promoted_ranges: KVVec<(u64, u64)> = KVVec::new();
+        let mut tx_pin_promoted: KVec<(u64, u64)> = KVec::new();
+        let mut tx_pin_inc_refd: KVec<(u64, u64)> = KVec::new();
+        let mut tx_new_live_inodes = live_inodes;
+        let mut tx_new_orphans = orphans;
+        let commit_now = Timestamp::now();
 
         let mut snap_bumped = false;
         let persist_res = (|| -> Result<Option<SnapDescriptor>> {
@@ -1473,8 +1705,44 @@ impl GranfsSb {
                 }
             }
 
+            if let Some(tx_ptr) = tx_commit {
+                // SAFETY: `tx_ptr` is held with refcount >= 2 by caller in `COMMITTING` state.
+                let tx_ref = unsafe { &*tx_ptr };
+                let plan = plan_tx_commit(
+                    self,
+                    tx_ref,
+                    new_gen + 1,
+                    commit_now,
+                    &mut captured_inos,
+                    &mut captured,
+                    &mut all_deleted,
+                )?;
+                tx_new_live_inodes = live_inodes
+                    .saturating_add(plan.promoted_staged_inos.len() as u64)
+                    .saturating_sub(plan.dead_inos.len() as u64);
+                tx_new_orphans = orphans.saturating_add(plan.orphan_inos.len() as u64);
+                tx_plan_opt = Some(plan);
+            }
+
             // Reclaim any already-durable WAL deferred frees before committing `AllocTree`.
             self.reap_deferred(self.wal.durable_seq());
+
+            if tx_commit.is_some() {
+                if let Some(ref plan) = tx_plan_opt {
+                    for &(pb, pc) in plan.tx_extents_to_promote.iter() {
+                        self.allocator.promote_tx_range(pb, pc)?;
+                        tx_promoted_ranges.push((pb, pc), GFP_KERNEL)?;
+                    }
+                    for &(pb, pc) in plan.tx_reflink_extents_to_promote.iter() {
+                        self.allocator.promote_tx_pinned_range(
+                            pb,
+                            pc,
+                            &mut tx_pin_promoted,
+                            &mut tx_pin_inc_refd,
+                        )?;
+                    }
+                }
+            }
 
             self.cur_birth_gen.store(new_gen + 1, Ordering::Release);
             if snap_create.is_some() {
@@ -1500,7 +1768,7 @@ impl GranfsSb {
                 meta_ops.push(
                     CowOp::DeleteRange(
                         BTreeKey::new(del_ino, ondisk_btree::META_ITEM_INODE, 0),
-                        BTreeKey::new(del_ino, ondisk_btree::META_ITEM_XATTR_CHUNK, u64::MAX),
+                        BTreeKey::new(del_ino, ondisk_btree::META_ITEM_MAX_PER_INODE, u64::MAX),
                     ),
                     GFP_KERNEL,
                 )?;
@@ -1524,6 +1792,21 @@ impl GranfsSb {
                     cap,
                     &mut meta_ops,
                 )?;
+            }
+            if let Some(ref plan) = tx_plan_opt {
+                for &oino in plan.orphan_inos.iter() {
+                    meta_ops.push(
+                        CowOp::Upsert(
+                            BTreeKey::new(
+                                ondisk_btree::ORPHAN_OBJ_ID,
+                                ondisk_btree::META_ITEM_ORPHAN,
+                                oino,
+                            ),
+                            KVec::new(),
+                        ),
+                        GFP_KERNEL,
+                    )?;
+                }
             }
 
             let meta_res = apply_ops_cow(
@@ -1663,14 +1946,15 @@ impl GranfsSb {
             new_sb.wal_epoch = self.wal.epoch();
             new_sb.next_ino = next_ino;
             new_sb.next_snap_id = next_snap_id;
-            new_sb.live_inode_count = live_inodes;
-            new_sb.orphan_count = orphans;
+            new_sb.live_inode_count = tx_new_live_inodes;
+            new_sb.orphan_count = tx_new_orphans;
             new_sb.active_snap_count = self.active_snap_count.load(Ordering::Acquire);
             new_sb.last_snap_gen = self.last_snap_gen.load(Ordering::Acquire);
             new_sb.free_blocks_hint = self
                 .allocator
                 .free_blocks()
-                .saturating_add(self.allocator.ephemeral_blocks());
+                .saturating_add(self.allocator.ephemeral_blocks())
+                .saturating_add(self.allocator.tx_blocks());
             new_sb.meta_root_block = new_meta_root_blk;
             new_sb.meta_tree_height = new_meta_h;
             new_sb.alloc_root_block = new_alloc_root_blk;
@@ -1732,9 +2016,36 @@ impl GranfsSb {
                     shard.clear_dirty_and_deleted_after_commit();
                 }
                 self.dirty_inode_count.store(0, Ordering::Release);
+                if let (Some(tx_ptr), Some(ref plan)) = (tx_commit, tx_plan_opt.as_ref()) {
+                    // Infallible in-RAM finalize strictly after primary+mirror SB FUA succeeded.
+                    finalize_tx_commit_in_ram(
+                        self,
+                        tx_ptr,
+                        plan,
+                        new_gen + 1,
+                        wal_seq,
+                        commit_now,
+                        tx_new_live_inodes,
+                        tx_new_orphans,
+                    );
+                }
                 s
             }
             Err(e) => {
+                if !tx_pin_promoted.is_empty() || !tx_pin_inc_refd.is_empty() {
+                    self.allocator.rollback_tx_pinned_promote(
+                        tx_pin_promoted.as_slice(),
+                        tx_pin_inc_refd.as_slice(),
+                    );
+                }
+                for &(pb, pc) in tx_promoted_ranges.iter().rev() {
+                    let _ = self.allocator.rollback_tx_promote(pb, pc);
+                }
+                if let Some(tx_ptr) = tx_commit {
+                    // SAFETY: `tx_ptr` is still held by caller; restore `OPEN` so caller can retry/abort.
+                    unsafe { (*tx_ptr).state.store(TX_STATE_OPEN, Ordering::Release) };
+                    self.tx_table.refresh_stats();
+                }
                 if let Some(ar) = alloc_res_opt.take() {
                     let mut dirty_ids: KVec<u64> = KVec::new();
                     for &(ag, c_start, c_len, _) in ar.pool_chunks.iter() {
@@ -1791,7 +2102,7 @@ impl GranfsSb {
         );
         self.checkpoints.fetch_add(1, Ordering::Relaxed);
         self.evict_orphaned_clean_inodes();
-        Ok(())
+        Ok((new_gen, tx_plan_opt))
     }
 
     /// Online filesystem grow (`GRANFS_IOC_RESIZE_FS`): pre-allocates new AGs under `GFP_NOFS`,
@@ -2395,8 +2706,15 @@ unsafe fn apply_fs_flags_to_vfs(vfs_ino: *mut bindings::inode, fs_flags: u32) {
     if (fs_flags & (bindings::FS_SYNC_FL as u32)) != 0 {
         i_fl |= bindings::S_SYNC as c_uint;
     }
-    let mask = (bindings::S_IMMUTABLE | bindings::S_APPEND | bindings::S_NOATIME | bindings::S_SYNC)
-        as c_uint;
+    if (fs_flags & INODE_F_VERITY) != 0 {
+        i_fl |= bindings::S_VERITY as c_uint;
+    }
+    let mask = (bindings::S_IMMUTABLE
+        | bindings::S_APPEND
+        | bindings::S_NOATIME
+        | bindings::S_SYNC
+        | bindings::S_VERITY) as c_uint;
+    // SAFETY: `vfs_ino` is a valid inode owned or locked by the caller.
     unsafe { bindings::granfs_inode_set_flags(vfs_ino, i_fl, mask) };
 }
 
@@ -2590,13 +2908,10 @@ unsafe fn promote_inline_to_extent(
         }
         Stage::HasData(blk, inline_len) => {
             let is_ephem = gi.is_ephemeral_child();
-            let phys_block = if is_ephem {
-                gsb.allocator.alloc_ephemeral_with_reclaim(
-                    gi.ino,
-                    1,
-                    &gsb.wal,
-                    gsb.discard_bdev(),
-                )?
+            let is_tx = gi.is_tx_staged();
+            let is_non_wal = is_ephem || is_tx;
+            let phys_block = if is_non_wal {
+                gsb.alloc_volatile_with_reclaim(gi, gi.ino, 1)?
             } else {
                 gsb.allocator.alloc_contiguous_with_reclaim(
                     gi.ino,
@@ -2620,22 +2935,22 @@ unsafe fn promote_inline_to_extent(
                 )
             };
             if rc < 0 {
-                if is_ephem {
-                    let _ = gsb.allocator.free_ephemeral(phys_block, 1);
+                if is_non_wal {
+                    let _ = gsb.free_volatile(gi, phys_block, 1);
                 } else {
                     let _ = gsb.allocator.dec_ref(phys_block, 1);
                 }
                 return Err(Error::from_errno(rc));
             }
-            if !is_ephem {
+            if !is_non_wal {
                 gsb.wal.note_data_write();
             }
             let now = Timestamp::now();
             let cur_size = unsafe { bindings::granfs_i_size_read(inode) as u64 };
             let res: Result<Option<(u64, u32)>> = gi.write(|m| -> Result<Option<(u64, u32)>> {
                 if !m.is_inline {
-                    if is_ephem {
-                        let _ = gsb.allocator.free_ephemeral(phys_block, 1);
+                    if is_non_wal {
+                        let _ = gsb.free_volatile(gi, phys_block, 1);
                     } else {
                         let _ = gsb.allocator.dec_ref(phys_block, 1);
                     }
@@ -2649,7 +2964,7 @@ unsafe fn promote_inline_to_extent(
                         logical_len: BLOCK_SIZE_U64,
                         phys_block,
                         phys_blocks: 1,
-                        birth_gen: if is_ephem { 0 } else { gsb.current_birth_gen() },
+                        birth_gen: if is_non_wal { 0 } else { gsb.current_birth_gen() },
                     }),
                 )?;
                 if let Some(c) = blk_crc {
@@ -2659,7 +2974,7 @@ unsafe fn promote_inline_to_extent(
                     }
                     mark_crc_dirty_blk(m, 0);
                 }
-                if !is_ephem {
+                if !is_non_wal {
                     if let Err(e) = gsb.wal.append(WalOp::AddExtent {
                         ino: gi.ino,
                         logical_offset: 0,
@@ -2690,7 +3005,7 @@ unsafe fn promote_inline_to_extent(
                 unsafe {
                     (*inode).i_blocks = stat_blocks_from_meta(m);
                 }
-                if is_ephem {
+                if is_non_wal {
                     Ok(Some((0, 0)))
                 } else {
                     let seq = gsb.wal.current_seq();
@@ -2703,14 +3018,14 @@ unsafe fn promote_inline_to_extent(
             });
             match res {
                 Ok(Some((seq, dflags))) => {
-                    if !is_ephem {
+                    if !is_non_wal {
                         gsb.mark_dirty(gi, dflags, seq);
                     }
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    if is_ephem {
-                        let _ = gsb.allocator.free_ephemeral(phys_block, 1);
+                    if is_non_wal {
+                        let _ = gsb.free_volatile(gi, phys_block, 1);
                     } else {
                         let _ = gsb.allocator.dec_ref(phys_block, 1);
                     }
@@ -2804,6 +3119,7 @@ unsafe extern "C" fn granfs_iomap_begin(
             Delalloc(u64),
         }
         let is_ephem = gi.is_ephemeral_child();
+        let is_tx = gi.is_tx_staged();
         let checksum_on = !is_ephem && gsb.checksum_enabled.load(Ordering::Relaxed);
         let maybe_shared = !is_ephem && gi.has_shared_extents.load(Ordering::Acquire);
         let avail_now = gsb.available_data_blocks();
@@ -2818,7 +3134,7 @@ unsafe extern "C" fn granfs_iomap_begin(
                 };
                 // Allow in-place checksummed writes into exclusive extents when disk is full (e.g. generic/546)
                 // instead of failing buffered writes with ENOSPC while space for CoW is 0.
-                let need_cow = is_shared || (checksum_on && avail_now > 0);
+                let need_cow = is_tx || is_shared || (checksum_on && avail_now > 0);
                 BufMap::Mapped(
                     blk_start,
                     run_blks * BLOCK_SIZE_U64,
@@ -2874,9 +3190,10 @@ unsafe extern "C" fn granfs_iomap_begin(
     // SAFETY: `iomap` is embedded in `struct iomap_iter` during `iomap_dio_rw`.
     let req_raw = unsafe { bindings::granfs_iomap_iter_private(iomap) as *mut GranfsDioReq };
     let is_ephem = gi.is_ephemeral_child();
+    let is_tx = gi.is_tx_staged();
     let checksum_on = !is_ephem && gsb.checksum_enabled.load(Ordering::Relaxed);
     let maybe_shared = !is_ephem && gi.has_shared_extents.load(Ordering::Acquire);
-    if !checksum_on && req_raw.is_null() {
+    if !checksum_on && !is_tx && req_raw.is_null() {
         let fast_hit = gi.read(|m| {
             if let Some((_, ext)) = m.extents.find_covering(blk_start) {
                 let ext_end = ext.logical_offset + ext.logical_len;
@@ -2927,12 +3244,11 @@ unsafe extern "C" fn granfs_iomap_begin(
     let ag_hint = gi.ino ^ (blk_start >> 20);
 
     let alloc_fn = |blks: u64| -> Result<u64> {
-        if req.is_ephemeral {
-            gsb.allocator
-                .alloc_ephemeral_with_reclaim(ag_hint, blks, &gsb.wal, gsb.discard_bdev())
+        if req.is_ephemeral || req.is_tx {
+            gsb.alloc_volatile_with_reclaim(gi, ag_hint, blks)
         } else {
             gsb.allocator
-                .alloc_contiguous_with_reclaim(ag_hint, blks, &gsb.wal, gsb.discard_bdev())
+                .alloc_tx_with_reclaim(ag_hint, blks, &gsb.wal, gsb.discard_bdev())
         }
     };
     let phys_block = match alloc_fn(req_blks) {
@@ -2955,10 +3271,10 @@ unsafe extern "C" fn granfs_iomap_begin(
         })
         .is_err()
     {
-        if req.is_ephemeral {
-            let _ = gsb.allocator.free_ephemeral(phys_block, req_blks);
+        if req.is_ephemeral || req.is_tx {
+            let _ = gsb.free_volatile(gi, phys_block, req_blks);
         } else {
-            let _ = gsb.allocator.dec_ref(phys_block, req_blks);
+            let _ = gsb.allocator.free_tx_range(phys_block, req_blks);
         }
         return ENOMEM.to_errno();
     }
@@ -3001,7 +3317,7 @@ unsafe extern "C" fn granfs_iomap_end(
         let cur_sz = unsafe { bindings::granfs_i_size_read(inode) as u64 };
         let gsb = unsafe { get_gsb((*inode).i_sb) };
         let gi = unsafe { get_gi(inode) };
-        let is_ephem = gi.is_ephemeral_child();
+        let is_ephem = gi.is_ephemeral_child() || gi.is_tx_staged();
         let _q = if is_ephem { None } else { gsb.begin_mutation().ok() };
         if new_end > cur_sz {
             unsafe { bindings::granfs_i_size_write(inode, new_end as i64) };
@@ -3102,19 +3418,24 @@ fn append_block_crcs(
 
 fn alloc_contiguous_adaptive_mode(
     gsb: &GranfsSb,
+    gi: Option<&GranfsInode>,
     hint: u64,
     mut try_blks: u64,
-    is_ephem: bool,
+    is_volatile: bool,
 ) -> Result<(u64, u64)> {
     try_blks = try_blks.max(1);
     loop {
-        let res = if is_ephem {
-            gsb.allocator.alloc_ephemeral_with_reclaim(
-                hint,
-                try_blks,
-                &gsb.wal,
-                gsb.discard_bdev(),
-            )
+        let res = if is_volatile {
+            if let Some(g) = gi {
+                gsb.alloc_volatile_with_reclaim(g, hint, try_blks)
+            } else {
+                gsb.allocator.alloc_ephemeral_with_reclaim(
+                    hint,
+                    try_blks,
+                    &gsb.wal,
+                    gsb.discard_bdev(),
+                )
+            }
         } else {
             gsb.allocator.alloc_contiguous_with_reclaim(
                 hint,
@@ -3135,7 +3456,7 @@ fn alloc_contiguous_adaptive_mode(
 
 #[inline]
 fn alloc_contiguous_adaptive(gsb: &GranfsSb, hint: u64, try_blks: u64) -> Result<(u64, u64)> {
-    alloc_contiguous_adaptive_mode(gsb, hint, try_blks, false)
+    alloc_contiguous_adaptive_mode(gsb, None, hint, try_blks, false)
 }
 
 unsafe extern "C" fn granfs_ioend_work_fn(work: *mut bindings::work_struct) {
@@ -3147,20 +3468,22 @@ unsafe extern "C" fn granfs_ioend_work_fn(work: *mut bindings::work_struct) {
     let gsb = unsafe { get_gsb((*inode).i_sb) };
     let gi = unsafe { get_gi(inode) };
     let is_ephem = gi.is_ephemeral_child();
+    let is_tx = gi.is_tx_staged();
+    let is_non_wal = is_ephem || is_tx;
 
     if bio_err != 0 {
         if !wb.is_inplace {
-            if is_ephem {
-                let _ = gsb.allocator.free_ephemeral(wb.phys_block, wb.blks);
+            if is_non_wal {
+                let _ = gsb.free_volatile(gi, wb.phys_block, wb.blks);
             } else {
-                let _ = gsb.allocator.dec_ref(wb.phys_block, wb.blks);
+                let _ = gsb.allocator.free_tx_range(wb.phys_block, wb.blks);
             }
         }
         unsafe { bindings::granfs_iomap_finish_ioends(ioend, bio_err) };
         return;
     }
 
-    if !is_ephem {
+    if !is_non_wal {
         gsb.wal.note_data_write();
     }
     let logical_start = align_down_u64(unsafe { (*ioend).io_offset as u64 }, BLOCK_SIZE_U64);
@@ -3170,7 +3493,7 @@ unsafe extern "C" fn granfs_ioend_work_fn(work: *mut bindings::work_struct) {
     let io_end_pos =
         (unsafe { (*ioend).io_offset as u64 }).saturating_add(unsafe { (*ioend).io_size as u64 });
 
-    let q = if is_ephem {
+    let q = if is_non_wal {
         None
     } else {
         unsafe { bindings::granfs_rwsem_down_read(gsb.checkpoint_quiesce.get()) };
@@ -3180,7 +3503,8 @@ unsafe extern "C" fn granfs_ioend_work_fn(work: *mut bindings::work_struct) {
     let mut old_freed: KVec<(u64, u64, u64)> = KVec::new();
     let mut crc_dirty = false;
     let mut extent_wal_logged = false;
-    let birth_gen = if is_ephem { 0 } else { gsb.current_birth_gen() };
+    let mut promoted = false;
+    let birth_gen = if is_non_wal { 0 } else { gsb.current_birth_gen() };
     let commit_res: Result = if gsb.is_shutdown() {
         gsb.sub_pending_new(gi, wb.blks);
         Err(EIO)
@@ -3202,6 +3526,10 @@ unsafe extern "C" fn granfs_ioend_work_fn(work: *mut bindings::work_struct) {
         })()
     } else {
         (|| -> Result {
+            if !is_non_wal {
+                gsb.allocator.promote_tx_range(wb.phys_block, wb.blks)?;
+                promoted = true;
+            }
             let mut newly_mapped_blks = 0u64;
             let (wal_seq, dflags) = gi.write(|m| -> Result<(u64, u32)> {
                 // Count already-mapped blocks in `[logical_start, logical_end)` so `pending_new_blks`
@@ -3238,7 +3566,7 @@ unsafe extern "C" fn granfs_ioend_work_fn(work: *mut bindings::work_struct) {
                     Some(&mut old_freed),
                 )?;
                 unsafe { (*inode).i_blocks = stat_blocks_from_meta(m) };
-                if is_ephem {
+                if is_non_wal {
                     return Ok((0, 0));
                 }
                 let cur_size = m.size.max(io_end_pos);
@@ -3268,9 +3596,9 @@ unsafe extern "C" fn granfs_ioend_work_fn(work: *mut bindings::work_struct) {
                 }
                 Ok((wal_seq, dflags))
             })?;
-            if is_ephem {
+            if is_non_wal {
                 gsb.sub_pending_new(gi, newly_mapped_blks);
-                gsb.free_ephemeral_ranges(old_freed.as_slice())?;
+                gsb.free_volatile_ranges(gi, old_freed.as_slice())?;
             } else {
                 gsb.mark_dirty(gi, dflags, wal_seq);
                 gsb.sub_pending_new(gi, newly_mapped_blks);
@@ -3280,26 +3608,31 @@ unsafe extern "C" fn granfs_ioend_work_fn(work: *mut bindings::work_struct) {
         })()
     };
 
-    drop(q);
-
     let finish_err = match commit_res {
-        Ok(()) => {
-            if !is_ephem && gsb.wal.should_checkpoint() && !gsb.unmounting.load(Ordering::Relaxed) {
-                unsafe { bindings::granfs_schedule_delayed_work(gsb.ckpt_work.get(), 0) };
-            }
-            0
-        }
+        Ok(()) => 0,
         Err(e) => {
             if !wb.is_inplace && !extent_wal_logged {
-                if is_ephem {
-                    let _ = gsb.allocator.free_ephemeral(wb.phys_block, wb.blks);
-                } else {
+                if is_non_wal {
+                    let _ = gsb.free_volatile(gi, wb.phys_block, wb.blks);
+                } else if promoted {
                     let _ = gsb.allocator.dec_ref(wb.phys_block, wb.blks);
+                } else {
+                    let _ = gsb.allocator.free_tx_range(wb.phys_block, wb.blks);
                 }
             }
             e.to_errno()
         }
     };
+
+    drop(q);
+
+    if finish_err == 0
+        && !is_non_wal
+        && gsb.wal.should_checkpoint()
+        && !gsb.unmounting.load(Ordering::Relaxed)
+    {
+        unsafe { bindings::granfs_schedule_delayed_work(gsb.ckpt_work.get(), 0) };
+    }
     unsafe { bindings::granfs_iomap_finish_ioends(ioend, finish_err) };
 }
 
@@ -3339,15 +3672,18 @@ unsafe extern "C" fn granfs_writeback_submit(
 
     let inode = gwpc.wpc.inode;
     let gsb = unsafe { get_gsb((*inode).i_sb) };
-    let is_ephem = unsafe { get_gi(inode) }.is_ephemeral_child();
+    let gi = unsafe { get_gi(inode) };
+    let is_ephem = gi.is_ephemeral_child();
+    let is_tx = gi.is_tx_staged();
+    let is_non_wal = is_ephem || is_tx;
 
     if error != 0 || gsb.is_shutdown() {
         let final_err = if error != 0 { error } else { EIO.to_errno() };
         if blks > 0 && !is_inplace {
-            if is_ephem {
-                let _ = gsb.allocator.free_ephemeral(phys_block, blks);
+            if is_non_wal {
+                let _ = gsb.free_volatile(gi, phys_block, blks);
             } else {
-                let _ = gsb.allocator.dec_ref(phys_block, blks);
+                let _ = gsb.allocator.free_tx_range(phys_block, blks);
             }
         }
         unsafe { bindings::granfs_iomap_finish_ioends(ioend, final_err) };
@@ -3359,7 +3695,11 @@ unsafe extern "C" fn granfs_writeback_submit(
         let nblks = blks as usize;
         if crcs.resize(nblks, 0, GFP_KERNEL).is_err() {
             if !is_inplace {
-                let _ = gsb.allocator.dec_ref(phys_block, blks);
+                if is_tx {
+                    let _ = gsb.free_volatile(gi, phys_block, blks);
+                } else {
+                    let _ = gsb.allocator.free_tx_range(phys_block, blks);
+                }
             }
             unsafe { bindings::granfs_iomap_finish_ioends(ioend, ENOMEM.to_errno()) };
             return ENOMEM.to_errno();
@@ -3390,10 +3730,10 @@ unsafe extern "C" fn granfs_writeback_submit(
         Ok(b) => b,
         Err(_) => {
             if !is_inplace {
-                if is_ephem {
-                    let _ = gsb.allocator.free_ephemeral(phys_block, blks);
+                if is_non_wal {
+                    let _ = gsb.free_volatile(gi, phys_block, blks);
                 } else {
-                    let _ = gsb.allocator.dec_ref(phys_block, blks);
+                    let _ = gsb.allocator.free_tx_range(phys_block, blks);
                 }
             }
             unsafe { bindings::granfs_iomap_finish_ioends(ioend, ENOMEM.to_errno()) };
@@ -3411,13 +3751,13 @@ unsafe extern "C" fn granfs_writeback_submit(
     0
 }
 
-fn rollback_dio_req(gsb: &GranfsSb, req: &GranfsDioReq) {
+fn rollback_dio_req(gsb: &GranfsSb, gi: &GranfsInode, req: &GranfsDioReq) {
     for i in 0..req.ext_len() {
         if let Some(p) = req.ext_at(i) {
-            if req.is_ephemeral {
-                let _ = gsb.allocator.free_ephemeral(p.phys_block, p.phys_blocks);
+            if req.is_ephemeral || req.is_tx {
+                let _ = gsb.free_volatile(gi, p.phys_block, p.phys_blocks);
             } else {
-                let _ = gsb.allocator.dec_ref(p.phys_block, p.phys_blocks);
+                let _ = gsb.allocator.free_tx_range(p.phys_block, p.phys_blocks);
             }
         }
     }
@@ -3510,7 +3850,7 @@ unsafe extern "C" fn granfs_dio_end_io(
     };
 
     if error != 0 || size <= 0 || req.crc_failed || req.ext_len() == 0 {
-        rollback_dio_req(gsb, &req);
+        rollback_dio_req(gsb, gi, &req);
         if error != 0 {
             return error;
         }
@@ -3526,7 +3866,8 @@ unsafe extern "C" fn granfs_dio_end_io(
     let aligned_commit_end = align_up_u64(commit_end, BLOCK_SIZE_U64);
     let now = Timestamp::now();
     let is_ephem = req.is_ephemeral;
-    if !is_ephem {
+    let is_tx = req.is_tx;
+    if !is_ephem && !is_tx {
         gsb.wal.note_data_write();
     }
 
@@ -3535,7 +3876,7 @@ unsafe extern "C" fn granfs_dio_end_io(
     }
 
     // SAFETY: `i_rwsem` is NOT held during async/deferred `iomap_dio_complete` (H6 order preserved).
-    let q = if is_ephem {
+    let q = if is_ephem || is_tx {
         None
     } else {
         unsafe { bindings::granfs_rwsem_down_read(gsb.checkpoint_quiesce.get()) };
@@ -3543,79 +3884,96 @@ unsafe extern "C" fn granfs_dio_end_io(
     };
     if gsb.is_shutdown() {
         drop(q);
-        rollback_dio_req(gsb, &req);
+        rollback_dio_req(gsb, gi, &req);
         return EIO.to_errno();
     }
 
     let mut old_freed: KVec<(u64, u64, u64)> = KVec::new();
+    let mut kept_exts: [PendingDioExtent; 2] = [PendingDioExtent {
+        logical_offset: 0,
+        logical_len: 0,
+        phys_block: 0,
+        phys_blocks: 0,
+    }; 2];
+    let mut kept_len = 0usize;
+    let mut kept_overflow: KVec<PendingDioExtent> = KVec::new();
     let mut unused_tail: [(u64, u64); 4] = [(0, 0); 4];
     let mut unused_tail_len = 0usize;
     let mut unused_overflow: KVec<(u64, u64)> = KVec::new();
-    let mut applied_ext_cnt = 0usize;
-    let birth_gen = if is_ephem { 0 } else { gsb.current_birth_gen() };
+    let mut split_done_cnt = 0usize;
+    let mut promoted_kept_cnt = 0usize;
+    let mut applied_kept_cnt = 0usize;
+    let birth_gen = if is_ephem || is_tx {
+        0
+    } else {
+        gsb.current_birth_gen()
+    };
 
     let commit_res: Result<u64> = (|| -> Result<u64> {
-        let (seq, dflags) = gi.write(|m| -> Result<(u64, u32)> {
-            let mut kept_exts: [PendingDioExtent; 2] = [PendingDioExtent {
-                logical_offset: 0,
-                logical_len: 0,
-                phys_block: 0,
-                phys_blocks: 0,
-            }; 2];
-            let mut kept_len = 0usize;
-            let mut kept_overflow: KVec<PendingDioExtent> = KVec::new();
+        for i in 0..req.ext_len() {
+            let Some(p) = req.ext_at(i) else {
+                split_done_cnt = i + 1;
+                continue;
+            };
+            let p_end = p.logical_offset.saturating_add(p.logical_len);
+            let keep_end = p_end.min(aligned_commit_end);
+            if keep_end <= p.logical_offset {
+                if unused_tail_len < unused_tail.len() {
+                    unused_tail[unused_tail_len] = (p.phys_block, p.phys_blocks);
+                    unused_tail_len += 1;
+                } else {
+                    let _ = unused_overflow.push((p.phys_block, p.phys_blocks), GFP_KERNEL);
+                }
+                split_done_cnt = i + 1;
+                continue;
+            }
+            let keep_blks = (keep_end - p.logical_offset) / BLOCK_SIZE_U64;
+            let kept = PendingDioExtent {
+                logical_offset: p.logical_offset,
+                logical_len: keep_blks * BLOCK_SIZE_U64,
+                phys_block: p.phys_block,
+                phys_blocks: keep_blks,
+            };
+            if kept_len < kept_exts.len() {
+                kept_exts[kept_len] = kept;
+                kept_len += 1;
+            } else {
+                kept_overflow.push(kept, GFP_KERNEL)?;
+            }
+            if keep_blks < p.phys_blocks {
+                let rem = (p.phys_block + keep_blks, p.phys_blocks - keep_blks);
+                if unused_tail_len < unused_tail.len() {
+                    unused_tail[unused_tail_len] = rem;
+                    unused_tail_len += 1;
+                } else {
+                    let _ = unused_overflow.push(rem, GFP_KERNEL);
+                }
+            }
+            split_done_cnt = i + 1;
+        }
 
-            for i in 0..req.ext_len() {
-                let Some(p) = req.ext_at(i) else {
-                    continue;
-                };
-                let p_end = p.logical_offset + p.logical_len;
-                let keep_end = p_end.min(aligned_commit_end);
-                if keep_end <= p.logical_offset {
-                    if unused_tail_len < unused_tail.len() {
-                        unused_tail[unused_tail_len] = (p.phys_block, p.phys_blocks);
-                        unused_tail_len += 1;
-                    } else {
-                        let _ = unused_overflow.push((p.phys_block, p.phys_blocks), GFP_KERNEL);
-                    }
-                    applied_ext_cnt = i + 1;
-                    continue;
-                }
-                let keep_blks = (keep_end - p.logical_offset) / BLOCK_SIZE_U64;
-                if keep_blks < p.phys_blocks {
-                    let rem = (p.phys_block + keep_blks, p.phys_blocks - keep_blks);
-                    if unused_tail_len < unused_tail.len() {
-                        unused_tail[unused_tail_len] = rem;
-                        unused_tail_len += 1;
-                    } else {
-                        let _ = unused_overflow.push(rem, GFP_KERNEL);
-                    }
-                }
+        if !is_ephem && !is_tx {
+            for p in Iterator::chain(kept_exts[..kept_len].iter(), kept_overflow.iter()) {
+                gsb.allocator.promote_tx_range(p.phys_block, p.phys_blocks)?;
+                promoted_kept_cnt += 1;
+            }
+        }
+
+        let (seq, dflags) = gi.write(|m| -> Result<(u64, u32)> {
+            for p in Iterator::chain(kept_exts[..kept_len].iter(), kept_overflow.iter()) {
                 m.extents.splice_range_collect(
                     p.logical_offset,
-                    p.logical_offset + keep_blks * BLOCK_SIZE_U64,
+                    p.logical_offset + p.logical_len,
                     Some(Extent {
                         logical_offset: p.logical_offset,
-                        logical_len: keep_blks * BLOCK_SIZE_U64,
+                        logical_len: p.logical_len,
                         phys_block: p.phys_block,
-                        phys_blocks: keep_blks,
+                        phys_blocks: p.phys_blocks,
                         birth_gen,
                     }),
                     Some(&mut old_freed),
                 )?;
-                applied_ext_cnt = i + 1;
-                let kept = PendingDioExtent {
-                    logical_offset: p.logical_offset,
-                    logical_len: keep_blks * BLOCK_SIZE_U64,
-                    phys_block: p.phys_block,
-                    phys_blocks: keep_blks,
-                };
-                if kept_len < kept_exts.len() {
-                    kept_exts[kept_len] = kept;
-                    kept_len += 1;
-                } else {
-                    kept_overflow.push(kept, GFP_KERNEL)?;
-                }
+                applied_kept_cnt += 1;
             }
 
             let mut crc_vals = [0u32; 16];
@@ -3659,7 +4017,7 @@ unsafe extern "C" fn granfs_dio_end_io(
                 (*inode).i_blocks = stat_blocks_from_meta(m);
             }
 
-            if is_ephem {
+            if is_ephem || is_tx {
                 return Ok((0, 0));
             }
 
@@ -3719,7 +4077,7 @@ unsafe extern "C" fn granfs_dio_end_io(
                 DIRTY_EXTENTS | DIRTY_ATTR | if has_crc_writes { DIRTY_CRCS } else { 0 };
             Ok((seq, dflags))
         })?;
-        if !is_ephem {
+        if !is_ephem && !is_tx {
             gsb.mark_dirty(gi, dflags, seq);
         }
         Ok(seq)
@@ -3729,28 +4087,42 @@ unsafe extern "C" fn granfs_dio_end_io(
         unused_tail[..unused_tail_len].iter(),
         unused_overflow.iter(),
     ) {
-        if is_ephem {
-            let _ = gsb.allocator.free_ephemeral(phys, blks);
+        if is_ephem || is_tx {
+            let _ = gsb.free_volatile(gi, phys, blks);
         } else {
-            let _ = gsb.allocator.dec_ref(phys, blks);
+            let _ = gsb.allocator.free_tx_range(phys, blks);
         }
     }
 
     let final_res = match commit_res {
         Ok(wal_seq) => {
-            if is_ephem {
-                gsb.free_ephemeral_ranges(old_freed.as_slice())
+            if is_ephem || is_tx {
+                gsb.free_volatile_ranges(gi, old_freed.as_slice())
             } else {
                 gsb.free_physical_ranges(old_freed.as_slice(), wal_seq)
             }
         }
         Err(e) => {
-            for i in applied_ext_cnt..req.ext_len() {
+            for (idx, p) in Iterator::chain(kept_exts[..kept_len].iter(), kept_overflow.iter())
+                .enumerate()
+            {
+                if idx < applied_kept_cnt {
+                    continue;
+                }
+                if is_ephem || is_tx {
+                    let _ = gsb.free_volatile(gi, p.phys_block, p.phys_blocks);
+                } else if idx < promoted_kept_cnt {
+                    let _ = gsb.allocator.dec_ref(p.phys_block, p.phys_blocks);
+                } else {
+                    let _ = gsb.allocator.free_tx_range(p.phys_block, p.phys_blocks);
+                }
+            }
+            for i in split_done_cnt..req.ext_len() {
                 if let Some(p) = req.ext_at(i) {
-                    if is_ephem {
-                        let _ = gsb.allocator.free_ephemeral(p.phys_block, p.phys_blocks);
+                    if is_ephem || is_tx {
+                        let _ = gsb.free_volatile(gi, p.phys_block, p.phys_blocks);
                     } else {
-                        let _ = gsb.allocator.dec_ref(p.phys_block, p.phys_blocks);
+                        let _ = gsb.allocator.free_tx_range(p.phys_block, p.phys_blocks);
                     }
                 }
             }
@@ -3762,7 +4134,7 @@ unsafe extern "C" fn granfs_dio_end_io(
 
     match final_res {
         Ok(()) => {
-            if !is_ephem {
+            if !is_ephem && !is_tx {
                 gsb.maybe_checkpoint_backpressure();
             }
             0
@@ -3779,6 +4151,1208 @@ static GRANFS_DIO_OPS: SyncDioOps = SyncDioOps(bindings::iomap_dio_ops {
     submit_io: Some(granfs_dio_submit_io),
     bio_set: ptr::null_mut(),
 });
+
+#[inline(never)]
+fn alloc_zeroed_4k() -> Result<KBox<[u8; BLOCK_SIZE_USIZE]>> {
+    let _nofs = NofsGuard::new();
+    let mut b = KBox::<[u8; BLOCK_SIZE_USIZE]>::new_uninit(GFP_KERNEL)?;
+    // SAFETY: `b` points to newly allocated `BLOCK_SIZE_USIZE` bytes; zero-init in place.
+    unsafe {
+        ptr::write_bytes(b.as_mut_ptr(), 0, 1);
+        Ok(b.assume_init())
+    }
+}
+
+/// Read a single 4 KiB logical hash block from `verity_extents` (used during tree construction).
+#[inline(never)]
+fn verity_read_logical_hash_block(
+    gsb: &GranfsSb,
+    verity_extents: &ExtentList,
+    log_blk: u64,
+    out: &mut [u8; BLOCK_SIZE_USIZE],
+) -> Result {
+    let log_off = log_blk.checked_mul(VERITY_BLOCK_SIZE_U64).ok_or(EIO)?;
+    let (_, ext) = verity_extents.find_covering(log_off).ok_or(EIO)?;
+    let rel = (log_off - ext.logical_offset) / VERITY_BLOCK_SIZE_U64;
+    let phys_blk = ext.phys_block.checked_add(rel).ok_or(EIO)?;
+    let byte_off = phys_blk.checked_mul(VERITY_BLOCK_SIZE_U64).ok_or(EIO)?;
+    // SAFETY: `gsb.bdev` is valid for this mount and `out` is a writable 4 KiB heap buffer.
+    let rc = unsafe {
+        bindings::granfs_bdev_read(gsb.bdev, byte_off, out.as_mut_ptr().cast(), BLOCK_SIZE_USIZE)
+    };
+    if rc < 0 {
+        return Err(Error::from_errno(rc));
+    }
+    Ok(())
+}
+
+/// Write a contiguous slice of 4 KiB Merkle hash blocks starting at logical block `start_log_blk`.
+#[inline(never)]
+fn verity_write_hash_batch(
+    gsb: &GranfsSb,
+    verity_extents: &ExtentList,
+    start_log_blk: u64,
+    buf: &[u8],
+) -> Result {
+    let total_blks = (buf.len() / BLOCK_SIZE_USIZE) as u64;
+    let mut done_blks = 0u64;
+    while done_blks < total_blks {
+        let cur_log = start_log_blk.checked_add(done_blks).ok_or(EIO)?;
+        let log_off = cur_log.checked_mul(VERITY_BLOCK_SIZE_U64).ok_or(EIO)?;
+        let (_, ext) = verity_extents.find_covering(log_off).ok_or(EIO)?;
+        let rel = (log_off - ext.logical_offset) / VERITY_BLOCK_SIZE_U64;
+        let avail = ext.phys_blocks.saturating_sub(rel);
+        let take = (total_blks - done_blks).min(avail);
+        if take == 0 {
+            return Err(EIO);
+        }
+        let phys_blk = ext.phys_block.checked_add(rel).ok_or(EIO)?;
+        let byte_off = phys_blk.checked_mul(VERITY_BLOCK_SIZE_U64).ok_or(EIO)?;
+        let src_start = (done_blks as usize) * BLOCK_SIZE_USIZE;
+        let src_len = (take as usize) * BLOCK_SIZE_USIZE;
+        // SAFETY: `gsb.bdev` is valid and `buf[src_start..src_start+src_len]` is readable.
+        let rc = unsafe {
+            bindings::granfs_bdev_write(
+                gsb.bdev,
+                byte_off,
+                buf.as_ptr().add(src_start).cast(),
+                src_len,
+                false,
+            )
+        };
+        if rc < 0 {
+            return Err(Error::from_errno(rc));
+        }
+        done_blks += take;
+    }
+    Ok(())
+}
+
+/// Allocate `total_blks` isolated blocks in `tx_runs` for an in-progress Merkle tree build.
+#[inline(never)]
+fn verity_alloc_hash_extents(gsb: &GranfsSb, hint: u64, total_blks: u64) -> Result<ExtentList> {
+    let mut list = ExtentList::new();
+    let mut rem = total_blks;
+    let mut cur_log_off = 0u64;
+    while rem > 0 {
+        let mut try_blks = rem.min(1024);
+        let mut got: Option<(u64, u64)> = None;
+        while try_blks > 0 {
+            match gsb
+                .allocator
+                .alloc_tx_with_reclaim(hint, try_blks, &gsb.wal, gsb.discard_bdev())
+            {
+                Ok(phys) => {
+                    got = Some((phys, try_blks));
+                    break;
+                }
+                Err(e) if e == ENOSPC && try_blks > 1 => {
+                    try_blks /= 2;
+                }
+                Err(e) => {
+                    for ext in list.iter() {
+                        let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let Some((phys_block, phys_blocks)) = got else {
+            for ext in list.iter() {
+                let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+            }
+            return Err(ENOSPC);
+        };
+        let logical_len = match phys_blocks.checked_mul(VERITY_BLOCK_SIZE_U64) {
+            Some(v) => v,
+            None => {
+                let _ = gsb.allocator.free_tx_range(phys_block, phys_blocks);
+                for ext in list.iter() {
+                    let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+                }
+                return Err(EIO);
+            }
+        };
+        if let Err(e) = list.insert_merged(Extent {
+            logical_offset: cur_log_off,
+            logical_len,
+            phys_block,
+            phys_blocks,
+            birth_gen: 0,
+        }) {
+            let _ = gsb.allocator.free_tx_range(phys_block, phys_blocks);
+            for ext in list.iter() {
+                let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+            }
+            return Err(e);
+        }
+        cur_log_off = match cur_log_off.checked_add(logical_len) {
+            Some(v) => v,
+            None => {
+                for ext in list.iter() {
+                    let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+                }
+                return Err(EIO);
+            }
+        };
+        rem -= phys_blocks;
+    }
+    Ok(list)
+}
+
+/// Build the BLAKE3-256 4 KiB Merkle tree for `gi` (hash blocks staged in `tx_runs`).
+/// Caller holds `inode_lock` and `deny_write_access`, after `filemap_write_and_wait` + `inode_dio_wait`.
+#[inline(never)]
+fn build_verity_merkle_tree(
+    gsb: &GranfsSb,
+    gi: &GranfsInode,
+    data_size: u64,
+) -> Result<(MetaVerityRootItem, ExtentList)> {
+    let _nofs = NofsGuard::new();
+    let geom = MerkleGeometry::compute(data_size).ok_or(EFBIG)?;
+    if data_size == 0 {
+        return Ok((
+            MetaVerityRootItem::new(0, 0, 0, [0u8; 32]),
+            ExtentList::new(),
+        ));
+    }
+    if geom.levels == 0 {
+        let mut blk4k = alloc_zeroed_4k()?;
+        let ext_phys = gi.read(|m| -> Option<u64> {
+            if m.is_inline {
+                let n = m.inline_data.len().min(BLOCK_SIZE_USIZE);
+                blk4k[..n].copy_from_slice(&m.inline_data.as_slice()[..n]);
+                None
+            } else {
+                m.extents.find_covering(0).map(|(_, e)| e.phys_block)
+            }
+        });
+        if let Some(pblk) = ext_phys {
+            let byte_off = pblk.checked_mul(VERITY_BLOCK_SIZE_U64).ok_or(EIO)?;
+            // SAFETY: `gsb.bdev` is valid and `blk4k` is a writable 4 KiB heap buffer.
+            let rc = unsafe {
+                bindings::granfs_bdev_read(
+                    gsb.bdev,
+                    byte_off,
+                    blk4k.as_mut_ptr().cast(),
+                    BLOCK_SIZE_USIZE,
+                )
+            };
+            if rc < 0 {
+                return Err(Error::from_errno(rc));
+            }
+        }
+        let merkle_root_hash = blake3_keyed_le4k(&VERITY_KEY_LEAF, blk4k.as_slice());
+        return Ok((
+            MetaVerityRootItem::new(data_size, 0, 0, merkle_root_hash),
+            ExtentList::new(),
+        ));
+    }
+
+    let verity_extents = verity_alloc_hash_extents(gsb, gi.ino, geom.total_hash_blocks)?;
+    let build_res = (|| -> Result<MetaVerityRootItem> {
+        const IO_BATCH_BLKS: usize = 64;
+        let mut data_buf = VmallocBuf::new_zeroed(IO_BATCH_BLKS * BLOCK_SIZE_USIZE)?;
+        let mut out_buf = VmallocBuf::new_zeroed(IO_BATCH_BLKS * BLOCK_SIZE_USIZE)?;
+        let mut cur_node = alloc_zeroed_4k()?;
+        let mut last_top_blk = alloc_zeroed_4k()?;
+        let zero_leaf = zero_data_leaf_hash();
+
+        let num_data_blocks = data_size.div_ceil(VERITY_BLOCK_SIZE_U64);
+        let mut out_log_blk = geom.level_offsets[0];
+        let mut out_buffered = 0usize;
+        let mut slot = 0usize;
+
+        let mut bi = 0u64;
+        while bi < num_data_blocks {
+            let pos = bi.checked_mul(VERITY_BLOCK_SIZE_U64).ok_or(EIO)?;
+            let run_info = gi.read(|m| -> Option<(u64, u64)> {
+                if let Some((_, ext)) = m.extents.find_covering(pos) {
+                    let rel = (pos - ext.logical_offset) / VERITY_BLOCK_SIZE_U64;
+                    let avail = ext.phys_blocks.saturating_sub(rel);
+                    let take = avail
+                        .min(IO_BATCH_BLKS as u64)
+                        .min(num_data_blocks - bi);
+                    Some((ext.phys_block + rel, take.max(1)))
+                } else {
+                    None
+                }
+            });
+            let (is_hole, step_blks) = match run_info {
+                Some((phys_start, take)) => {
+                    let byte_off = phys_start.checked_mul(VERITY_BLOCK_SIZE_U64).ok_or(EIO)?;
+                    let bytes = (take as usize) * BLOCK_SIZE_USIZE;
+                    // SAFETY: `gsb.bdev` is valid and `data_buf` holds `IO_BATCH_BLKS * 4096` bytes.
+                    let rc = unsafe {
+                        bindings::granfs_bdev_read(
+                            gsb.bdev,
+                            byte_off,
+                            data_buf.as_mut_ptr().cast(),
+                            bytes,
+                        )
+                    };
+                    if rc < 0 {
+                        return Err(Error::from_errno(rc));
+                    }
+                    (false, take)
+                }
+                None => (true, 1u64),
+            };
+            for j in 0..step_blks as usize {
+                let h = if is_hole {
+                    zero_leaf
+                } else {
+                    let s = j * BLOCK_SIZE_USIZE;
+                    blake3_keyed_le4k(
+                        &VERITY_KEY_LEAF,
+                        &data_buf.as_slice()[s..s + BLOCK_SIZE_USIZE],
+                    )
+                };
+                let d_off = slot * VERITY_HASH_SIZE;
+                cur_node[d_off..d_off + VERITY_HASH_SIZE].copy_from_slice(&h);
+                slot += 1;
+                if slot == VERITY_FANOUT as usize {
+                    let dst_off = out_buffered * BLOCK_SIZE_USIZE;
+                    out_buf.as_mut_slice()[dst_off..dst_off + BLOCK_SIZE_USIZE]
+                        .copy_from_slice(cur_node.as_slice());
+                    if geom.levels == 1 {
+                        last_top_blk.copy_from_slice(cur_node.as_slice());
+                    }
+                    cur_node.fill(0);
+                    slot = 0;
+                    out_buffered += 1;
+                    if out_buffered == IO_BATCH_BLKS {
+                        verity_write_hash_batch(
+                            gsb,
+                            &verity_extents,
+                            out_log_blk,
+                            &out_buf.as_slice()[..out_buffered * BLOCK_SIZE_USIZE],
+                        )?;
+                        out_log_blk += out_buffered as u64;
+                        out_buffered = 0;
+                    }
+                }
+            }
+            bi += step_blks;
+        }
+        if slot > 0 {
+            let dst_off = out_buffered * BLOCK_SIZE_USIZE;
+            out_buf.as_mut_slice()[dst_off..dst_off + BLOCK_SIZE_USIZE]
+                .copy_from_slice(cur_node.as_slice());
+            if geom.levels == 1 {
+                last_top_blk.copy_from_slice(cur_node.as_slice());
+            }
+            cur_node.fill(0);
+            out_buffered += 1;
+        }
+        if out_buffered > 0 {
+            verity_write_hash_batch(
+                gsb,
+                &verity_extents,
+                out_log_blk,
+                &out_buf.as_slice()[..out_buffered * BLOCK_SIZE_USIZE],
+            )?;
+        }
+
+        let mut prev_blk = alloc_zeroed_4k()?;
+        for lvl in 1..geom.levels as usize {
+            let prev_off = geom.level_offsets[lvl - 1];
+            let prev_cnt = geom.level_counts[lvl - 1];
+            out_log_blk = geom.level_offsets[lvl];
+            out_buffered = 0;
+            slot = 0;
+            for pi in 0..prev_cnt {
+                verity_read_logical_hash_block(gsb, &verity_extents, prev_off + pi, &mut prev_blk)?;
+                let h = blake3_keyed_le4k(&VERITY_KEY_NODE, prev_blk.as_slice());
+                let d_off = slot * VERITY_HASH_SIZE;
+                cur_node[d_off..d_off + VERITY_HASH_SIZE].copy_from_slice(&h);
+                slot += 1;
+                if slot == VERITY_FANOUT as usize {
+                    let dst_off = out_buffered * BLOCK_SIZE_USIZE;
+                    out_buf.as_mut_slice()[dst_off..dst_off + BLOCK_SIZE_USIZE]
+                        .copy_from_slice(cur_node.as_slice());
+                    if lvl + 1 == geom.levels as usize {
+                        last_top_blk.copy_from_slice(cur_node.as_slice());
+                    }
+                    cur_node.fill(0);
+                    slot = 0;
+                    out_buffered += 1;
+                    if out_buffered == IO_BATCH_BLKS {
+                        verity_write_hash_batch(
+                            gsb,
+                            &verity_extents,
+                            out_log_blk,
+                            &out_buf.as_slice()[..out_buffered * BLOCK_SIZE_USIZE],
+                        )?;
+                        out_log_blk += out_buffered as u64;
+                        out_buffered = 0;
+                    }
+                }
+            }
+            if slot > 0 {
+                let dst_off = out_buffered * BLOCK_SIZE_USIZE;
+                out_buf.as_mut_slice()[dst_off..dst_off + BLOCK_SIZE_USIZE]
+                    .copy_from_slice(cur_node.as_slice());
+                if lvl + 1 == geom.levels as usize {
+                    last_top_blk.copy_from_slice(cur_node.as_slice());
+                }
+                cur_node.fill(0);
+                out_buffered += 1;
+            }
+            if out_buffered > 0 {
+                verity_write_hash_batch(
+                    gsb,
+                    &verity_extents,
+                    out_log_blk,
+                    &out_buf.as_slice()[..out_buffered * BLOCK_SIZE_USIZE],
+                )?;
+            }
+        }
+
+        // M6 barrier: flush all Merkle hash blocks to disk before any metadata references them.
+        gsb.wal.note_data_write();
+        // SAFETY: `gsb.bdev` is valid for this mount.
+        let frc = unsafe { bindings::granfs_bdev_flush(gsb.bdev) };
+        if frc < 0 {
+            return Err(Error::from_errno(frc));
+        }
+
+        let merkle_root_hash = blake3_keyed_le4k(&VERITY_KEY_NODE, last_top_blk.as_slice());
+        Ok(MetaVerityRootItem::new(
+            data_size,
+            geom.levels,
+            geom.total_hash_blocks,
+            merkle_root_hash,
+        ))
+    })();
+
+    match build_res {
+        Ok(vr) => Ok((vr, verity_extents)),
+        Err(e) => {
+            for ext in verity_extents.iter() {
+                let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Verify an inline (`levels == 0`, `<= 4096 B`) verity file without acquiring `gi.read()`.
+#[inline(never)]
+fn verify_verity_inline_block(
+    ino: u64,
+    vr_opt: Option<MetaVerityRootItem>,
+    blk4k: &[u8; BLOCK_SIZE_USIZE],
+) -> Result {
+    let vr = vr_opt.ok_or(EIO)?;
+    if vr.data_size == 0 {
+        return if vr.merkle_root_hash == [0u8; 32] {
+            Ok(())
+        } else {
+            pr_err!("granfs: VERITY TAMPER detected (empty) ino={}\n", ino);
+            Err(EIO)
+        };
+    }
+    if vr.levels != 0 {
+        return Err(EIO);
+    }
+    let leaf_hash = blake3_keyed_le4k(&VERITY_KEY_LEAF, blk4k);
+    if leaf_hash != vr.merkle_root_hash {
+        pr_err!("granfs: VERITY TAMPER detected (inline) ino={}\n", ino);
+        return Err(EIO);
+    }
+    Ok(())
+}
+
+/// Verify a single 4 KiB data block (`None` = sparse hole) against `gi`'s BLAKE3 Merkle tree.
+#[inline(never)]
+fn verify_verity_data_block(
+    gsb: &GranfsSb,
+    gi: &GranfsInode,
+    blk_idx: u64,
+    data_4k: Option<&[u8; BLOCK_SIZE_USIZE]>,
+) -> Result {
+    let vr = gi.read(|m| m.verity_root).ok_or(EIO)?;
+    if vr.data_size == 0 || blk_idx >= vr.data_size.div_ceil(VERITY_BLOCK_SIZE_U64) {
+        return Ok(());
+    }
+    let leaf_hash = match data_4k {
+        Some(b) => blake3_keyed_le4k(&VERITY_KEY_LEAF, b),
+        None => zero_data_leaf_hash(),
+    };
+    if vr.levels == 0 {
+        return if blk_idx == 0 && leaf_hash == vr.merkle_root_hash {
+            Ok(())
+        } else {
+            pr_err!(
+                "granfs: VERITY TAMPER detected (inline) ino={} blk={}\n",
+                gi.ino,
+                blk_idx
+            );
+            Err(EIO)
+        };
+    }
+
+    let geom = MerkleGeometry::compute(vr.data_size).ok_or(EIO)?;
+    let vctx = gsb.verify_ctx();
+    let mut expected = vr.merkle_root_hash;
+    let mut lvl = vr.levels;
+    while lvl > 0 {
+        lvl -= 1;
+        let (log_blk, slot) = geom.block_and_slot_for_level(blk_idx, lvl).ok_or(EIO)?;
+        let log_off = log_blk.checked_mul(VERITY_BLOCK_SIZE_U64).ok_or(EIO)?;
+        let phys_blk = gi
+            .read(|m| {
+                m.verity_extents.find_covering(log_off).map(|(_, ext)| {
+                    ext.phys_block + ((log_off - ext.logical_offset) / VERITY_BLOCK_SIZE_U64)
+                })
+            })
+            .ok_or(EIO)?;
+        let guard =
+            gsb.metacache
+                .read_verified_verity_block(gsb.bdev, &vctx, phys_blk, lvl, &expected)?;
+        let s_off = slot * VERITY_HASH_SIZE;
+        expected.copy_from_slice(&guard.as_bytes()[s_off..s_off + VERITY_HASH_SIZE]);
+    }
+
+    if leaf_hash != expected {
+        pr_err!(
+            "granfs: VERITY TAMPER detected ino={} blk={}\n",
+            gi.ino,
+            blk_idx
+        );
+        return Err(EIO);
+    }
+    Ok(())
+}
+
+/// Process-context verified readahead for `INODE_F_VERITY` files.
+/// Amortizes Level-0 Merkle hash block lookup across consecutive folios in each 128-block window.
+#[inline(never)]
+unsafe fn readahead_verity(
+    gsb: &GranfsSb,
+    gi: &GranfsInode,
+    rac: *mut bindings::readahead_control,
+) {
+    let vr_opt = gi.read(|m| m.verity_root);
+    let Some(vr) = vr_opt else {
+        loop {
+            // SAFETY: `rac` is valid for the duration of `readahead`.
+            let f = unsafe { bindings::granfs_readahead_folio(rac) };
+            if f.is_null() {
+                return;
+            }
+            // SAFETY: `f` was returned locked by `readahead_folio`.
+            unsafe { bindings::granfs_folio_end_read(f, false) };
+        }
+    };
+    let geom_opt = MerkleGeometry::compute(vr.data_size);
+    let vctx = gsb.verify_ctx();
+    let Ok(mut scratch) = alloc_zeroed_4k() else {
+        loop {
+            // SAFETY: `rac` is valid for the duration of `readahead`.
+            let f = unsafe { bindings::granfs_readahead_folio(rac) };
+            if f.is_null() {
+                return;
+            }
+            // SAFETY: `f` was returned locked by `readahead_folio`.
+            unsafe { bindings::granfs_folio_end_read(f, false) };
+        }
+    };
+
+    const RA_BATCH: usize = 64;
+    let mut batch_f = [ptr::null_mut::<bindings::folio>(); RA_BATCH];
+    let mut batch_pos = [0u64; RA_BATCH];
+    let mut batch_len = 0usize;
+    let mut run_phys = 0u64;
+    let mut next_phys = 0u64;
+
+    let mut cached_l0_blk = u64::MAX;
+    let mut cached_l0_guard: Option<metacache::MetaBlockGuard> = None;
+
+    let verify_one = |pos: u64,
+                      f: *mut bindings::folio,
+                      is_hole: bool,
+                      l0_blk_c: &mut u64,
+                      l0_guard_c: &mut Option<metacache::MetaBlockGuard>,
+                      scratch_buf: &mut [u8; BLOCK_SIZE_USIZE]|
+     -> bool {
+        let fsz = unsafe { bindings::granfs_folio_size(f) };
+        if fsz > BLOCK_SIZE_USIZE {
+            return false;
+        }
+        let blk_idx = pos / BLOCK_SIZE_U64;
+        if vr.data_size == 0 || blk_idx >= vr.data_size.div_ceil(VERITY_BLOCK_SIZE_U64) {
+            return true;
+        }
+        if !is_hole {
+            // SAFETY: `f` is locked and filled; `scratch_buf` is 4 KiB writable.
+            unsafe {
+                bindings::granfs_folio_copy_out(f, scratch_buf.as_mut_ptr().cast(), BLOCK_SIZE_USIZE);
+            }
+        }
+        if vr.levels == 0 {
+            return verify_verity_data_block(
+                gsb,
+                gi,
+                blk_idx,
+                if is_hole { None } else { Some(scratch_buf) },
+            )
+            .is_ok();
+        }
+        let Some(geom) = geom_opt else {
+            return false;
+        };
+        let Some((l0_log_blk, l0_slot)) = geom.block_and_slot_for_level(blk_idx, 0) else {
+            return false;
+        };
+        if *l0_blk_c != l0_log_blk {
+            let mut expected = vr.merkle_root_hash;
+            let mut lvl = vr.levels;
+            let mut fetched: Option<metacache::MetaBlockGuard> = None;
+            while lvl > 0 {
+                lvl -= 1;
+                let Some((lblk, sl)) = geom.block_and_slot_for_level(blk_idx, lvl) else {
+                    return false;
+                };
+                let Some(loff) = lblk.checked_mul(VERITY_BLOCK_SIZE_U64) else {
+                    return false;
+                };
+                let Some(pblk) = gi.read(|m| {
+                    m.verity_extents.find_covering(loff).map(|(_, ext)| {
+                        ext.phys_block + ((loff - ext.logical_offset) / VERITY_BLOCK_SIZE_U64)
+                    })
+                }) else {
+                    return false;
+                };
+                let Ok(g) = gsb
+                    .metacache
+                    .read_verified_verity_block(gsb.bdev, &vctx, pblk, lvl, &expected)
+                else {
+                    return false;
+                };
+                if lvl == 0 {
+                    fetched = Some(g);
+                } else {
+                    let s_off = sl * VERITY_HASH_SIZE;
+                    expected.copy_from_slice(&g.as_bytes()[s_off..s_off + VERITY_HASH_SIZE]);
+                }
+            }
+            *l0_blk_c = l0_log_blk;
+            *l0_guard_c = fetched;
+        }
+        let Some(ref l0_guard) = *l0_guard_c else {
+            return false;
+        };
+        let s_off = l0_slot * VERITY_HASH_SIZE;
+        let expected_leaf = &l0_guard.as_bytes()[s_off..s_off + VERITY_HASH_SIZE];
+        let actual_leaf = if is_hole {
+            zero_data_leaf_hash()
+        } else {
+            blake3_keyed_le4k(&VERITY_KEY_LEAF, scratch_buf)
+        };
+        if actual_leaf.as_slice() != expected_leaf {
+            pr_err!(
+                "granfs: VERITY TAMPER detected in readahead ino={} blk={}\n",
+                gi.ino,
+                blk_idx
+            );
+            return false;
+        }
+        true
+    };
+
+    let flush_batch = |bf: &mut [*mut bindings::folio; RA_BATCH],
+                       bp: &[u64; RA_BATCH],
+                       blen: &mut usize,
+                       rphys: u64,
+                       l0_blk_c: &mut u64,
+                       l0_guard_c: &mut Option<metacache::MetaBlockGuard>,
+                       scratch_buf: &mut [u8; BLOCK_SIZE_USIZE]| {
+        if *blen == 0 {
+            return;
+        }
+        let n = *blen;
+        // SAFETY: `gsb.bdev` is valid and `bf[..n]` holds locked folios owned by readahead.
+        let rc = unsafe {
+            bindings::granfs_bdev_read_folios(
+                gsb.bdev,
+                rphys * BLOCK_SIZE_U64,
+                bf.as_mut_ptr(),
+                n as c_uint,
+            )
+        };
+        for i in 0..n {
+            let f = bf[i];
+            let ok = rc == 0 && verify_one(bp[i], f, false, l0_blk_c, l0_guard_c, scratch_buf);
+            if !ok {
+                // SAFETY: `f` is locked; clear uptodate before ending read with error.
+                unsafe { bindings::granfs_folio_clear_uptodate(f) };
+            }
+            // SAFETY: `f` is owned by this readahead batch and must be unlocked/put via `folio_end_read`.
+            unsafe { bindings::granfs_folio_end_read(f, ok) };
+        }
+        *blen = 0;
+    };
+
+    loop {
+        // SAFETY: `rac` is valid for the duration of `readahead`.
+        let f = unsafe { bindings::granfs_readahead_folio(rac) };
+        if f.is_null() {
+            break;
+        }
+        // SAFETY: `f` is valid and locked.
+        let pos = unsafe { bindings::granfs_folio_pos(f) as u64 };
+        let mapped = gi.read(|m| {
+            m.extents.find_covering(pos).map(|(_, ext)| {
+                ext.phys_block + ((pos - ext.logical_offset) / BLOCK_SIZE_U64)
+            })
+        });
+        let Some(pblk) = mapped else {
+            flush_batch(
+                &mut batch_f,
+                &batch_pos,
+                &mut batch_len,
+                run_phys,
+                &mut cached_l0_blk,
+                &mut cached_l0_guard,
+                &mut scratch,
+            );
+            // SAFETY: `f` is locked and represents a sparse hole.
+            unsafe { bindings::granfs_folio_zero(f) };
+            let ok = verify_one(
+                pos,
+                f,
+                true,
+                &mut cached_l0_blk,
+                &mut cached_l0_guard,
+                &mut scratch,
+            );
+            if !ok {
+                // SAFETY: `f` is locked.
+                unsafe { bindings::granfs_folio_clear_uptodate(f) };
+            }
+            // SAFETY: `f` is owned by readahead.
+            unsafe { bindings::granfs_folio_end_read(f, ok) };
+            continue;
+        };
+        if batch_len > 0 && (pblk != next_phys || batch_len == RA_BATCH) {
+            flush_batch(
+                &mut batch_f,
+                &batch_pos,
+                &mut batch_len,
+                run_phys,
+                &mut cached_l0_blk,
+                &mut cached_l0_guard,
+                &mut scratch,
+            );
+        }
+        if batch_len == 0 {
+            run_phys = pblk;
+        }
+        batch_f[batch_len] = f;
+        batch_pos[batch_len] = pos;
+        batch_len += 1;
+        next_phys = pblk + 1;
+    }
+
+    flush_batch(
+        &mut batch_f,
+        &batch_pos,
+        &mut batch_len,
+        run_phys,
+        &mut cached_l0_blk,
+        &mut cached_l0_guard,
+        &mut scratch,
+    );
+}
+
+/// Bounce-buffered verified `O_DIRECT` read for `INODE_F_VERITY` extent files.
+/// Never copies tampered bytes to userspace before every 4 KiB block passes Merkle verification.
+#[inline(never)]
+unsafe fn read_direct_verity(
+    gsb: &GranfsSb,
+    gi: &GranfsInode,
+    file: *mut bindings::file,
+    iocb: *mut bindings::kiocb,
+    to: *mut bindings::iov_iter,
+    count: usize,
+) -> isize {
+    let pos = unsafe { (*iocb).ki_pos as u64 };
+    let file_size = gi.read(|m| m.size);
+    if pos >= file_size || count == 0 {
+        return 0;
+    }
+    let total_want = (file_size - pos).min(count as u64);
+    const CHUNK_MAX: u64 = 256 * 1024;
+    let Ok(mut bounce) = VmallocBuf::new_zeroed(CHUNK_MAX as usize) else {
+        return ENOMEM.to_errno() as isize;
+    };
+
+    let mut total_copied: u64 = 0;
+    while total_copied < total_want {
+        let cur = pos + total_copied;
+        let rem = total_want - total_copied;
+        let blk_start = align_down_u64(cur, BLOCK_SIZE_U64);
+        let take = rem.min(CHUNK_MAX - (cur - blk_start));
+        let blk_end = align_up_u64(cur + take, BLOCK_SIZE_U64);
+        let span_bytes = (blk_end - blk_start) as usize;
+        let n_blks = span_bytes / BLOCK_SIZE_USIZE;
+
+        let mut is_hole_mask = [false; 64];
+        let mut bi = 0usize;
+        while bi < n_blks {
+            let lpos = blk_start + (bi as u64) * BLOCK_SIZE_U64;
+            let mapped = gi.read(|m| -> Option<(u64, usize)> {
+                if let Some((_, ext)) = m.extents.find_covering(lpos) {
+                    let rel = (lpos - ext.logical_offset) / BLOCK_SIZE_U64;
+                    let avail = ext.phys_blocks.saturating_sub(rel) as usize;
+                    Some((ext.phys_block + rel, avail.min(n_blks - bi).max(1)))
+                } else {
+                    None
+                }
+            });
+            match mapped {
+                Some((phys_blk, run_blks)) => {
+                    let byte_off = match phys_blk.checked_mul(BLOCK_SIZE_U64) {
+                        Some(v) => v,
+                        None => return EIO.to_errno() as isize,
+                    };
+                    let dst_off = bi * BLOCK_SIZE_USIZE;
+                    let run_bytes = run_blks * BLOCK_SIZE_USIZE;
+                    // SAFETY: `gsb.bdev` is valid and `bounce` fits `span_bytes`.
+                    let rc = unsafe {
+                        bindings::granfs_bdev_read(
+                            gsb.bdev,
+                            byte_off,
+                            bounce.as_mut_ptr().add(dst_off).cast(),
+                            run_bytes,
+                        )
+                    };
+                    if rc < 0 {
+                        return if total_copied > 0 {
+                            total_copied as isize
+                        } else {
+                            rc as isize
+                        };
+                    }
+                    bi += run_blks;
+                }
+                None => {
+                    let dst_off = bi * BLOCK_SIZE_USIZE;
+                    bounce.as_mut_slice()[dst_off..dst_off + BLOCK_SIZE_USIZE].fill(0);
+                    if bi < is_hole_mask.len() {
+                        is_hole_mask[bi] = true;
+                    }
+                    bi += 1;
+                }
+            }
+        }
+
+        for j in 0..n_blks {
+            let blk_idx = (blk_start / BLOCK_SIZE_U64) + (j as u64);
+            let s_off = j * BLOCK_SIZE_USIZE;
+            let res = if j < is_hole_mask.len() && is_hole_mask[j] {
+                verify_verity_data_block(gsb, gi, blk_idx, None)
+            } else {
+                let Ok(arr): core::result::Result<&[u8; BLOCK_SIZE_USIZE], _> =
+                    bounce.as_slice()[s_off..s_off + BLOCK_SIZE_USIZE].try_into()
+                else {
+                    return EIO.to_errno() as isize;
+                };
+                verify_verity_data_block(gsb, gi, blk_idx, Some(arr))
+            };
+            if let Err(e) = res {
+                return if total_copied > 0 {
+                    total_copied as isize
+                } else {
+                    e.to_errno() as isize
+                };
+            }
+        }
+
+        let copy_off = (cur - blk_start) as usize;
+        // SAFETY: all blocks covering `[copy_off .. copy_off + take]` passed BLAKE3 verification.
+        let copied = unsafe {
+            bindings::granfs_copy_to_iter(
+                bounce.as_ptr().add(copy_off).cast(),
+                take as usize,
+                to,
+            )
+        };
+        if copied == 0 {
+            return if total_copied > 0 {
+                total_copied as isize
+            } else {
+                EFAULT.to_errno() as isize
+            };
+        }
+        total_copied += copied as u64;
+        // SAFETY: `iocb` is exclusively owned by this read call.
+        unsafe { (*iocb).ki_pos += copied as i64 };
+        if (copied as u64) < take {
+            break;
+        }
+    }
+    if total_copied > 0 {
+        // SAFETY: `file` is valid for this read call.
+        unsafe { bindings::granfs_file_accessed(file) };
+    }
+    total_copied as isize
+}
+
+struct DenyWriteGuard(*mut bindings::file);
+
+impl Drop for DenyWriteGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: paired with successful `granfs_deny_write_access(self.0)`.
+        unsafe { bindings::granfs_allow_write_access(self.0) };
+    }
+}
+
+unsafe fn granfs_ioctl_enable_verity(
+    file: *mut bindings::file,
+    inode: *mut bindings::inode,
+    gsb: &GranfsSb,
+    arg: c_ulong,
+) -> c_long {
+    if gsb.is_shutdown() {
+        return EIO.to_errno() as c_long;
+    }
+    // SAFETY: `inode` is valid for an open file on this mount.
+    let sb = unsafe { (*inode).i_sb };
+    if unsafe { bindings::granfs_sb_rdonly(sb) } || gsb.norecovery.load(Ordering::Acquire) {
+        return EROFS.to_errno() as c_long;
+    }
+    if unsafe { (*inode).i_private.is_null() } {
+        return EROFS.to_errno() as c_long;
+    }
+    let mode_fmt = unsafe { (*inode).i_mode as u32 } & (bindings::S_IFMT as u32);
+    if mode_fmt == (bindings::S_IFDIR as u32) {
+        return (-(bindings::EISDIR as c_int)) as c_long;
+    }
+    if mode_fmt != (bindings::S_IFREG as u32) {
+        return EINVAL.to_errno() as c_long;
+    }
+    let gi = unsafe { get_gi(inode) };
+    if gi.is_ephemeral() {
+        return EINVAL.to_errno() as c_long;
+    }
+    if !unsafe { bindings::granfs_inode_owner_or_capable(file) } {
+        return EACCES.to_errno() as c_long;
+    }
+
+    let mut req: GranfsVerityEnableArgs = unsafe { core::mem::zeroed() };
+    // SAFETY: copies fixed 64-byte `GranfsVerityEnableArgs` from user pointer `arg`.
+    let rem = unsafe {
+        bindings::granfs_copy_from_user(
+            (&mut req as *mut GranfsVerityEnableArgs).cast(),
+            arg as *const c_void,
+            core::mem::size_of::<GranfsVerityEnableArgs>(),
+        )
+    };
+    if rem != 0 {
+        return EFAULT.to_errno() as c_long;
+    }
+    if req.version != (VERITY_VERSION as u32)
+        || req.hash_alg != (VERITY_HASH_ALG_BLAKE3 as u32)
+        || req.block_size != (VERITY_BLOCK_SIZE as u32)
+        || req.flags != 0
+    {
+        return EINVAL.to_errno() as c_long;
+    }
+
+    // SAFETY: standard VFS lock order (`i_rwsem` before `checkpoint_quiesce`).
+    unsafe { bindings::granfs_inode_lock(inode) };
+    let deny_rc = unsafe { bindings::granfs_deny_write_access(file) };
+    if deny_rc < 0 {
+        unsafe { bindings::granfs_inode_unlock(inode) };
+        return deny_rc as c_long;
+    }
+    let _deny_guard = DenyWriteGuard(file);
+
+    if gi.is_verity.load(Ordering::Acquire) {
+        unsafe { bindings::granfs_inode_unlock(inode) };
+        return EEXIST.to_errno() as c_long;
+    }
+
+    let tx_id = gi.tx_id.load(Ordering::Acquire);
+    let tx_ptr_opt = if tx_id != 0 {
+        let Some(tp) = gsb.tx_table.get(tx_id) else {
+            unsafe { bindings::granfs_inode_unlock(inode) };
+            return estale_err().to_errno() as c_long;
+        };
+        // SAFETY: `tp` is refcounted by `tx_table.get`.
+        let open_ok = unsafe { (*tp).read_inner(|_| (*tp).is_open()) };
+        if !open_ok {
+            unsafe {
+                TxTable::put(tp);
+                bindings::granfs_inode_unlock(inode);
+            }
+            return estale_err().to_errno() as c_long;
+        }
+        Some(tp)
+    } else {
+        None
+    };
+
+    // Flush dirty page cache and wait for DIO before reading blocks from disk.
+    let flush_rc = unsafe { bindings::granfs_filemap_write_and_wait((*inode).i_mapping) };
+    if flush_rc < 0 {
+        unsafe {
+            if let Some(tp) = tx_ptr_opt {
+                TxTable::put(tp);
+            }
+            bindings::granfs_inode_unlock(inode);
+        }
+        return flush_rc as c_long;
+    }
+    unsafe { bindings::granfs_inode_dio_wait(inode) };
+
+    let data_size = unsafe { bindings::granfs_i_size_read(inode) as u64 };
+    let (vr, mut verity_extents) = match build_verity_merkle_tree(gsb, gi, data_size) {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe {
+                if let Some(tp) = tx_ptr_opt {
+                    TxTable::put(tp);
+                }
+                bindings::granfs_inode_unlock(inode);
+            }
+            return e.to_errno() as c_long;
+        }
+    };
+
+    if let Some(tp) = tx_ptr_opt {
+        let hash_bytes = vr.hash_block_count.saturating_mul(VERITY_BLOCK_SIZE_U64);
+        // SAFETY: `tp` refcount is held; re-check TX is open and reserve hash bytes.
+        let attach_res = unsafe {
+            (*tp).read_inner(|_| -> Result {
+                if !(*tp).is_open() {
+                    return Err(estale_err());
+                }
+                (*tp).try_reserve_bytes(hash_bytes)
+            })
+        };
+        if let Err(e) = attach_res {
+            for ext in verity_extents.iter() {
+                let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+            }
+            unsafe {
+                TxTable::put(tp);
+                bindings::granfs_inode_unlock(inode);
+            }
+            return e.to_errno() as c_long;
+        }
+        let now = Timestamp::now();
+        gi.write(|m| {
+            m.verity_root = Some(vr);
+            m.verity_extents = verity_extents;
+            m.fs_flags |= INODE_F_VERITY;
+            m.ctime = now;
+            unsafe { apply_fs_flags_to_vfs(inode, m.fs_flags) };
+        });
+        gi.is_verity.store(true, Ordering::Release);
+        unsafe {
+            TxTable::put(tp);
+            bindings::granfs_inode_unlock(inode);
+        }
+        req.data_size = vr.data_size;
+        req.hash_blocks = vr.hash_block_count;
+        req.root_hash = vr.root_hash;
+        // SAFETY: copies 64-byte result back to user pointer `arg`.
+        let rem2 = unsafe {
+            bindings::granfs_copy_to_user(
+                arg as *mut c_void,
+                (&req as *const GranfsVerityEnableArgs).cast(),
+                core::mem::size_of::<GranfsVerityEnableArgs>(),
+            )
+        };
+        return if rem2 != 0 {
+            EFAULT.to_errno() as c_long
+        } else {
+            0
+        };
+    }
+
+    let q = match gsb.begin_mutation() {
+        Ok(q) => q,
+        Err(e) => {
+            for ext in verity_extents.iter() {
+                let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+            }
+            unsafe { bindings::granfs_inode_unlock(inode) };
+            return e.to_errno() as c_long;
+        }
+    };
+
+    let birth_gen = gsb.current_birth_gen();
+    let mut promoted: KVVec<(u64, u64)> = KVVec::new();
+    let mut wal_exts: KVVec<Extent> = KVVec::new();
+    let mut promo_err: Option<Error> = None;
+    for ext in verity_extents.iter() {
+        if let Err(e) = gsb.allocator.promote_tx_range(ext.phys_block, ext.phys_blocks) {
+            promo_err = Some(e);
+            break;
+        }
+        if promoted
+            .push((ext.phys_block, ext.phys_blocks), GFP_KERNEL)
+            .is_err()
+        {
+            let _ = gsb
+                .allocator
+                .rollback_tx_promote(ext.phys_block, ext.phys_blocks);
+            promo_err = Some(ENOMEM);
+            break;
+        }
+        let mut e2 = ext;
+        e2.birth_gen = birth_gen;
+        if wal_exts.push(e2, GFP_KERNEL).is_err() {
+            promo_err = Some(ENOMEM);
+            break;
+        }
+    }
+    if let Some(e) = promo_err {
+        for &(pb, pc) in promoted.iter().rev() {
+            let _ = gsb.allocator.rollback_tx_promote(pb, pc);
+        }
+        for ext in verity_extents.iter() {
+            let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+        }
+        drop(q);
+        unsafe { bindings::granfs_inode_unlock(inode) };
+        return e.to_errno() as c_long;
+    }
+
+    let mut tagged_exts = ExtentList::new();
+    let mut tag_err: Option<Error> = None;
+    for &e2 in wal_exts.iter() {
+        if let Err(e) = tagged_exts.push_ordered(e2) {
+            tag_err = Some(e);
+            break;
+        }
+    }
+    if let Some(e) = tag_err {
+        for &(pb, pc) in promoted.iter().rev() {
+            let _ = gsb.allocator.rollback_tx_promote(pb, pc);
+        }
+        for ext in verity_extents.iter() {
+            let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+        }
+        drop(q);
+        unsafe { bindings::granfs_inode_unlock(inode) };
+        return e.to_errno() as c_long;
+    }
+    verity_extents = tagged_exts;
+
+    let now = Timestamp::now();
+    let mut need_ckpt = false;
+    let wal_seq = if wal_exts.len() <= 8192 {
+        match gsb.wal.append(WalOp::SetVerity {
+            ino: gi.ino,
+            root: vr.encode_fixed(),
+            extents: wal_exts.as_slice(),
+            mtime: now,
+        }) {
+            Ok(seq) => seq,
+            Err(e) => {
+                for &(pb, pc) in promoted.iter().rev() {
+                    let _ = gsb.allocator.rollback_tx_promote(pb, pc);
+                }
+                for ext in verity_extents.iter() {
+                    let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+                }
+                drop(q);
+                unsafe { bindings::granfs_inode_unlock(inode) };
+                return e.to_errno() as c_long;
+            }
+        }
+    } else {
+        need_ckpt = true;
+        gsb.wal.current_seq()
+    };
+
+    gi.write(|m| {
+        m.verity_root = Some(vr);
+        m.verity_extents = verity_extents;
+        m.fs_flags |= INODE_F_VERITY;
+        m.ctime = now;
+        unsafe { apply_fs_flags_to_vfs(inode, m.fs_flags) };
+    });
+    gi.is_verity.store(true, Ordering::Release);
+    gsb.mark_dirty(gi, DIRTY_VERITY | DIRTY_ATTR, wal_seq);
+    drop(q);
+    unsafe { bindings::granfs_inode_unlock(inode) };
+
+    let sync_res = if need_ckpt {
+        gsb.write_checkpoint()
+    } else {
+        gsb.wal.sync_to(wal_seq)
+    };
+    if let Err(e) = sync_res {
+        return e.to_errno() as c_long;
+    }
+
+    req.data_size = vr.data_size;
+    req.hash_blocks = vr.hash_block_count;
+    req.root_hash = vr.root_hash;
+    // SAFETY: copies 64-byte result back to user pointer `arg`.
+    let rem2 = unsafe {
+        bindings::granfs_copy_to_user(
+            arg as *mut c_void,
+            (&req as *const GranfsVerityEnableArgs).cast(),
+            core::mem::size_of::<GranfsVerityEnableArgs>(),
+        )
+    };
+    if rem2 != 0 {
+        EFAULT.to_errno() as c_long
+    } else {
+        0
+    }
+}
+
+unsafe fn granfs_ioctl_measure_verity(
+    inode: *mut bindings::inode,
+    gsb: &GranfsSb,
+    arg: c_ulong,
+) -> c_long {
+    if gsb.is_shutdown() {
+        return EIO.to_errno() as c_long;
+    }
+    if unsafe { (*inode).i_private.is_null() } {
+        return (-(bindings::ENODATA as c_int)) as c_long;
+    }
+    let gi = unsafe { get_gi(inode) };
+    if !gi.is_verity.load(Ordering::Acquire) {
+        return (-(bindings::ENODATA as c_int)) as c_long;
+    }
+    let Some(vr) = gi.read(|m| m.verity_root) else {
+        return (-(bindings::ENODATA as c_int)) as c_long;
+    };
+    let req = GranfsVerityMeasureArgs {
+        version: vr.version as u32,
+        hash_alg: vr.hash_alg as u32,
+        block_size: VERITY_BLOCK_SIZE as u32,
+        levels: vr.levels as u32,
+        data_size: vr.data_size,
+        hash_blocks: vr.hash_block_count,
+        root_hash: vr.root_hash,
+    };
+    // SAFETY: copies 64-byte measure descriptor to user pointer `arg`.
+    let rem = unsafe {
+        bindings::granfs_copy_to_user(
+            arg as *mut c_void,
+            (&req as *const GranfsVerityMeasureArgs).cast(),
+            core::mem::size_of::<GranfsVerityMeasureArgs>(),
+        )
+    };
+    if rem != 0 {
+        EFAULT.to_errno() as c_long
+    } else {
+        0
+    }
+}
 
 unsafe extern "C" fn granfs_read_folio(
     _file: *mut bindings::file,
@@ -3798,33 +5372,74 @@ unsafe extern "C" fn granfs_read_folio(
         return EIO.to_errno();
     }
     let gi = unsafe { get_gi(inode) };
+    let is_verity = gi.is_verity.load(Ordering::Acquire);
     let pos = unsafe { bindings::granfs_folio_pos(folio) as u64 };
     if gi.is_inline_atomic.load(Ordering::Acquire) {
-        let handled = gi.read(|m| {
-            if !m.is_inline {
-                return false;
-            }
-            let off = pos as usize;
-            let slice = if off < m.inline_data.len() {
-                &m.inline_data.as_slice()[off..]
-            } else {
-                &[]
+        if is_verity {
+            let Ok(mut blk4k) = alloc_zeroed_4k() else {
+                // SAFETY: `folio` is locked; clear uptodate and unlock on ENOMEM.
+                unsafe {
+                    bindings::granfs_folio_clear_uptodate(folio);
+                    bindings::granfs_folio_unlock(folio);
+                }
+                return ENOMEM.to_errno();
             };
-            unsafe {
-                bindings::granfs_folio_copy_inline(folio, slice.as_ptr(), slice.len());
-                bindings::granfs_folio_mark_uptodate(folio);
-                bindings::granfs_folio_unlock(folio);
+            let snap = gi.read(|m| {
+                if !m.is_inline {
+                    return None;
+                }
+                let n = m.inline_data.len().min(BLOCK_SIZE_USIZE);
+                blk4k[..n].copy_from_slice(&m.inline_data.as_slice()[..n]);
+                Some((m.verity_root, n))
+            });
+            if let Some((vr, inline_len)) = snap {
+                if let Err(e) = verify_verity_inline_block(gi.ino, vr, &blk4k) {
+                    // SAFETY: `folio` is locked; reject tampered inline data.
+                    unsafe {
+                        bindings::granfs_folio_clear_uptodate(folio);
+                        bindings::granfs_folio_unlock(folio);
+                    }
+                    return e.to_errno();
+                }
+                let off = (pos as usize).min(inline_len);
+                let slice = &blk4k[off..inline_len];
+                // SAFETY: `folio` is locked and `slice` lives in `blk4k`.
+                unsafe {
+                    bindings::granfs_folio_copy_inline(folio, slice.as_ptr(), slice.len());
+                    bindings::granfs_folio_mark_uptodate(folio);
+                    bindings::granfs_folio_unlock(folio);
+                }
+                return 0;
             }
-            true
-        });
-        if handled {
-            return 0;
+        } else {
+            let handled = gi.read(|m| {
+                if !m.is_inline {
+                    return false;
+                }
+                let off = pos as usize;
+                let slice = if off < m.inline_data.len() {
+                    &m.inline_data.as_slice()[off..]
+                } else {
+                    &[]
+                };
+                unsafe {
+                    bindings::granfs_folio_copy_inline(folio, slice.as_ptr(), slice.len());
+                    bindings::granfs_folio_mark_uptodate(folio);
+                    bindings::granfs_folio_unlock(folio);
+                }
+                true
+            });
+            if handled {
+                return 0;
+            }
         }
     }
-    if gi.is_ephemeral_child() || !gsb.checksum_enabled.load(Ordering::Relaxed) {
+    if !is_verity && (gi.is_ephemeral_child() || !gsb.checksum_enabled.load(Ordering::Relaxed)) {
         return unsafe { bindings::iomap_read_folio(folio, &GRANFS_IOMAP_OPS) };
     }
-    let _ = gsb.ensure_gi_crcs_loaded(gi);
+    if !is_verity {
+        let _ = gsb.ensure_gi_crcs_loaded(gi);
+    }
 
     let fsz = unsafe { bindings::granfs_folio_size(folio) };
     let blk_idx = pos / BLOCK_SIZE_U64;
@@ -3836,12 +5451,24 @@ unsafe extern "C" fn granfs_read_folio(
     });
 
     match map_info {
-        None => unsafe {
-            bindings::granfs_folio_zero(folio);
-            bindings::granfs_folio_mark_uptodate(folio);
-            bindings::granfs_folio_unlock(folio);
+        None => {
+            if is_verity {
+                if let Err(e) = verify_verity_data_block(gsb, gi, blk_idx, None) {
+                    // SAFETY: `folio` is locked; reject tampered hole verification.
+                    unsafe {
+                        bindings::granfs_folio_clear_uptodate(folio);
+                        bindings::granfs_folio_unlock(folio);
+                    }
+                    return e.to_errno();
+                }
+            }
+            unsafe {
+                bindings::granfs_folio_zero(folio);
+                bindings::granfs_folio_mark_uptodate(folio);
+                bindings::granfs_folio_unlock(folio);
+            }
             0
-        },
+        }
         Some((phys_blk, expected_crc)) => {
             let mut fptr = folio;
             let rc = unsafe {
@@ -3859,7 +5486,37 @@ unsafe extern "C" fn granfs_read_folio(
                 }
                 return rc;
             }
-            if let Some(exp) = expected_crc {
+            if is_verity {
+                if fsz > BLOCK_SIZE_USIZE {
+                    unsafe {
+                        bindings::granfs_folio_clear_uptodate(folio);
+                        bindings::granfs_folio_unlock(folio);
+                    }
+                    return EIO.to_errno();
+                }
+                let Ok(mut blk4k) = alloc_zeroed_4k() else {
+                    unsafe {
+                        bindings::granfs_folio_clear_uptodate(folio);
+                        bindings::granfs_folio_unlock(folio);
+                    }
+                    return ENOMEM.to_errno();
+                };
+                // SAFETY: `folio` is locked and filled; copy out for BLAKE3 verification.
+                unsafe {
+                    bindings::granfs_folio_copy_out(
+                        folio,
+                        blk4k.as_mut_ptr().cast(),
+                        BLOCK_SIZE_USIZE,
+                    );
+                }
+                if let Err(e) = verify_verity_data_block(gsb, gi, blk_idx, Some(&blk4k)) {
+                    unsafe {
+                        bindings::granfs_folio_clear_uptodate(folio);
+                        bindings::granfs_folio_unlock(folio);
+                    }
+                    return e.to_errno();
+                }
+            } else if let Some(exp) = expected_crc {
                 let actual = nonzero_crc(unsafe {
                     bindings::granfs_folio_crc32c(folio, 0, fsz.min(BLOCK_SIZE_USIZE))
                 });
@@ -3905,11 +5562,40 @@ unsafe extern "C" fn granfs_readahead(rac: *mut bindings::readahead_control) {
         }
     }
     let gi = unsafe { get_gi(inode) };
+    let is_verity = gi.is_verity.load(Ordering::Acquire);
     if gi.is_inline_atomic.load(Ordering::Acquire) {
+        let mut verity_ok = true;
+        if is_verity {
+            verity_ok = match alloc_zeroed_4k() {
+                Ok(mut blk4k) => {
+                    let snap = gi.read(|m| {
+                        if !m.is_inline {
+                            return None;
+                        }
+                        let n = m.inline_data.len().min(BLOCK_SIZE_USIZE);
+                        blk4k[..n].copy_from_slice(&m.inline_data.as_slice()[..n]);
+                        Some(m.verity_root)
+                    });
+                    match snap {
+                        Some(vr) => verify_verity_inline_block(gi.ino, vr, &blk4k).is_ok(),
+                        None => true,
+                    }
+                }
+                Err(_) => false,
+            };
+        }
         loop {
             let f = unsafe { bindings::granfs_readahead_folio(rac) };
             if f.is_null() {
                 return;
+            }
+            if !verity_ok {
+                // SAFETY: `f` is locked; end read with error without marking uptodate.
+                unsafe {
+                    bindings::granfs_folio_clear_uptodate(f);
+                    bindings::granfs_folio_end_read(f, false);
+                }
+                continue;
             }
             let pos = unsafe { bindings::granfs_folio_pos(f) as usize };
             gi.read(|m| {
@@ -3924,6 +5610,11 @@ unsafe extern "C" fn granfs_readahead(rac: *mut bindings::readahead_control) {
                 }
             });
         }
+    }
+    if is_verity {
+        // SAFETY: `rac` is valid and runs in process context, allowing `MetaCache` sleeps.
+        unsafe { readahead_verity(gsb, gi, rac) };
+        return;
     }
     if gi.is_ephemeral_child() || !gsb.checksum_enabled.load(Ordering::Relaxed) {
         unsafe { bindings::iomap_readahead(rac, &GRANFS_IOMAP_OPS) };
@@ -4079,6 +5770,8 @@ unsafe extern "C" fn granfs_writeback_range(
     let blk_end = align_up_u64(pos + (len as u64), BLOCK_SIZE_U64);
     let folio_blks = ((blk_end - blk_start) / BLOCK_SIZE_U64).max(1);
     let is_ephem = gi.is_ephemeral_child();
+    let is_tx = gi.is_tx_staged();
+    let is_non_wal = is_ephem || is_tx;
 
     let checksum_on = !is_ephem && gsb.checksum_enabled.load(Ordering::Relaxed);
     let maybe_shared = !is_ephem && gi.has_shared_extents.load(Ordering::Acquire);
@@ -4099,7 +5792,7 @@ unsafe extern "C" fn granfs_writeback_range(
             None
         })
     };
-    if !checksum_on {
+    if !checksum_on && !is_tx {
         inplace_map = lookup_exclusive();
     }
 
@@ -4129,15 +5822,10 @@ unsafe extern "C" fn granfs_writeback_range(
 
     // CoW / hole allocation: allocate fresh physical blocks per folio so unwritten blocks
     // are never leaked if writeback stops early, while consecutive blocks still merge in ioend.
-    let alloc_res = if is_ephem {
-        gsb.allocator.alloc_ephemeral_with_reclaim(
-            gi.ino,
-            folio_blks,
-            &gsb.wal,
-            gsb.discard_bdev(),
-        )
+    let alloc_res = if is_non_wal {
+        gsb.alloc_volatile_with_reclaim(gi, gi.ino, folio_blks)
     } else {
-        gsb.allocator.alloc_contiguous_with_reclaim(
+        gsb.allocator.alloc_tx_with_reclaim(
             gi.ino,
             folio_blks,
             &gsb.wal,
@@ -4150,10 +5838,10 @@ unsafe extern "C" fn granfs_writeback_range(
                 let rc = unsafe { granfs_writeback_submit(wpc, 0) };
                 gwpc.wpc.wb_ctx = ptr::null_mut();
                 if rc < 0 {
-                    if is_ephem {
-                        let _ = gsb.allocator.free_ephemeral(new_phys, folio_blks);
+                    if is_non_wal {
+                        let _ = gsb.free_volatile(gi, new_phys, folio_blks);
                     } else {
-                        let _ = gsb.allocator.dec_ref(new_phys, folio_blks);
+                        let _ = gsb.allocator.free_tx_range(new_phys, folio_blks);
                     }
                     return rc as isize;
                 }
@@ -4169,10 +5857,10 @@ unsafe extern "C" fn granfs_writeback_range(
             let added =
                 unsafe { bindings::iomap_add_to_ioend(wpc, folio, pos as i64, end_pos as i64, len) };
             if added < 0 {
-                if is_ephem {
-                    let _ = gsb.allocator.free_ephemeral(new_phys, folio_blks);
+                if is_non_wal {
+                    let _ = gsb.free_volatile(gi, new_phys, folio_blks);
                 } else {
-                    let _ = gsb.allocator.dec_ref(new_phys, folio_blks);
+                    let _ = gsb.allocator.free_tx_range(new_phys, folio_blks);
                 }
                 return added;
             }
@@ -4184,34 +5872,35 @@ unsafe extern "C" fn granfs_writeback_range(
         Err(e) if e == ENOSPC => {
             // Disk-full fallback for checksummed writes into already-allocated exclusive extents:
             // write in place and record new block CRCs in WAL (e.g. generic/546).
-            if let Some((e_off, e_len, e_phys)) = lookup_exclusive() {
-                if !gwpc.wpc.wb_ctx.is_null() && (!gwpc.cur_need_commit || !gwpc.cur_inplace) {
-                    let rc = unsafe { granfs_writeback_submit(wpc, 0) };
-                    gwpc.wpc.wb_ctx = ptr::null_mut();
-                    if rc < 0 {
-                        return rc as isize;
+            if !is_tx {
+                if let Some((e_off, e_len, e_phys)) = lookup_exclusive() {
+                    if !gwpc.wpc.wb_ctx.is_null() && (!gwpc.cur_need_commit || !gwpc.cur_inplace) {
+                        let rc = unsafe { granfs_writeback_submit(wpc, 0) };
+                        gwpc.wpc.wb_ctx = ptr::null_mut();
+                        if rc < 0 {
+                            return rc as isize;
+                        }
                     }
+                    gwpc.wpc.iomap.type_ = bindings::IOMAP_MAPPED as u16;
+                    gwpc.wpc.iomap.offset = e_off as i64;
+                    gwpc.wpc.iomap.length = e_len;
+                    gwpc.wpc.iomap.addr = e_phys * BLOCK_SIZE_U64;
+                    gwpc.wpc.iomap.bdev = gsb.bdev;
+                    gwpc.wpc.iomap.flags = 0;
+                    gwpc.cur_need_commit = true;
+                    gwpc.cur_inplace = true;
+                    let added = unsafe {
+                        bindings::iomap_add_to_ioend(wpc, folio, pos as i64, end_pos as i64, len)
+                    };
+                    if added >= 0 {
+                        gsb.sub_pending_alloc(gi, folio_blks);
+                    }
+                    gwpc.cur_need_commit = true;
+                    gwpc.cur_inplace = true;
+                    return added;
                 }
-                gwpc.wpc.iomap.type_ = bindings::IOMAP_MAPPED as u16;
-                gwpc.wpc.iomap.offset = e_off as i64;
-                gwpc.wpc.iomap.length = e_len;
-                gwpc.wpc.iomap.addr = e_phys * BLOCK_SIZE_U64;
-                gwpc.wpc.iomap.bdev = gsb.bdev;
-                gwpc.wpc.iomap.flags = 0;
-                gwpc.cur_need_commit = true;
-                gwpc.cur_inplace = true;
-                let added = unsafe {
-                    bindings::iomap_add_to_ioend(wpc, folio, pos as i64, end_pos as i64, len)
-                };
-                if added >= 0 {
-                    gsb.sub_pending_alloc(gi, folio_blks);
-                }
-                gwpc.cur_need_commit = true;
-                gwpc.cur_inplace = true;
-                added
-            } else {
-                ENOSPC.to_errno() as isize
             }
+            ENOSPC.to_errno() as isize
         }
         Err(e) => e.to_errno() as isize,
     }
@@ -4234,7 +5923,8 @@ unsafe extern "C" fn granfs_writepages(
     let rc = unsafe { bindings::iomap_writepages(&mut gwpc.wpc) };
     if rc == 0 {
         let gsb = unsafe { get_gsb((*gwpc.wpc.inode).i_sb) };
-        if !unsafe { get_gi(gwpc.wpc.inode) }.is_ephemeral_child() {
+        let wgi = unsafe { get_gi(gwpc.wpc.inode) };
+        if !wgi.is_ephemeral_child() && !wgi.is_tx_staged() {
             gsb.wal.note_data_write();
         }
     }
@@ -4255,6 +5945,7 @@ unsafe extern "C" fn granfs_dirty_folio(
             let fblks = (unsafe { bindings::granfs_folio_size(folio) } as u64 / BLOCK_SIZE_U64).max(1);
             let is_hole = gi.read(|m| m.extents.find_covering(pos).is_none());
             let need_alloc = is_hole
+                || gi.is_tx_staged()
                 || (!gi.is_ephemeral_child()
                     && (gsb.checksum_enabled.load(Ordering::Relaxed)
                         || gi.has_shared_extents.load(Ordering::Acquire)));
@@ -4406,7 +6097,8 @@ unsafe extern "C" fn granfs_file_read_iter(
     // ULTRA-FAST INLINE PATH: zero page cache allocation, zero bio, zero iomap!
     // Check lock-free `is_inline_atomic` first so extent files take ZERO extra rwsem!
     let is_inline = gi.is_inline_atomic.load(Ordering::Acquire);
-    if !direct && is_inline {
+    let is_verity = gi.is_verity.load(Ordering::Acquire);
+    if is_inline && (!direct || is_verity) {
         let pos = unsafe { (*iocb).ki_pos as u64 };
         let mut stack_buf = [0u8; 512];
         let mut heap_buf: KVec<u8> = KVec::new();
@@ -4419,8 +6111,31 @@ unsafe extern "C" fn granfs_file_read_iter(
         }
         // Copy inline bytes out of `gi.read()` BEFORE `granfs_copy_to_iter()` so a userspace
         // page fault (`mm->mmap_lock`) never nests inside `granfs_inode_rwsem` (H6).
+        let verity_blk = if is_verity {
+            match alloc_zeroed_4k() {
+                Ok(b) => Some(b),
+                Err(e) => return e.to_errno() as isize,
+            }
+        } else {
+            None
+        };
+        let mut verity_snap: Option<(MetaVerityRootItem, u64, usize)> = None;
+        let mut verity_missing = false;
+        let mut verity_buf = verity_blk;
         let stage = gi.read(|m| {
             if !m.is_inline {
+                return InlineReadStage::NotInline;
+            }
+            if is_verity {
+                let n = m.inline_data.len().min(BLOCK_SIZE_USIZE);
+                if let Some(ref mut b4k) = verity_buf {
+                    b4k[..n].copy_from_slice(&m.inline_data.as_slice()[..n]);
+                }
+                if let Some(vr) = m.verity_root {
+                    verity_snap = Some((vr, m.size, n));
+                } else {
+                    verity_missing = true;
+                }
                 return InlineReadStage::NotInline;
             }
             if pos >= m.size {
@@ -4454,6 +6169,52 @@ unsafe extern "C" fn granfs_file_read_iter(
                 InlineReadStage::Heap
             }
         });
+        if is_verity && (verity_missing || verity_snap.is_some()) {
+            let Some(b4k) = verity_buf else {
+                return ENOMEM.to_errno() as isize;
+            };
+            let vr_opt = verity_snap.map(|(vr, _, _)| vr);
+            if let Err(e) = verify_verity_inline_block(gi.ino, vr_opt, &b4k) {
+                return e.to_errno() as isize;
+            }
+            let Some((_, sz, data_len)) = verity_snap else {
+                return EIO.to_errno() as isize;
+            };
+            if pos >= sz {
+                return 0;
+            }
+            let avail = ((sz - pos) as usize).min(count).min(BLOCK_SIZE_USIZE);
+            if avail == 0 {
+                return 0;
+            }
+            let pos_u = pos as usize;
+            let copy_n = if pos_u < data_len {
+                (data_len - pos_u).min(avail)
+            } else {
+                0
+            };
+            // Reuse zero-padded `b4k[pos_u..pos_u+avail]` safely without holding `gi.read()`.
+            let out_slice = if pos_u.saturating_add(avail) <= BLOCK_SIZE_USIZE {
+                &b4k[pos_u..pos_u + avail]
+            } else {
+                &b4k[pos_u..pos_u + copy_n]
+            };
+            // SAFETY: `b4k` passed BLAKE3 verification and `to` is a valid userspace iterator.
+            let copied = unsafe {
+                bindings::granfs_copy_to_iter(out_slice.as_ptr().cast(), out_slice.len(), to)
+            };
+            if copied > 0 {
+                unsafe {
+                    (*iocb).ki_pos += copied as i64;
+                    bindings::granfs_file_accessed(file);
+                }
+            }
+            return if copied == 0 {
+                EFAULT.to_errno() as isize
+            } else {
+                copied as isize
+            };
+        }
         match stage {
             InlineReadStage::NotInline => {}
             InlineReadStage::Eof => return 0,
@@ -4488,8 +6249,8 @@ unsafe extern "C" fn granfs_file_read_iter(
                 };
             }
         }
-    } else if direct && is_inline {
-        let is_ephem = gi.is_ephemeral_child();
+    } else if direct && is_inline && !is_verity {
+        let is_ephem = gi.is_ephemeral_child() || gi.is_tx_staged();
         unsafe { bindings::granfs_inode_lock(inode) };
         let q = if is_ephem {
             None
@@ -4515,6 +6276,15 @@ unsafe extern "C" fn granfs_file_read_iter(
     }
 
     if direct {
+        if is_verity {
+            // SAFETY: `iocb`, `to`, `file`, and `inode` are valid; never promotes or skips Merkle verification.
+            return unsafe {
+                bindings::granfs_inode_lock_shared(inode);
+                let r = read_direct_verity(gsb, gi, file, iocb, to, count);
+                bindings::granfs_inode_unlock_shared(inode);
+                r
+            };
+        }
         let ret = unsafe {
             bindings::granfs_inode_lock_shared(inode);
             let r = bindings::iomap_dio_rw(
@@ -4549,7 +6319,24 @@ unsafe extern "C" fn granfs_file_write_iter(
         return EIO.to_errno() as isize;
     }
     let gi = unsafe { get_gi(inode) };
+    if gi.is_verity.load(Ordering::Acquire) {
+        return EACCES.to_errno() as isize;
+    }
     let is_ephem = gi.is_ephemeral_child();
+    let is_tx = gi.is_tx_staged();
+    let is_non_wal = is_ephem || is_tx;
+    if is_tx {
+        let tx_id = gi.tx_id.load(Ordering::Acquire);
+        let Some(tp) = gsb.tx_table.get(tx_id) else {
+            return estale_err().to_errno() as isize;
+        };
+        // SAFETY: `tp` refcount is held by `tx_table.get`.
+        let ok = unsafe { (*tp).is_open() };
+        unsafe { TxTable::put(tp) };
+        if !ok {
+            return estale_err().to_errno() as isize;
+        }
+    }
     let direct = unsafe { bindings::granfs_kiocb_is_direct(iocb) };
     let count = unsafe { bindings::granfs_iov_iter_count(from) };
     if count == 0 {
@@ -4573,9 +6360,10 @@ unsafe extern "C" fn granfs_file_write_iter(
             return -(bindings::EAGAIN as isize);
         }
 
-        // Fast Path A: Lock-free parallel O_DIRECT in-place overwrite when `!checksum_on && !maybe_shared`.
+        // Fast Path A: Lock-free parallel O_DIRECT in-place overwrite when `!checksum_on && !maybe_shared && !is_tx`.
         if !checksum_on
             && !maybe_shared
+            && !is_tx
             && !has_suid_sgid
             && aligned
             && !is_append
@@ -4621,7 +6409,7 @@ unsafe extern "C" fn granfs_file_write_iter(
                 if ret == -(bindings::ENOTBLK as isize) {
                     fallback_to_buffered = true;
                 } else {
-                    if !is_ephem && ret > 0 {
+                    if !is_non_wal && ret > 0 {
                         gsb.wal.note_data_write();
                     }
                     return ret;
@@ -4631,7 +6419,7 @@ unsafe extern "C" fn granfs_file_write_iter(
 
         if !fallback_to_buffered && gi.is_inline_atomic.load(Ordering::Acquire) {
             unsafe { bindings::granfs_inode_lock(inode) };
-            let q = if is_ephem {
+            let q = if is_non_wal {
                 None
             } else {
                 match gsb.begin_mutation() {
@@ -4646,12 +6434,12 @@ unsafe extern "C" fn granfs_file_write_iter(
             drop(q);
             unsafe { bindings::granfs_inode_unlock(inode) };
             if let Err(e) = pr {
-                if !is_ephem {
+                if !is_non_wal {
                     let _ = gsb.post_mutation_flush();
                 }
                 return e.to_errno() as isize;
             }
-            if !is_ephem {
+            if !is_non_wal {
                 if let Err(e) = gsb.post_mutation_flush() {
                     return e.to_errno() as isize;
                 }
@@ -4666,7 +6454,7 @@ unsafe extern "C" fn granfs_file_write_iter(
             && !is_append
             && pos + (count as u64) <= isize_now
         {
-            if !is_ephem {
+            if !is_non_wal {
                 if let Err(e) = gsb.check_cp_latch() {
                     return e.to_errno() as isize;
                 }
@@ -4690,7 +6478,7 @@ unsafe extern "C" fn granfs_file_write_iter(
             if pos_chk + (count as u64) <= isize_chk
                 && !gi.is_inline_atomic.load(Ordering::Acquire)
             {
-                let req_box = match GranfsDioReq::new(true, is_ephem) {
+                let req_box = match GranfsDioReq::new(true, is_ephem, is_tx) {
                     Ok(b) => b,
                     Err(e) => {
                         unsafe { bindings::granfs_inode_unlock_shared(inode) };
@@ -4727,7 +6515,7 @@ unsafe extern "C" fn granfs_file_write_iter(
                         return err;
                     }
                     if let Some(req) = gsb.take_dio_req(iocb_key) {
-                        rollback_dio_req(gsb, &req);
+                        rollback_dio_req(gsb, gi, &req);
                     }
                     if err == -(bindings::ENOTBLK as isize) {
                         fallback_to_buffered = true;
@@ -4736,14 +6524,14 @@ unsafe extern "C" fn granfs_file_write_iter(
                     }
                 } else if dio.is_null() {
                     if let Some(req) = gsb.take_dio_req(iocb_key) {
-                        rollback_dio_req(gsb, &req);
+                        rollback_dio_req(gsb, gi, &req);
                     }
                     return 0;
                 } else {
                     // Synchronous or immediate completion (e.g. `/dev/ram0`): run `end_io` outside `i_rwsem` (H6).
                     let ret = unsafe { bindings::iomap_dio_complete(dio) };
                     if let Some(req) = gsb.take_dio_req(iocb_key) {
-                        rollback_dio_req(gsb, &req);
+                        rollback_dio_req(gsb, gi, &req);
                     }
                     if ret == -(bindings::ENOTBLK as isize) {
                         fallback_to_buffered = true;
@@ -4759,7 +6547,7 @@ unsafe extern "C" fn granfs_file_write_iter(
         // Sub-4K-aligned O_DIRECT when CoW/checksum active OR `-ENOTBLK` collision fallback ->
         // buffered RMW + flush + pagecache invalidation so sibling sectors and buffered writers stay coherent.
         if fallback_to_buffered || (!aligned && (checksum_on || maybe_shared)) {
-            if !is_ephem {
+            if !is_non_wal {
                 if let Err(e) = gsb.check_cp_latch() {
                     return e.to_errno() as isize;
                 }
@@ -4772,7 +6560,7 @@ unsafe extern "C" fn granfs_file_write_iter(
             }
             let wpos = unsafe { (*iocb).ki_pos };
             if gi.is_inline_atomic.load(Ordering::Acquire) {
-                let q = if is_ephem {
+                let q = if is_non_wal {
                     None
                 } else {
                     match gsb.begin_mutation() {
@@ -4811,7 +6599,7 @@ unsafe extern "C" fn granfs_file_write_iter(
                 }
             }
             unsafe { bindings::granfs_inode_unlock(inode) };
-            if !is_ephem {
+            if !is_non_wal {
                 if let Err(e) = gsb.post_mutation_flush() {
                     if ret >= 0 {
                         return e.to_errno() as isize;
@@ -4826,7 +6614,7 @@ unsafe extern "C" fn granfs_file_write_iter(
         }
 
         // Synchronous extending / hole / append / SUID CoW `O_DIRECT` via `GRANFS_DIO_OPS` + `IOMAP_DIO_FORCE_WAIT`.
-        if !is_ephem {
+        if !is_non_wal {
             if let Err(e) = gsb.check_cp_latch() {
                 return e.to_errno() as isize;
             }
@@ -4838,7 +6626,7 @@ unsafe extern "C" fn granfs_file_write_iter(
             return rc;
         }
         let _ = unsafe { bindings::granfs_file_modified(file) };
-        let req_box = match GranfsDioReq::new(false, is_ephem) {
+        let req_box = match GranfsDioReq::new(false, is_ephem, is_tx) {
             Ok(b) => b,
             Err(e) => {
                 unsafe { bindings::granfs_inode_unlock(inode) };
@@ -4869,24 +6657,24 @@ unsafe extern "C" fn granfs_file_write_iter(
         let mut ret = if unsafe { bindings::granfs_is_err(dio.cast()) } {
             let err = unsafe { bindings::granfs_ptr_err(dio.cast()) } as isize;
             if let Some(req) = gsb.take_dio_req(iocb_key) {
-                rollback_dio_req(gsb, &req);
+                rollback_dio_req(gsb, gi, &req);
             }
             err
         } else if dio.is_null() {
             if let Some(req) = gsb.take_dio_req(iocb_key) {
-                rollback_dio_req(gsb, &req);
+                rollback_dio_req(gsb, gi, &req);
             }
             0
         } else {
             let r = unsafe { bindings::iomap_dio_complete(dio) };
             if let Some(req) = gsb.take_dio_req(iocb_key) {
-                rollback_dio_req(gsb, &req);
+                rollback_dio_req(gsb, gi, &req);
             }
             r
         };
         if ret == -(bindings::ENOTBLK as isize) {
             let wpos = unsafe { (*iocb).ki_pos };
-            if is_ephem || gsb.check_cp_latch().is_ok() {
+            if is_non_wal || gsb.check_cp_latch().is_ok() {
                 ret = unsafe {
                     bindings::iomap_file_buffered_write(
                         iocb,
@@ -4910,7 +6698,7 @@ unsafe extern "C" fn granfs_file_write_iter(
                         ret = wrc as isize;
                     }
                 }
-                if !is_ephem {
+                if !is_non_wal {
                     let _ = gsb.post_mutation_flush();
                 }
             } else {
@@ -4926,7 +6714,7 @@ unsafe extern "C" fn granfs_file_write_iter(
 
     // BUFFERED WRITE PATH (strict `i_rwsem -> checkpoint_quiesce` lock order; never hold
     // `checkpoint_quiesce` across user-memory copies / `mm->mmap_lock` faults):
-    if !is_ephem {
+    if !is_non_wal {
         if let Err(e) = gsb.check_cp_latch() {
             return e.to_errno() as isize;
         }
@@ -4972,7 +6760,7 @@ unsafe extern "C" fn granfs_file_write_iter(
             &heap_buf.as_slice()[..copied]
         };
 
-        let q = if is_ephem {
+        let q = if is_non_wal {
             None
         } else {
             match gsb.begin_mutation() {
@@ -5007,7 +6795,7 @@ unsafe extern "C" fn granfs_file_write_iter(
             m.atime = atime;
             m.mtime = mtime;
             m.ctime = ctime;
-            let seq = if is_ephem {
+            let seq = if is_non_wal {
                 0
             } else {
                 gsb.wal.append(WalOp::SetInlineData {
@@ -5019,7 +6807,7 @@ unsafe extern "C" fn granfs_file_write_iter(
             };
             Ok((copied, seq))
         });
-        if !is_ephem {
+        if !is_non_wal {
             if let Ok((c, seq)) = wres {
                 if c != usize::MAX {
                     gsb.mark_dirty(gi, DIRTY_INLINE | DIRTY_ATTR, seq);
@@ -5041,7 +6829,7 @@ unsafe extern "C" fn granfs_file_write_iter(
                     )
                 };
                 unsafe { bindings::granfs_inode_unlock(inode) };
-                if !is_ephem {
+                if !is_non_wal {
                     if let Err(e) = gsb.post_mutation_flush() {
                         if kret >= 0 {
                             return e.to_errno() as isize;
@@ -5059,7 +6847,7 @@ unsafe extern "C" fn granfs_file_write_iter(
                     (*iocb).ki_pos += copied as i64;
                     bindings::granfs_inode_unlock(inode);
                 }
-                if !is_ephem {
+                if !is_non_wal {
                     if let Err(e) = gsb.post_mutation_flush() {
                         return e.to_errno() as isize;
                     }
@@ -5078,7 +6866,7 @@ unsafe extern "C" fn granfs_file_write_iter(
     // (`mm->mmap_lock`) never nest inside `checkpoint_quiesce` (while `page_mkwrite` takes
     // `mm->mmap_lock -> checkpoint_quiesce`).
     if gi.is_inline_atomic.load(Ordering::Acquire) {
-        let q = if is_ephem {
+        let q = if is_non_wal {
             None
         } else {
             match gsb.begin_mutation() {
@@ -5129,7 +6917,7 @@ unsafe extern "C" fn granfs_file_write_iter(
         }
     }
     unsafe { bindings::granfs_inode_unlock(inode) };
-    if !is_ephem {
+    if !is_non_wal {
         if let Err(e) = gsb.post_mutation_flush() {
             if ret >= 0 {
                 return e.to_errno() as isize;
@@ -5195,6 +6983,7 @@ unsafe extern "C" fn granfs_file_fsync(
     }
     let gi = unsafe { get_gi(inode) };
     if gi.is_ephemeral_child()
+        || gi.is_tx_staged()
         || (gi.is_ephemeral_root()
             && gi.dirty_flags.load(Ordering::Acquire) == 0
             && !gi.times_dirty.load(Ordering::Acquire))
@@ -5242,8 +7031,11 @@ unsafe extern "C" fn granfs_page_mkwrite(
         return GRANFS_VM_FAULT_SIGBUS;
     }
     let gi = unsafe { get_gi(inode) };
+    if gi.is_verity.load(Ordering::Acquire) {
+        return GRANFS_VM_FAULT_SIGBUS;
+    }
     if gi.is_inline_atomic.load(Ordering::Acquire) {
-        if gi.is_ephemeral_child() {
+        if gi.is_ephemeral_child() || gi.is_tx_staged() {
             if unsafe { promote_inline_to_extent(inode, gsb, gi) }.is_err() {
                 return GRANFS_VM_FAULT_SIGBUS;
             }
@@ -5280,11 +7072,18 @@ unsafe extern "C" fn granfs_file_mmap(
         return EIO.to_errno();
     }
     let gi = unsafe { get_gi(inode) };
-    if gi.is_inline_atomic.load(Ordering::Acquire)
+    let is_verity = gi.is_verity.load(Ordering::Acquire);
+    // SAFETY: `vma` is valid during `file->f_op->mmap`.
+    let shared_write = unsafe { bindings::granfs_vma_is_shared_write(vma) };
+    if is_verity && shared_write {
+        return EACCES.to_errno();
+    }
+    if !is_verity
+        && gi.is_inline_atomic.load(Ordering::Acquire)
         && !unsafe { bindings::granfs_sb_rdonly(sb) }
-        && unsafe { bindings::granfs_vma_is_shared_write(vma) }
+        && shared_write
     {
-        if gi.is_ephemeral_child() {
+        if gi.is_ephemeral_child() || gi.is_tx_staged() {
             if let Err(e) = unsafe { promote_inline_to_extent(inode, gsb, gi) } {
                 return e.to_errno();
             }
@@ -5361,6 +7160,8 @@ unsafe fn stage_cow_zero_block(
     z_len: usize,
 ) -> Result<Option<(u64, Option<u32>)>> {
     let is_ephem = gi.is_ephemeral_child();
+    let is_tx = gi.is_tx_staged();
+    let is_non_wal = is_ephem || is_tx;
     let checksum_on = !is_ephem && gsb.checksum_enabled.load(Ordering::Relaxed);
     if checksum_on && !gi.crcs_loaded.load(Ordering::Acquire) {
         gsb.ensure_gi_crcs_loaded(gi)?;
@@ -5402,9 +7203,8 @@ unsafe fn stage_cow_zero_block(
         buf.as_mut_slice()[z_off_in_blk..end].fill(0);
     }
 
-    let new_phys = if is_ephem {
-        gsb.allocator
-            .alloc_ephemeral_with_reclaim(gi.ino, 1, &gsb.wal, gsb.discard_bdev())?
+    let new_phys = if is_non_wal {
+        gsb.alloc_volatile_with_reclaim(gi, gi.ino, 1)?
     } else {
         gsb.allocator
             .alloc_contiguous_with_reclaim(gi.ino, 1, &gsb.wal, gsb.discard_bdev())?
@@ -5424,14 +7224,14 @@ unsafe fn stage_cow_zero_block(
         )
     };
     if wrc < 0 {
-        if is_ephem {
-            let _ = gsb.allocator.free_ephemeral(new_phys, 1);
+        if is_non_wal {
+            let _ = gsb.free_volatile(gi, new_phys, 1);
         } else {
             let _ = gsb.allocator.dec_ref(new_phys, 1);
         }
         return Err(Error::from_errno(wrc));
     }
-    if !is_ephem {
+    if !is_non_wal {
         gsb.wal.note_data_write();
     }
     Ok(Some((new_phys, new_crc)))
@@ -5471,7 +7271,24 @@ unsafe extern "C" fn granfs_file_fallocate(
     let inode = unsafe { bindings::granfs_file_inode(file) };
     let gsb = unsafe { get_gsb((*inode).i_sb) };
     let gi = unsafe { get_gi(inode) };
+    if gi.is_verity.load(Ordering::Acquire) {
+        return EACCES.to_errno() as c_long;
+    }
     let is_ephem = gi.is_ephemeral_child();
+    let is_tx = gi.is_tx_staged();
+    let is_non_wal = is_ephem || is_tx;
+    if is_tx {
+        let tx_id = gi.tx_id.load(Ordering::Acquire);
+        let Some(tp) = gsb.tx_table.get(tx_id) else {
+            return estale_err().to_errno() as c_long;
+        };
+        // SAFETY: `tp` refcount is held by `tx_table.get`.
+        let ok = unsafe { (*tp).is_open() };
+        unsafe { TxTable::put(tp) };
+        if !ok {
+            return estale_err().to_errno() as c_long;
+        }
+    }
 
     unsafe {
         bindings::granfs_inode_lock(inode);
@@ -5484,7 +7301,7 @@ unsafe extern "C" fn granfs_file_fallocate(
             return sz_rc as c_long;
         }
     }
-    let q = if is_ephem {
+    let q = if is_non_wal {
         None
     } else {
         match gsb.begin_mutation() {
@@ -5501,7 +7318,7 @@ unsafe extern "C" fn granfs_file_fallocate(
         if let Err(e) = unsafe { promote_inline_to_extent(inode, gsb, gi) } {
             drop(q);
             unsafe { bindings::granfs_inode_unlock(inode) };
-            if !is_ephem {
+            if !is_non_wal {
                 let _ = gsb.post_mutation_flush();
             }
             return e.to_errno() as c_long;
@@ -5509,8 +7326,8 @@ unsafe extern "C" fn granfs_file_fallocate(
     }
 
     let free_new_blk = |blk: u64, cnt: u64| {
-        if is_ephem {
-            let _ = gsb.allocator.free_ephemeral(blk, cnt);
+        if is_non_wal {
+            let _ = gsb.free_volatile(gi, blk, cnt);
         } else {
             let _ = gsb.allocator.dec_ref(blk, cnt);
         }
@@ -5576,7 +7393,7 @@ unsafe extern "C" fn granfs_file_fallocate(
                     let new_sz = old_sz;
                     let now = Timestamp::now();
                     let mut old_freed: KVec<(u64, u64, u64)> = KVec::new();
-                    let birth_gen = if is_ephem { 0 } else { gsb.current_birth_gen() };
+                    let birth_gen = if is_non_wal { 0 } else { gsb.current_birth_gen() };
                     if !is_ephem && mid_e > mid_s && !gi.crcs_loaded.load(Ordering::Acquire) {
                         let _ = gsb.ensure_gi_crcs_loaded(gi);
                     }
@@ -5636,8 +7453,8 @@ unsafe extern "C" fn granfs_file_fallocate(
                                 eff_end.saturating_sub(1) as i64,
                             );
                         }
-                        if is_ephem {
-                            gsb.free_ephemeral_ranges(old_freed.as_slice())
+                        if is_non_wal {
+                            gsb.free_volatile_ranges(gi, old_freed.as_slice())
                         } else {
                             let wal_res = (|| -> Result {
                                 gsb.wal.append(WalOp::PunchOrZero {
@@ -5707,13 +7524,8 @@ unsafe extern "C" fn granfs_file_fallocate(
                 Err(e)
             } else {
             let alloc_zero_block = || -> Result<(u64, Option<u32>)> {
-                let np = if is_ephem {
-                    gsb.allocator.alloc_ephemeral_with_reclaim(
-                        gi.ino,
-                        1,
-                        &gsb.wal,
-                        gsb.discard_bdev(),
-                    )?
+                let np = if is_non_wal {
+                    gsb.alloc_volatile_with_reclaim(gi, gi.ino, 1)?
                 } else {
                     gsb.allocator.alloc_contiguous_with_reclaim(
                         gi.ino,
@@ -5729,7 +7541,7 @@ unsafe extern "C" fn granfs_file_fallocate(
                     free_new_blk(np, 1);
                     return Err(Error::from_errno(zrc));
                 }
-                if !is_ephem {
+                if !is_non_wal {
                     gsb.wal.note_data_write();
                 }
                 Ok((np, zero_crc))
@@ -5776,7 +7588,7 @@ unsafe extern "C" fn granfs_file_fallocate(
                 let mid_e = align_down_u64(end, BLOCK_SIZE_U64);
                 let now = Timestamp::now();
                 let mut zero_err: Result = Ok(());
-                let birth_gen = if is_ephem { 0 } else { gsb.current_birth_gen() };
+                let birth_gen = if is_non_wal { 0 } else { gsb.current_birth_gen() };
 
                 // Replace any staged edge blocks first
                 if !staged.is_empty() {
@@ -5809,8 +7621,8 @@ unsafe extern "C" fn granfs_file_fallocate(
                             free_new_blk(np, 1);
                         }
                         zero_err = Err(e);
-                    } else if is_ephem {
-                        if let Err(e) = gsb.free_ephemeral_ranges(old_freed.as_slice()) {
+                    } else if is_non_wal {
+                        if let Err(e) = gsb.free_volatile_ranges(gi, old_freed.as_slice()) {
                             zero_err = Err(e);
                         }
                     } else {
@@ -5859,7 +7671,7 @@ unsafe extern "C" fn granfs_file_fallocate(
                         break;
                     }
                     let try_blks = ((mid_e - cur) / BLOCK_SIZE_U64).clamp(1, 1024).min(avail);
-                    match alloc_contiguous_adaptive_mode(gsb, gi.ino, try_blks, is_ephem) {
+                    match alloc_contiguous_adaptive_mode(gsb, Some(gi), gi.ino, try_blks, is_non_wal) {
                         Ok((pblk, blks)) => {
                             let alen = blks * BLOCK_SIZE_U64;
                             let zrc = unsafe {
@@ -5870,7 +7682,7 @@ unsafe extern "C" fn granfs_file_fallocate(
                                 zero_err = Err(Error::from_errno(zrc));
                                 break;
                             }
-                            if !is_ephem {
+                            if !is_non_wal {
                                 gsb.wal.note_data_write();
                             }
                             if let Some(zc) = zero_crc {
@@ -5912,8 +7724,8 @@ unsafe extern "C" fn granfs_file_fallocate(
                                 zero_err = Err(e);
                                 break;
                             }
-                            if is_ephem {
-                                if let Err(e) = gsb.free_ephemeral_ranges(old_freed.as_slice()) {
+                            if is_non_wal {
+                                if let Err(e) = gsb.free_volatile_ranges(gi, old_freed.as_slice()) {
                                     zero_err = Err(e);
                                     break;
                                 }
@@ -5979,7 +7791,7 @@ unsafe extern "C" fn granfs_file_fallocate(
                             (m.mode, m.uid, m.gid, m.nlink)
                         });
                         unsafe { bindings::granfs_i_size_write(inode, new_sz as i64) };
-                        if !is_ephem {
+                        if !is_non_wal {
                             zero_err = gsb
                                 .wal
                                 .append(WalOp::UpdateAttr {
@@ -6062,7 +7874,7 @@ unsafe extern "C" fn granfs_file_fallocate(
                 break;
             }
             let try_blks = (hole_len.1 / BLOCK_SIZE_U64).max(1).min(avail);
-            match alloc_contiguous_adaptive_mode(gsb, gi.ino, try_blks, is_ephem) {
+            match alloc_contiguous_adaptive_mode(gsb, Some(gi), gi.ino, try_blks, is_non_wal) {
                 Ok((pblk, blks)) => {
                     let zrc = unsafe {
                         bindings::granfs_bdev_zeroout(
@@ -6076,7 +7888,7 @@ unsafe extern "C" fn granfs_file_fallocate(
                         alloc_err = Err(Error::from_errno(zrc));
                         break;
                     }
-                    if !is_ephem {
+                    if !is_non_wal {
                         gsb.wal.note_data_write();
                     }
                     let alen = blks * BLOCK_SIZE_U64;
@@ -6099,7 +7911,7 @@ unsafe extern "C" fn granfs_file_fallocate(
             }
         } else {
             let final_sz = if !keep_size && end > cur_sz { end } else { cur_sz };
-            let birth_gen = if is_ephem { 0 } else { gsb.current_birth_gen() };
+            let birth_gen = if is_non_wal { 0 } else { gsb.current_birth_gen() };
             let ins_res = gi.write(|m| -> Result {
                 for &(lo, alen, pblk, blks) in added.iter() {
                     m.extents.insert_merged(Extent {
@@ -6132,7 +7944,7 @@ unsafe extern "C" fn granfs_file_fallocate(
                     unsafe { (*inode).i_blocks = stat_blocks_from_meta(m) };
                 });
                 alloc_err = Err(e);
-            } else if !is_ephem {
+            } else if !is_non_wal {
                 for &(lo, alen, pblk, blks) in added.iter() {
                     if let Err(e) = gsb.wal.append(WalOp::AddExtent {
                         ino: gi.ino,
@@ -6179,7 +7991,7 @@ unsafe extern "C" fn granfs_file_fallocate(
     };
     drop(q);
     unsafe { bindings::granfs_inode_unlock(inode) };
-    let fin = if is_ephem { Ok(()) } else { gsb.post_mutation_flush() };
+    let fin = if is_non_wal { Ok(()) } else { gsb.post_mutation_flush() };
     match res.and(fin) {
         Ok(()) => 0,
         Err(e) => e.to_errno() as c_long,
@@ -6207,12 +8019,35 @@ unsafe extern "C" fn granfs_remap_file_range(
     let gsb = unsafe { get_gsb((*ino_in).i_sb) };
     let gi_in = unsafe { get_gi(ino_in) };
     let gi_out = unsafe { get_gi(ino_out) };
+    if gi_out.is_verity.load(Ordering::Acquire) {
+        return EACCES.to_errno() as i64;
+    }
     if gi_in.is_ephemeral_child() != gi_out.is_ephemeral_child() {
         return EXDEV.to_errno() as i64;
     }
     if gi_in.is_ephemeral_child() {
         return -(bindings::EOPNOTSUPP as i64);
     }
+    let src_tx_id = gi_in.tx_id.load(Ordering::Acquire);
+    let dst_tx_id = gi_out.tx_id.load(Ordering::Acquire);
+    if src_tx_id != 0 {
+        return EXDEV.to_errno() as i64;
+    }
+    let dst_is_tx = dst_tx_id != 0;
+    let dst_tx_ptr = if dst_is_tx {
+        let Some(tp) = gsb.tx_table.get(dst_tx_id) else {
+            return estale_err().to_errno() as i64;
+        };
+        // SAFETY: `tp` is refcounted by `tx_table.get`.
+        let open_ok = unsafe { (*tp).is_open() };
+        if !open_ok {
+            unsafe { TxTable::put(tp) };
+            return estale_err().to_errno() as i64;
+        }
+        tp
+    } else {
+        ptr::null_mut()
+    };
 
     // Lock both non-directories via VFS lockdep-aware address ordering and drain in-flight DIO BEFORE `begin_mutation()` (H6).
     unsafe {
@@ -6230,60 +8065,109 @@ unsafe extern "C" fn granfs_remap_file_range(
 
     // Promote inline files and flush dirty pages BEFORE acquiring `checkpoint_quiesce`
     // so `granfs_file_write_and_wait` -> `ioend_wq` never deadlocks against a pending checkpoint.
+    if gi_in.is_verity.load(Ordering::Acquire) && gi_in.is_inline_atomic.load(Ordering::Acquire) {
+        unsafe {
+            if dst_is_tx {
+                TxTable::put(dst_tx_ptr);
+            }
+            bindings::granfs_unlock_two_nondirectories(ino_in, ino_out);
+        }
+        return -(bindings::EOPNOTSUPP as i64);
+    }
     if gi_in.is_inline_atomic.load(Ordering::Acquire) {
         let pq = match gsb.begin_mutation() {
             Ok(pq) => pq,
             Err(e) => {
-                unsafe { bindings::granfs_unlock_two_nondirectories(ino_in, ino_out) };
+                unsafe {
+                    if dst_is_tx {
+                        TxTable::put(dst_tx_ptr);
+                    }
+                    bindings::granfs_unlock_two_nondirectories(ino_in, ino_out);
+                }
                 return e.to_errno() as i64;
             }
         };
         let pr = unsafe { promote_inline_to_extent(ino_in, gsb, gi_in) };
         drop(pq);
         if let Err(e) = pr {
-            unsafe { bindings::granfs_unlock_two_nondirectories(ino_in, ino_out) };
+            unsafe {
+                if dst_is_tx {
+                    TxTable::put(dst_tx_ptr);
+                }
+                bindings::granfs_unlock_two_nondirectories(ino_in, ino_out);
+            }
             let _ = gsb.post_mutation_flush();
             return e.to_errno() as i64;
         }
     }
     if ino_out != ino_in && gi_out.is_inline_atomic.load(Ordering::Acquire) {
-        let pq = match gsb.begin_mutation() {
-            Ok(pq) => pq,
-            Err(e) => {
-                unsafe { bindings::granfs_unlock_two_nondirectories(ino_in, ino_out) };
-                return e.to_errno() as i64;
+        let pq = if dst_is_tx {
+            None
+        } else {
+            match gsb.begin_mutation() {
+                Ok(pq) => Some(pq),
+                Err(e) => {
+                    unsafe {
+                        if dst_is_tx {
+                            TxTable::put(dst_tx_ptr);
+                        }
+                        bindings::granfs_unlock_two_nondirectories(ino_in, ino_out);
+                    }
+                    return e.to_errno() as i64;
+                }
             }
         };
         let pr = unsafe { promote_inline_to_extent(ino_out, gsb, gi_out) };
         drop(pq);
         if let Err(e) = pr {
-            unsafe { bindings::granfs_unlock_two_nondirectories(ino_in, ino_out) };
-            let _ = gsb.post_mutation_flush();
+            unsafe {
+                if dst_is_tx {
+                    TxTable::put(dst_tx_ptr);
+                }
+                bindings::granfs_unlock_two_nondirectories(ino_in, ino_out);
+            }
+            if !dst_is_tx {
+                let _ = gsb.post_mutation_flush();
+            }
             return e.to_errno() as i64;
         }
     }
     {
         let rc = unsafe { bindings::granfs_file_write_and_wait(file_in) };
         if rc < 0 {
-            unsafe { bindings::granfs_unlock_two_nondirectories(ino_in, ino_out) };
+            unsafe {
+                if dst_is_tx {
+                    TxTable::put(dst_tx_ptr);
+                }
+                bindings::granfs_unlock_two_nondirectories(ino_in, ino_out);
+            }
             return rc as i64;
         }
         if ino_out != ino_in {
             let rc_out = unsafe { bindings::granfs_file_write_and_wait(file_out) };
             if rc_out < 0 {
-                unsafe { bindings::granfs_unlock_two_nondirectories(ino_in, ino_out) };
+                unsafe {
+                    if dst_is_tx {
+                        TxTable::put(dst_tx_ptr);
+                    }
+                    bindings::granfs_unlock_two_nondirectories(ino_in, ino_out);
+                }
                 return rc_out as i64;
             }
         }
     }
 
-    let q = match gsb.begin_mutation() {
-        Ok(q) => q,
-        Err(e) => {
-            unsafe {
-                bindings::granfs_unlock_two_nondirectories(ino_in, ino_out);
+    let q = if dst_is_tx {
+        None
+    } else {
+        match gsb.begin_mutation() {
+            Ok(q) => Some(q),
+            Err(e) => {
+                unsafe {
+                    bindings::granfs_unlock_two_nondirectories(ino_in, ino_out);
+                }
+                return e.to_errno() as i64;
             }
-            return e.to_errno() as i64;
         }
     };
 
@@ -6342,7 +8226,11 @@ unsafe extern "C" fn granfs_remap_file_range(
         if ino_out != ino_in {
             let _ = gsb.ensure_gi_crcs_loaded(gi_out);
         }
-        let clone_birth_gen = gsb.current_birth_gen();
+        let clone_birth_gen = if dst_is_tx {
+            TX_REFLINK_BIRTH_GEN
+        } else {
+            gsb.current_birth_gen()
+        };
         let snap_res = gi_in.read(|m| -> Result {
             for ext in m.extents.iter() {
                 let es = ext.logical_offset;
@@ -6355,13 +8243,18 @@ unsafe extern "C" fn granfs_remap_file_range(
                 if ov_e > ov_s {
                     let skip = (ov_s - es) / BLOCK_SIZE_U64;
                     let blks = (ov_e - ov_s) / BLOCK_SIZE_U64;
-                    gsb.allocator.inc_ref(ext.phys_block + skip, blks)?;
+                    let pblk = ext.phys_block + skip;
+                    if dst_is_tx {
+                        gsb.allocator.pin_tx_ref(pblk, blks)?;
+                    } else {
+                        gsb.allocator.inc_ref(pblk, blks)?;
+                    }
                     if cloned
                         .push(
                             Extent {
                                 logical_offset: start_out + (ov_s - start_in),
                                 logical_len: blks * BLOCK_SIZE_U64,
-                                phys_block: ext.phys_block + skip,
+                                phys_block: pblk,
                                 phys_blocks: blks,
                                 birth_gen: clone_birth_gen,
                             },
@@ -6369,7 +8262,11 @@ unsafe extern "C" fn granfs_remap_file_range(
                         )
                         .is_err()
                     {
-                        let _ = gsb.allocator.dec_ref(ext.phys_block + skip, blks);
+                        if dst_is_tx {
+                            let _ = gsb.allocator.release_tx_pinned_range(pblk, blks);
+                        } else {
+                            let _ = gsb.allocator.dec_ref(pblk, blks);
+                        }
                         return Err(ENOMEM);
                     }
                 }
@@ -6380,7 +8277,13 @@ unsafe extern "C" fn granfs_remap_file_range(
         });
         if let Err(e) = snap_res {
             for &ext in cloned.iter() {
-                let _ = gsb.allocator.dec_ref(ext.phys_block, ext.phys_blocks);
+                if dst_is_tx {
+                    let _ = gsb
+                        .allocator
+                        .release_tx_pinned_range(ext.phys_block, ext.phys_blocks);
+                } else {
+                    let _ = gsb.allocator.dec_ref(ext.phys_block, ext.phys_blocks);
+                }
             }
             return Err(e);
         }
@@ -6421,13 +8324,24 @@ unsafe extern "C" fn granfs_remap_file_range(
             Ok(s) => s,
             Err(e) => {
                 for &ext in cloned.iter() {
-                    let _ = gsb.allocator.dec_ref(ext.phys_block, ext.phys_blocks);
+                    if dst_is_tx {
+                        let _ = gsb
+                            .allocator
+                            .release_tx_pinned_range(ext.phys_block, ext.phys_blocks);
+                    } else {
+                        let _ = gsb.allocator.dec_ref(ext.phys_block, ext.phys_blocks);
+                    }
                 }
                 return Err(e);
             }
         };
 
         let _ = unsafe { bindings::granfs_invalidate_inode_pages2((*ino_out).i_mapping) };
+        if dst_is_tx {
+            gsb.free_volatile_ranges(gi_out, old_freed.as_slice())?;
+            gsb.reflinks.fetch_add(1, Ordering::Relaxed);
+            return Ok(req_len);
+        }
         let wal_seq = match (|| -> Result<u64> {
             gsb.wal.append(WalOp::PunchOrZero {
                 ino: gi_out.ino,
@@ -6466,15 +8380,23 @@ unsafe extern "C" fn granfs_remap_file_range(
         Ok(req_len)
     })();
 
-    let need_sync = unsafe {
-        (((*file_out).f_flags & bindings::O_DSYNC) != 0)
-            || bindings::granfs_inode_is_sync(ino_out)
-    };
+    let need_sync = !dst_is_tx
+        && unsafe {
+            (((*file_out).f_flags & bindings::O_DSYNC) != 0)
+                || bindings::granfs_inode_is_sync(ino_out)
+        };
     drop(q);
     unsafe {
+        if dst_is_tx {
+            TxTable::put(dst_tx_ptr);
+        }
         bindings::granfs_unlock_two_nondirectories(ino_in, ino_out);
     }
-    let fin = gsb.post_mutation_flush();
+    let fin = if dst_is_tx {
+        Ok(())
+    } else {
+        gsb.post_mutation_flush()
+    };
     match res {
         Ok(n) => {
             if let Err(e) = fin {
@@ -6570,6 +8492,13 @@ unsafe extern "C" fn granfs_file_open(
     let gsb = unsafe { get_gsb((*inode).i_sb) };
     if gsb.is_shutdown() {
         return EIO.to_errno();
+    }
+    if !unsafe { (*inode).i_private.is_null() } {
+        let gi = unsafe { get_gi(inode) };
+        // SAFETY: `file` is valid during `f_op->open`.
+        if gi.is_verity.load(Ordering::Acquire) && unsafe { bindings::granfs_file_is_write(file) } {
+            return EACCES.to_errno();
+        }
     }
     unsafe {
         (*file).f_mode |= GRANFS_FMODE_CAN_ODIRECT | GRANFS_FMODE_NOWAIT;
@@ -7012,6 +8941,15 @@ unsafe extern "C" fn granfs_ioctl(
                 Err(e) => e.to_errno() as c_long,
             }
         }
+        // SAFETY: validated file/inode/sb pointers inside handlers.
+        GRANFS_IOC_ENABLE_VERITY => unsafe { granfs_ioctl_enable_verity(file, inode, gsb, arg) },
+        // SAFETY: validated inode/gsb pointers inside handler.
+        GRANFS_IOC_MEASURE_VERITY => unsafe { granfs_ioctl_measure_verity(inode, gsb, arg) },
+        // SAFETY: validated file/inode/gsb pointers inside TX ioctl handlers.
+        GRANFS_IOC_TX_BEGIN => unsafe { granfs_ioctl_tx_begin(file, inode, gsb, arg) },
+        GRANFS_IOC_TX_COMMIT => unsafe { granfs_ioctl_tx_commit(file, inode, gsb, arg) },
+        GRANFS_IOC_TX_ABORT => unsafe { granfs_ioctl_tx_abort(inode, gsb) },
+        GRANFS_IOC_TX_UNLINK => unsafe { granfs_ioctl_tx_unlink(inode, gsb, arg) },
         _ => ENOTTY.to_errno() as c_long,
     }
 }
@@ -7391,8 +9329,8 @@ fn set_dir_ephemeral(
     if gi.ino == ROOT_INO {
         return Err(EINVAL);
     }
-    if gi.is_ephemeral_child() {
-        return Err(EPERM);
+    if gi.is_ephemeral_child() || gi.is_tx_staged() {
+        return Err(EINVAL);
     }
     if enable {
         if gi.is_ephemeral_root() {
@@ -7557,7 +9495,9 @@ fn granfs_store_inode_xattr(
         return Err(EINVAL);
     }
     let is_ephem = gi.is_ephemeral_child();
-    if !is_ephem {
+    let is_tx = gi.is_tx_staged();
+    let is_non_wal = is_ephem || is_tx;
+    if !is_non_wal {
         gsb.ensure_gi_xattrs_loaded(gi)?;
     }
     let seq = gi.write(|m| -> Result<u64> {
@@ -7583,7 +9523,7 @@ fn granfs_store_inode_xattr(
                 GFP_KERNEL,
             )?;
         }
-        if is_ephem {
+        if is_non_wal {
             return Ok(0);
         }
         let seq = gsb
@@ -7596,14 +9536,14 @@ fn granfs_store_inode_xattr(
             .unwrap_or(0);
         Ok(seq)
     })?;
-    if !is_ephem {
+    if !is_non_wal {
         gsb.mark_dirty(gi, DIRTY_XATTR, seq);
     }
     Ok(())
 }
 
 fn granfs_remove_inode_xattr(gsb: &GranfsSb, gi: &GranfsInode, full_name: &[u8]) {
-    let is_ephem = gi.is_ephemeral_child();
+    let is_ephem = gi.is_ephemeral_child() || gi.is_tx_staged();
     if !is_ephem && gsb.ensure_gi_xattrs_loaded(gi).is_err() {
         return;
     }
@@ -7636,7 +9576,7 @@ fn dir_meta_insert(
 ) -> Result<(usize, Option<(u64, u8)>)> {
     let prev_deltas = m.dir_deltas.len();
     let seq = m.dir.next_seq;
-    let is_ephem = dir_gi.is_ephemeral();
+    let is_ephem = dir_gi.is_ephemeral() || dir_gi.is_tx_staged();
     if !is_ephem {
         let mut nv = KVec::with_capacity(name.len(), GFP_KERNEL)?;
         nv.extend_from_slice(name, GFP_KERNEL)?;
@@ -7674,7 +9614,7 @@ fn dir_meta_remove(
     name: &[u8],
 ) -> Result<(usize, u64)> {
     let prev_deltas = m.dir_deltas.len();
-    let is_ephem = dir_gi.is_ephemeral();
+    let is_ephem = dir_gi.is_ephemeral() || dir_gi.is_tx_staged();
     let mut nv = if !is_ephem {
         let mut v = KVec::with_capacity(name.len(), GFP_KERNEL)?;
         v.extend_from_slice(name, GFP_KERNEL)?;
@@ -7789,15 +9729,61 @@ unsafe fn granfs_create_common(
     let gsb = unsafe { get_gsb(sb) };
     let dir_gi = unsafe { get_gi(dir) };
     let parent_ephem = dir_gi.is_ephemeral();
-    let q = if parent_ephem {
-        gsb.check_ephemeral_inode_limit()?;
+    let parent_tx_id = dir_gi.tx_id.load(Ordering::Acquire);
+    let parent_tx = parent_tx_id != 0;
+    let tx_ptr_opt = if parent_tx {
+        let Some(tp) = gsb.tx_table.get(parent_tx_id) else {
+            return Err(estale_err());
+        };
+        // SAFETY: `tp` is refcounted by `tx_table.get`.
+        let open_ok = unsafe { (*tp).is_open() };
+        if !open_ok {
+            unsafe { TxTable::put(tp) };
+            return Err(estale_err());
+        }
+        Some(tp)
+    } else {
+        None
+    };
+    let q = if parent_ephem || parent_tx {
+        if parent_ephem {
+            if let Err(e) = gsb.check_ephemeral_inode_limit() {
+                return Err(e);
+            }
+        } else if let Some(tp) = tx_ptr_opt {
+            if let Err(e) = unsafe { (*tp).try_reserve_inode() } {
+                unsafe { TxTable::put(tp) };
+                return Err(e);
+            }
+        }
         None
     } else {
-        gsb.check_inode_limit()?;
+        if let Err(e) = gsb.check_inode_limit() {
+            return Err(e);
+        }
         if gsb.next_ino.load(Ordering::Relaxed) > format::MAX_REAL_INO {
             return Err(ENOSPC);
         }
         Some(gsb.begin_mutation()?)
+    };
+    struct TxInodeSlotGuard {
+        tp: *mut TxState,
+        active: bool,
+    }
+    impl Drop for TxInodeSlotGuard {
+        fn drop(&mut self) {
+            if self.active && !self.tp.is_null() {
+                // SAFETY: guard owns the reserved slot and `tx_table.get` ref until disarmed.
+                unsafe {
+                    (*self.tp).release_inode_slot();
+                    TxTable::put(self.tp);
+                }
+            }
+        }
+    }
+    let mut tx_slot_guard = TxInodeSlotGuard {
+        tp: tx_ptr_opt.unwrap_or(ptr::null_mut()),
+        active: tx_ptr_opt.is_some(),
     };
 
     if let Some(target) = sym_target {
@@ -7863,7 +9849,28 @@ unsafe fn granfs_create_common(
             return Err(e);
         }
     };
-    if parent_ephem {
+    if let Some(tp) = tx_ptr_opt {
+        if let Err(e) = unsafe { (*tp).record_staged_ino(ino) } {
+            unsafe {
+                GranfsInode::dec_ref(child_gi);
+                if !default_acl.is_null() {
+                    bindings::granfs_posix_acl_release(default_acl);
+                }
+                if !access_acl.is_null() {
+                    bindings::granfs_posix_acl_release(access_acl);
+                }
+            }
+            return Err(e);
+        }
+        unsafe {
+            (*child_gi).tx_id.store(parent_tx_id, Ordering::Release);
+            (*child_gi).dir_loaded.store(true, Ordering::Release);
+            (*child_gi).xattrs_loaded.store(true, Ordering::Release);
+            (*child_gi).crcs_loaded.store(true, Ordering::Release);
+            TxTable::put(tp);
+        }
+        tx_slot_guard.active = false;
+    } else if parent_ephem {
         unsafe {
             (*child_gi).ephemeral_state.store(EPHEM_CHILD, Ordering::Release);
             (*child_gi).dir_loaded.store(true, Ordering::Release);
@@ -7951,7 +9958,7 @@ unsafe fn granfs_create_common(
         };
         // Emit CreateSpecial BEFORE any ACL/security xattr WAL records so replay finds the inode!
         // Leave VFS `i_nlink = 1` until `d_tmpfile` succeeds because `d_tmpfile` calls `drop_nlink`.
-        if !parent_ephem {
+        if !parent_ephem && !parent_tx {
             if let Err(e) = gsb.wal.append(WalOp::CreateSpecial {
                 ino,
                 mode: final_mode,
@@ -7986,7 +9993,7 @@ unsafe fn granfs_create_common(
                     gsb.wal.current_seq(),
                 );
             }
-        } else {
+        } else if parent_ephem {
             gsb.ephemeral_inode_count.fetch_add(1, Ordering::Relaxed);
         }
         unsafe {
@@ -8028,7 +10035,7 @@ unsafe fn granfs_create_common(
 
     let dtype = GranfsInode::mode_to_dtype(mode as u32);
     let now = Timestamp::now();
-    let exists_on_disk = if !parent_ephem && !dir_gi.dir_loaded.load(Ordering::Acquire) {
+    let exists_on_disk = if !parent_ephem && !parent_tx && !dir_gi.dir_loaded.load(Ordering::Acquire) {
         lookup_dir_entry_v3(
             &gsb.metacache,
             gsb.bdev,
@@ -8046,7 +10053,7 @@ unsafe fn granfs_create_common(
     } else {
         dir_gi.write(
             |m| -> Result<(usize, (u32, Timestamp, Timestamp), (u32, u32, u32, u32, u64))> {
-                if (parent_ephem || dir_gi.dir_loaded.load(Ordering::Acquire))
+                if (parent_ephem || parent_tx || dir_gi.dir_loaded.load(Ordering::Acquire))
                     && m.dir.lookup(name).is_some()
                 {
                     return Err(EEXIST);
@@ -8088,7 +10095,7 @@ unsafe fn granfs_create_common(
     let final_uid = unsafe { bindings::granfs_inode_uid(vfs_child) };
     let final_gid = unsafe { bindings::granfs_inode_gid(vfs_child) };
     let child_ts = unsafe { (*child_gi).read(|m| m.mtime) };
-    let wal_res = if parent_ephem {
+    let wal_res = if parent_ephem || parent_tx {
         Ok(0u64)
     } else if rdev != 0 {
         gsb.wal.append_batch(&[
@@ -8200,7 +10207,7 @@ unsafe fn granfs_create_common(
         return Err(e);
     }
 
-    if !parent_ephem {
+    if !parent_ephem && !parent_tx {
         let wal_seq = gsb.wal.current_seq();
         gsb.live_inode_count.fetch_add(1, Ordering::Relaxed);
         let mut cflags = DIRTY_NEW | DIRTY_ATTR;
@@ -8215,7 +10222,8 @@ unsafe fn granfs_create_common(
             DIRTY_DIR | if is_dir { DIRTY_ATTR } else { 0 },
             wal_seq,
         );
-    } else {
+        gsb.bump_dir_tx_gen(dir_gi);
+    } else if parent_ephem {
         gsb.ephemeral_inode_count.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -8420,10 +10428,12 @@ unsafe extern "C" fn granfs_link(
     let target = unsafe { bindings::granfs_d_inode(old_dentry) };
     let target_gi = unsafe { get_gi(target) };
     let dir_gi = unsafe { get_gi(dir) };
-    if target_gi.is_ephemeral() != dir_gi.is_ephemeral() {
+    if target_gi.is_ephemeral() != dir_gi.is_ephemeral()
+        || target_gi.tx_id.load(Ordering::Acquire) != dir_gi.tx_id.load(Ordering::Acquire)
+    {
         return -(bindings::EXDEV as c_int);
     }
-    let is_ephem = dir_gi.is_ephemeral();
+    let is_ephem = dir_gi.is_ephemeral() || dir_gi.is_tx_staged();
     let name = unsafe { dentry_name_slice(dentry) };
     if validate_name(name).is_err() {
         return EINVAL.to_errno();
@@ -8532,6 +10542,7 @@ unsafe extern "C" fn granfs_link(
                     let seq = gsb.wal.current_seq();
                     gsb.mark_dirty(dir_gi, DIRTY_DIR | DIRTY_ATTR, seq);
                     gsb.mark_dirty(target_gi, DIRTY_ATTR, seq);
+                    gsb.bump_dir_tx_gen(dir_gi);
                 }
                 unsafe {
                     bindings::granfs_inc_nlink(target);
@@ -8566,7 +10577,7 @@ unsafe extern "C" fn granfs_unlink(
     let name = unsafe { dentry_name_slice(dentry) };
     let dtype = GranfsInode::mode_to_dtype(unsafe { (*child).i_mode as u32 });
 
-    let is_ephem = child_gi.is_ephemeral_child();
+    let is_ephem = child_gi.is_ephemeral_child() || child_gi.is_tx_staged();
     let q = if is_ephem {
         None
     } else {
@@ -8650,6 +10661,7 @@ unsafe extern "C" fn granfs_unlink(
     if !is_ephem {
         let wal_seq = gsb.wal.current_seq();
         gsb.mark_dirty(dir_gi, DIRTY_DIR | DIRTY_ATTR, wal_seq);
+        gsb.bump_dir_tx_gen(dir_gi);
         if nlink == 0 {
             gsb.orphan_count.fetch_add(1, Ordering::Relaxed);
             gsb.mark_dirty(child_gi, DIRTY_ATTR | DIRTY_ORPHAN, wal_seq);
@@ -8678,7 +10690,7 @@ unsafe extern "C" fn granfs_rmdir(
     let dir_gi = unsafe { get_gi(dir) };
     let child = unsafe { bindings::granfs_d_inode(dentry) };
     let child_gi = unsafe { get_gi(child) };
-    let is_ephem = child_gi.is_ephemeral_child();
+    let is_ephem = child_gi.is_ephemeral_child() || child_gi.is_tx_staged();
     let nonempty = if is_ephem {
         Ok(child_gi.read(|m| !m.dir.is_empty()))
     } else {
@@ -8803,6 +10815,7 @@ unsafe extern "C" fn granfs_rmdir(
         gsb.orphan_count.fetch_add(1, Ordering::Relaxed);
         gsb.mark_dirty(dir_gi, DIRTY_DIR | DIRTY_ATTR, wal_seq);
         gsb.mark_dirty(child_gi, DIRTY_ATTR | DIRTY_ORPHAN, wal_seq);
+        gsb.bump_dir_tx_gen(dir_gi);
     }
     unsafe {
         bindings::granfs_drop_nlink(dir);
@@ -8833,10 +10846,12 @@ unsafe extern "C" fn granfs_rename(
     let gsb = unsafe { get_gsb(sb) };
     let old_gi = unsafe { get_gi(old_dir) };
     let new_gi = unsafe { get_gi(new_dir) };
-    if old_gi.is_ephemeral() != new_gi.is_ephemeral() {
+    if old_gi.is_ephemeral() != new_gi.is_ephemeral()
+        || old_gi.tx_id.load(Ordering::Acquire) != new_gi.tx_id.load(Ordering::Acquire)
+    {
         return -(bindings::EXDEV as c_int);
     }
-    let is_ephem = old_gi.is_ephemeral();
+    let is_ephem = old_gi.is_ephemeral() || old_gi.is_tx_staged();
     let src_inode = unsafe { bindings::granfs_d_inode(old_dentry) };
     let dst_inode = unsafe { bindings::granfs_d_inode(new_dentry) };
     let old_name = unsafe { dentry_name_slice(old_dentry) };
@@ -9059,8 +11074,10 @@ unsafe extern "C" fn granfs_rename(
             if !is_ephem {
                 let seq = gsb.wal.current_seq();
                 gsb.mark_dirty(old_gi, DIRTY_DIR | DIRTY_ATTR, seq);
+                gsb.bump_dir_tx_gen(old_gi);
                 if !same_dir {
                     gsb.mark_dirty(new_gi, DIRTY_DIR | DIRTY_ATTR, seq);
+                    gsb.bump_dir_tx_gen(new_gi);
                 }
                 gsb.mark_dirty(src_gi, DIRTY_ATTR, seq);
                 gsb.mark_dirty(dst_gi, DIRTY_ATTR, seq);
@@ -9111,7 +11128,7 @@ unsafe extern "C" fn granfs_rename(
         dst_is_dir = (dmode_raw & (bindings::S_IFMT as u32)) == (bindings::S_IFDIR as u32);
         dst_dt = GranfsInode::mode_to_dtype(dmode_raw);
         if dst_is_dir {
-            let nonempty = if dst_gi.is_ephemeral_child() {
+            let nonempty = if dst_gi.is_ephemeral_child() || dst_gi.is_tx_staged() {
                 Ok(dst_gi.read(|m| !m.dir.is_empty()))
             } else {
                 dir_has_any_entry_v3(
@@ -9360,8 +11377,10 @@ unsafe extern "C" fn granfs_rename(
     if !is_ephem {
         let wal_seq = gsb.wal.current_seq();
         gsb.mark_dirty(old_gi, DIRTY_DIR | DIRTY_ATTR, wal_seq);
+        gsb.bump_dir_tx_gen(old_gi);
         if !same_dir {
             gsb.mark_dirty(new_gi, DIRTY_DIR | DIRTY_ATTR, wal_seq);
+            gsb.bump_dir_tx_gen(new_gi);
         }
         gsb.mark_dirty(src_gi, DIRTY_ATTR, wal_seq);
         if let Some((_, _, _, dnlink, _, _, _, _, _, _, _)) = dst_attr {
@@ -9421,6 +11440,9 @@ unsafe extern "C" fn granfs_setattr(
     let gsb = unsafe { get_gsb((*inode).i_sb) };
     let gi = unsafe { get_gi(inode) };
     let valid = unsafe { (*attr).ia_valid };
+    if gi.is_verity.load(Ordering::Acquire) && (valid & bindings::ATTR_SIZE) != 0 {
+        return EACCES.to_errno();
+    }
     let mut size_changed = false;
     if (valid & bindings::ATTR_SIZE) != 0 {
         let new_sz = unsafe { (*attr).ia_size as u64 };
@@ -9430,8 +11452,22 @@ unsafe extern "C" fn granfs_setattr(
         unsafe { bindings::granfs_inode_dio_wait(inode) };
     }
     let is_ephem_child = gi.is_ephemeral_child();
+    let is_tx = gi.is_tx_staged();
+    let is_non_wal = is_ephem_child || is_tx;
+    if is_tx {
+        let tx_id = gi.tx_id.load(Ordering::Acquire);
+        let Some(tp) = gsb.tx_table.get(tx_id) else {
+            return estale_err().to_errno();
+        };
+        // SAFETY: `tp` refcount is held by `tx_table.get`.
+        let ok = unsafe { (*tp).is_open() };
+        unsafe { TxTable::put(tp) };
+        if !ok {
+            return estale_err().to_errno();
+        }
+    }
     let is_ephem_root = gi.is_ephemeral_root();
-    let q = if is_ephem_child {
+    let q = if is_non_wal {
         None
     } else {
         match gsb.begin_mutation() {
@@ -9479,7 +11515,7 @@ unsafe extern "C" fn granfs_setattr(
                             }
                         });
                     }
-                    if !is_ephem_child {
+                    if !is_non_wal {
                         let still_inline = gi.is_inline_atomic.load(Ordering::Acquire);
                         let mut extra_flags = DIRTY_ATTR;
                         if still_inline {
@@ -9517,7 +11553,7 @@ unsafe extern "C" fn granfs_setattr(
                 unsafe { bindings::granfs_truncate_setsize(inode, new_sz as i64) };
                 let mut old_freed: KVec<(u64, u64, u64)> = KVec::new();
                 let mut tail_cow: Option<(u64, u64, Option<u32>)> = None;
-                let birth_gen = if is_ephem_child { 0 } else { gsb.current_birth_gen() };
+                let birth_gen = if is_non_wal { 0 } else { gsb.current_birth_gen() };
                 if new_sz < old_sz {
                     let tail_rem = (new_sz % BLOCK_SIZE_U64) as usize;
                     if tail_rem > 0 {
@@ -9572,8 +11608,8 @@ unsafe extern "C" fn granfs_setattr(
                     });
                     if let Err(e) = splice_res {
                         if let Some((_, np, _)) = tail_cow {
-                            if is_ephem_child {
-                                let _ = gsb.allocator.free_ephemeral(np, 1);
+                            if is_non_wal {
+                                let _ = gsb.free_volatile(gi, np, 1);
                             } else {
                                 let _ = gsb.allocator.dec_ref(np, 1);
                             }
@@ -9587,7 +11623,7 @@ unsafe extern "C" fn granfs_setattr(
                         unsafe { (*inode).i_blocks = stat_blocks_from_meta(m) };
                         (m.mode, m.uid, m.gid, m.nlink)
                     });
-                    if !is_ephem_child {
+                    if !is_non_wal {
                         gsb.wal.append(WalOp::UpdateAttr {
                             ino: gi.ino,
                             mode: attr.0,
@@ -9600,8 +11636,8 @@ unsafe extern "C" fn granfs_setattr(
                     }
                 }
 
-                if is_ephem_child {
-                    return gsb.free_ephemeral_ranges(old_freed.as_slice());
+                if is_non_wal {
+                    return gsb.free_volatile_ranges(gi, old_freed.as_slice());
                 }
                 if new_sz < old_sz {
                     gsb.wal.append(WalOp::Truncate {
@@ -9663,7 +11699,7 @@ unsafe extern "C" fn granfs_setattr(
         (m.mode, m.uid, m.gid, m.nlink, m.size)
     });
     gi.times_dirty.store(false, Ordering::Release);
-    if is_ephem_child {
+    if is_non_wal {
         return 0;
     }
     let disk_nlink = if is_ephem_root { 2 } else { nlink };
@@ -9708,7 +11744,7 @@ unsafe extern "C" fn granfs_getattr(
     unsafe { bindings::granfs_generic_fillattr(idmap, request_mask, inode, stat) };
     if !unsafe { (*inode).i_private.is_null() } {
         let gi = unsafe { get_gi(inode) };
-        let fl = gi.read(|m| m.fs_flags & GRANFS_SUPPORTED_FS_FLAGS);
+        let fl = gi.read(|m| m.fs_flags & GRANFS_REPORTED_FS_FLAGS);
         unsafe { bindings::granfs_statx_set_fs_flags(stat, fl) };
         if !gi.is_inline_atomic.load(Ordering::Acquire) {
             let pending = gi.pending_new_blks.load(Ordering::Relaxed);
@@ -10136,7 +12172,7 @@ unsafe extern "C" fn granfs_xattr_set(
         };
     }
 
-    let is_ephem = gi.is_ephemeral_child();
+    let is_ephem = gi.is_ephemeral_child() || gi.is_tx_staged();
     if !is_ephem {
         if let Err(e) = gsb.ensure_gi_xattrs_loaded(gi) {
             return e.to_errno();
@@ -10272,7 +12308,7 @@ unsafe extern "C" fn granfs_set_acl(
         }
     }
 
-    let is_ephem = gi.is_ephemeral_child();
+    let is_ephem = gi.is_ephemeral_child() || gi.is_tx_staged();
     let q = if is_ephem {
         None
     } else {
@@ -10349,7 +12385,7 @@ unsafe extern "C" fn granfs_fileattr_get(
         return ENOTTY.to_errno();
     }
     let gi = unsafe { get_gi(inode) };
-    let fl = gi.read(|m| m.fs_flags & GRANFS_SUPPORTED_FS_FLAGS);
+    let fl = gi.read(|m| m.fs_flags & GRANFS_REPORTED_FS_FLAGS);
     unsafe { bindings::granfs_fileattr_fill_flags(fa, fl) };
     0
 }
@@ -10368,11 +12404,17 @@ unsafe extern "C" fn granfs_fileattr_set(
     }
     let gsb = unsafe { get_gsb((*inode).i_sb) };
     let gi = unsafe { get_gi(inode) };
-    let new_fl = unsafe { (*fa).flags };
+    let old_verity = gi.is_verity.load(Ordering::Acquire);
+    let raw_new_fl = unsafe { (*fa).flags };
+    let req_verity = (raw_new_fl & INODE_F_VERITY) != 0;
+    if req_verity != old_verity {
+        return -(bindings::EOPNOTSUPP as c_int);
+    }
+    let new_fl = raw_new_fl & !INODE_F_VERITY;
     if (new_fl & !GRANFS_SUPPORTED_FS_FLAGS) != 0 {
         return -(bindings::EOPNOTSUPP as c_int);
     }
-    let is_ephem = gi.is_ephemeral_child();
+    let is_ephem = gi.is_ephemeral_child() || gi.is_tx_staged();
     let q = if is_ephem {
         None
     } else {
@@ -10381,17 +12423,17 @@ unsafe extern "C" fn granfs_fileattr_set(
             Err(e) => return e.to_errno(),
         }
     };
+    let merged_fl = gi.write(|m| {
+        let fl = (m.fs_flags & (GRANFS_INTERNAL_FS_FLAGS | INODE_F_VERITY)) | new_fl;
+        m.fs_flags = fl;
+        fl
+    });
     unsafe {
-        apply_fs_flags_to_vfs(inode, new_fl);
+        apply_fs_flags_to_vfs(inode, merged_fl);
         bindings::granfs_inode_touch_ctime(inode);
     }
     let (_, _, ctime) = unsafe { read_vfs_times(inode) };
-    let merged_fl = gi.write(|m| {
-        let fl = (m.fs_flags & GRANFS_INTERNAL_FS_FLAGS) | new_fl;
-        m.fs_flags = fl;
-        m.ctime = ctime;
-        fl
-    });
+    gi.write(|m| m.ctime = ctime);
     if is_ephem {
         return 0;
     }
@@ -10470,6 +12512,7 @@ unsafe extern "C" fn granfs_dir_fsync(
     }
     let gi = unsafe { get_gi(inode) };
     if gi.is_ephemeral_child()
+        || gi.is_tx_staged()
         || (gi.is_ephemeral_root()
             && gi.dirty_flags.load(Ordering::Acquire) == 0
             && !gi.times_dirty.load(Ordering::Acquire))
@@ -10498,6 +12541,1384 @@ static GRANFS_DIR_FOPS: SyncFops = SyncFops({
     f.fsync = Some(granfs_dir_fsync);
     f
 });
+
+// =============================================================================
+// Arbitrary-Directory Atomic Transactions (`GRANFS_IOC_TX_*`)
+// =============================================================================
+
+unsafe extern "C" fn granfs_tx_root_release(
+    inode: *mut bindings::inode,
+    _file: *mut bindings::file,
+) -> c_int {
+    if !inode.is_null() && !unsafe { (*inode).i_private.is_null() } {
+        let gsb = unsafe { get_gsb((*inode).i_sb) };
+        let gi = unsafe { get_gi(inode) };
+        let tx_id = gi.tx_id.load(Ordering::Acquire);
+        if tx_id != 0 {
+            if let Some(tp) = gsb.tx_table.get(tx_id) {
+                // SAFETY: `tp` is refcounted by `tx_table.get` and released below.
+                unsafe {
+                    let st = (*tp).state.load(Ordering::Acquire);
+                    if st == TX_STATE_COMMITTED {
+                        let d = (*tp).staging_dentry.swap(ptr::null_mut(), Ordering::AcqRel);
+                        if !d.is_null() {
+                            bindings::granfs_shrink_dcache_parent(d);
+                            bindings::granfs_dput(d);
+                        }
+                        if let Some(rm) = gsb.tx_table.remove(tx_id) {
+                            TxTable::put(rm);
+                        }
+                    } else {
+                        granfs_tx_abort_and_reclaim(gsb, tp, true);
+                    }
+                    TxTable::put(tp);
+                }
+            }
+        }
+    }
+    0
+}
+
+static GRANFS_TX_ROOT_FOPS: SyncFops = SyncFops({
+    let mut f: bindings::file_operations = unsafe { core::mem::zeroed() };
+    f.llseek = Some(bindings::generic_file_llseek);
+    f.read = Some(bindings::generic_read_dir);
+    f.iterate_shared = Some(granfs_dir_iterate);
+    f.unlocked_ioctl = Some(granfs_ioctl);
+    f.fsync = Some(granfs_dir_fsync);
+    f.release = Some(granfs_tx_root_release);
+    f
+});
+
+unsafe fn granfs_tx_abort_and_reclaim(
+    gsb: &GranfsSb,
+    tx_ptr: *mut TxState,
+    remove_from_table: bool,
+) {
+    let tx = unsafe { &*tx_ptr };
+    let (staged_inos, dentry_ptr) = tx.write_inner(|inner| {
+        let cur = tx.state.load(Ordering::Acquire);
+        if cur == TX_STATE_COMMITTED || cur == TX_STATE_ABORTED {
+            return (KVVec::new(), ptr::null_mut());
+        }
+        tx.state.store(TX_STATE_ABORTED, Ordering::Release);
+        let s = core::mem::take(&mut inner.staged_ino_list);
+        inner.whiteouts.clear();
+        let d = tx.staging_dentry.swap(ptr::null_mut(), Ordering::AcqRel);
+        (s, d)
+    });
+    if !dentry_ptr.is_null() {
+        // SAFETY: `dentry_ptr` ref was transferred from `granfs_tx_prep_dir_fd`.
+        unsafe {
+            bindings::granfs_shrink_dcache_parent(dentry_ptr);
+            bindings::granfs_dput(dentry_ptr);
+        }
+    }
+    let skip_ilookup = gsb.unmounting.load(Ordering::Acquire);
+    for &ino in staged_inos.iter() {
+        if !skip_ilookup {
+            // Cancel dirty buffered folios & drain DIO before reclaiming `tx_runs` and `pending_alloc_blks`.
+            // SAFETY: no GRANFS locks are held here (`op_rwsem` was released above).
+            unsafe { bindings::granfs_tx_discard_pagecache_if_cached(gsb.sb_ptr, ino) };
+        }
+        if let Some(p) = gsb.get_inode(ino) {
+            let mut freed_bytes = 0u64;
+            unsafe {
+                (*p).pending_new_blks.store(0, Ordering::Release);
+                let rem_pending = (*p).pending_alloc_blks.swap(0, Ordering::AcqRel);
+                if rem_pending > 0 {
+                    let _ = gsb.pending_alloc_blks.try_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |cur| Some(cur.saturating_sub(rem_pending)),
+                    );
+                }
+                (*p).write(|m| {
+                    if m.is_inline && !m.inline_data.is_empty() {
+                        gsb.inline_ram_used
+                            .fetch_sub(m.inline_data.len() as u64, Ordering::Relaxed);
+                        m.inline_data.clear();
+                    }
+                    for ext in m.extents.iter() {
+                        if ext.birth_gen == TX_REFLINK_BIRTH_GEN {
+                            let _ = gsb
+                                .allocator
+                                .release_tx_pinned_range(ext.phys_block, ext.phys_blocks);
+                        } else {
+                            let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+                            freed_bytes = freed_bytes
+                                .saturating_add(ext.phys_blocks.saturating_mul(BLOCK_SIZE_U64));
+                        }
+                    }
+                    for ext in m.verity_extents.iter() {
+                        for b in 0..ext.phys_blocks {
+                            gsb.metacache.invalidate_block(ext.phys_block + b);
+                        }
+                        let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+                        freed_bytes = freed_bytes
+                            .saturating_add(ext.phys_blocks.saturating_mul(BLOCK_SIZE_U64));
+                    }
+                    m.extents.clear();
+                    m.verity_extents.clear();
+                    m.verity_root = None;
+                    m.block_crcs.clear();
+                    m.dir.clear();
+                    m.nlink = 0;
+                });
+                tx.release_bytes(freed_bytes);
+                gsb.remove_inode(ino);
+                GranfsInode::dec_ref(p);
+            }
+        }
+    }
+    if let Some(p) = gsb.get_inode(tx.staging_root_ino) {
+        unsafe {
+            (*p).write(|m| {
+                m.dir.clear();
+                m.nlink = 0;
+            });
+            gsb.remove_inode(tx.staging_root_ino);
+            GranfsInode::dec_ref(p);
+        }
+    }
+    if remove_from_table {
+        if let Some(rm) = gsb.tx_table.remove(tx.tx_id) {
+            unsafe { TxTable::put(rm) };
+        }
+    } else {
+        gsb.tx_table.refresh_stats();
+    }
+}
+
+fn tx_find_or_push_cap<'a>(
+    gsb: &GranfsSb,
+    ino: u64,
+    captured_inos: &mut KVVec<u64>,
+    captured: &'a mut KVVec<CapturedDirtyInode>,
+) -> Result<usize> {
+    if let Some(idx) = captured.iter().position(|c| c.ino == ino) {
+        return Ok(idx);
+    }
+    let Some(p) = gsb.get_inode(ino) else {
+        return Err(ENOENT);
+    };
+    let cap = unsafe {
+        let res = (*p).read(|m| -> Result<CapturedDirtyInode> {
+            Ok(CapturedDirtyInode {
+                ino,
+                flags: DIRTY_ATTR,
+                mode: m.mode,
+                uid: m.uid,
+                gid: m.gid,
+                nlink: m.nlink,
+                rdev: m.rdev,
+                fs_flags: m.fs_flags,
+                size: m.size,
+                atime: m.atime,
+                mtime: m.mtime,
+                ctime: m.ctime,
+                is_inline: m.is_inline,
+                has_xattrs: if (*p).xattrs_loaded.load(Ordering::Acquire) {
+                    !m.xattrs.is_empty()
+                } else {
+                    true
+                },
+                has_crcs: if (*p).crcs_loaded.load(Ordering::Acquire) {
+                    !m.block_crcs.is_empty()
+                } else {
+                    true
+                },
+                has_verity: m.verity_root.is_some(),
+                dir_next_seq: m.dir.next_seq,
+                extent_count_hint: m.extents.len() as u32,
+                inline_data: KVec::new(),
+                extents: KVec::new(),
+                crc_dirty_all: false,
+                dirty_crc_chunks: KVec::new(),
+                dir_deltas: KVVec::new(),
+                symlink: KVec::new(),
+                xattrs: KVec::new(),
+                verity_root: m.verity_root,
+                verity_extents: KVec::new(),
+            })
+        });
+        GranfsInode::dec_ref(p);
+        res?
+    };
+    let idx = captured.len();
+    captured_inos.push(ino, GFP_KERNEL)?;
+    captured.push(cap, GFP_KERNEL)?;
+    Ok(idx)
+}
+
+#[inline(never)]
+fn plan_tx_commit(
+    gsb: &GranfsSb,
+    tx: &TxState,
+    commit_birth_gen: u64,
+    commit_now: Timestamp,
+    captured_inos: &mut KVVec<u64>,
+    captured: &mut KVVec<CapturedDirtyInode>,
+    all_deleted: &mut KVVec<u64>,
+) -> Result<TxCommitPlan> {
+    let _nofs = NofsGuard::new();
+    let mut plan = TxCommitPlan::new();
+
+    // Virtual overlays kept strictly local during dry-run (zero mutation on failure).
+    // `(dir_ino, name, removed_or_replaced, new_child_ino_and_dtype)`
+    struct VirtEntry {
+        dir_ino: u64,
+        name: KVec<u8>,
+        child: Option<(u64, u8)>,
+    }
+    let mut virt_entries: KVVec<VirtEntry> = KVVec::new();
+    let mut virt_nlink: KVVec<(u64, u32)> = KVVec::new();
+    let mut virt_next_seq: KVVec<(u64, u64)> = KVVec::new();
+    let mut virt_dir_count: KVVec<(u64, u64)> = KVVec::new();
+
+    let lookup_live_dir = |dir_ino: u64| -> Result<*mut GranfsInode> {
+        let p = gsb.get_or_fault_inode(dir_ino)?;
+        unsafe {
+            let ok = (*p).read(|m| {
+                m.nlink > 0
+                    && ((*m).mode & (bindings::S_IFMT as u32)) == (bindings::S_IFDIR as u32)
+            });
+            if !ok || (*p).is_ephemeral() || (*p).is_tx_staged() {
+                GranfsInode::dec_ref(p);
+                return Err(estale_err());
+            }
+            if (*p).tx_gen.load(Ordering::Acquire) > tx.snapshot_dir_seq {
+                GranfsInode::dec_ref(p);
+                return Err(EAGAIN);
+            }
+            if let Err(e) = gsb.ensure_gi_dir_loaded(&*p) {
+                GranfsInode::dec_ref(p);
+                return Err(e);
+            }
+        }
+        Ok(p)
+    };
+
+    let get_virt_nlink = |ino: u64, vn: &mut KVVec<(u64, u32)>| -> Result<u32> {
+        if let Some(&(_, nl)) = vn.iter().find(|&&(k, _)| k == ino) {
+            return Ok(nl);
+        }
+        let p = gsb.get_or_fault_inode(ino)?;
+        let nl = unsafe { (*p).read(|m| m.nlink) };
+        unsafe { GranfsInode::dec_ref(p) };
+        vn.push((ino, nl), GFP_KERNEL)?;
+        Ok(nl)
+    };
+    let set_virt_nlink = |ino: u64, val: u32, vn: &mut KVVec<(u64, u32)>| -> Result {
+        if let Some(slot) = vn.iter_mut().find(|(k, _)| *k == ino) {
+            slot.1 = val;
+            return Ok(());
+        }
+        vn.push((ino, val), GFP_KERNEL)?;
+        Ok(())
+    };
+    let touch_live_dir = |dir_ino: u64,
+                          touched: &mut KVVec<u64>,
+                          vseq: &mut KVVec<(u64, u64)>,
+                          vcnt: &mut KVVec<(u64, u64)>|
+     -> Result {
+        if !touched.iter().any(|&d| d == dir_ino) {
+            let p = lookup_live_dir(dir_ino)?;
+            let (nseq, cnt) = unsafe { (*p).read(|m| (m.dir.next_seq, m.dir.count as u64)) };
+            unsafe { GranfsInode::dec_ref(p) };
+            touched.push(dir_ino, GFP_KERNEL)?;
+            vseq.push((dir_ino, nseq), GFP_KERNEL)?;
+            vcnt.push((dir_ino, cnt), GFP_KERNEL)?;
+        }
+        Ok(())
+    };
+    let alloc_virt_seq = |dir_ino: u64, vseq: &mut KVVec<(u64, u64)>| -> Result<u64> {
+        if let Some(slot) = vseq.iter_mut().find(|(d, _)| *d == dir_ino) {
+            let s = slot.1;
+            slot.1 = s.saturating_add(1);
+            return Ok(s);
+        }
+        Err(EIO)
+    };
+    let virt_lookup =
+        |dir_ino: u64, name: &[u8], ve: &KVVec<VirtEntry>| -> Result<Option<(u64, u8)>> {
+            for e in ve.iter().rev() {
+                if e.dir_ino == dir_ino && e.name.as_slice() == name {
+                    return Ok(e.child);
+                }
+            }
+            let p = lookup_live_dir(dir_ino)?;
+            let res = unsafe {
+                (*p).read(|m| {
+                    m.dir
+                        .lookup_with_dtype(name)
+                        .map(|(c, dt)| (c, dt))
+                })
+            };
+            unsafe { GranfsInode::dec_ref(p) };
+            Ok(res)
+        };
+    let record_live_drop = |ino: u64,
+                            is_dir: bool,
+                            vn: &mut KVVec<(u64, u32)>,
+                            plan: &mut TxCommitPlan|
+     -> Result {
+        let cur = get_virt_nlink(ino, vn)?;
+        let next = if is_dir { 0 } else { cur.saturating_sub(1) };
+        set_virt_nlink(ino, next, vn)?;
+        if let Some(existing) = plan.nlink_updates.iter_mut().find(|u| u.ino == ino) {
+            existing.new_nlink = next;
+            existing.is_orphan = next == 0;
+        } else {
+            plan.nlink_updates.push(
+                TxInodeNlinkSync {
+                    ino,
+                    new_nlink: next,
+                    is_orphan: next == 0,
+                    is_dir,
+                },
+                GFP_KERNEL,
+            )?;
+        }
+        Ok(())
+    };
+
+    // 1. Validate root target directory D (and pin in touched_live_dirs).
+    touch_live_dir(
+        tx.target_dir_ino,
+        &mut plan.touched_live_dirs,
+        &mut virt_next_seq,
+        &mut virt_dir_count,
+    )?;
+
+    // 2. Process whiteouts sorted deepest-first (`path_depth` descending).
+    let mut wo_order: KVVec<(usize, usize)> = KVVec::new();
+    tx.read_inner(|inner| -> Result {
+        for (idx, wo) in inner.whiteouts.iter().enumerate() {
+            wo_order.push((path_depth(wo.rel_path.as_slice()), idx), GFP_KERNEL)?;
+        }
+        Ok(())
+    })?;
+    crate::format::heap_sort_by(wo_order.as_mut_slice(), |a, b| b.0.cmp(&a.0));
+
+    let mut whiteout_buf: KVec<u8> = KVec::new();
+    let mut wo_flags = 0u32;
+    for &(_, idx) in wo_order.iter() {
+        whiteout_buf.clear();
+        tx.read_inner(|inner| -> Result {
+            if let Some(wo) = inner.whiteouts.get(idx) {
+                whiteout_buf.extend_from_slice(wo.rel_path.as_slice(), GFP_KERNEL)?;
+                wo_flags = wo.flags;
+            }
+            Ok(())
+        })?;
+        let rel = whiteout_buf.as_slice();
+        let is_rmdir = (wo_flags & TX_UNLINK_RMDIR) != 0;
+        let missing_ok = (wo_flags & TX_UNLINK_MISSING_OK) != 0;
+
+        // Walk parent components from `target_dir_ino`.
+        let mut cur_dir = tx.target_dir_ino;
+        let mut missing_parent = false;
+        let mut last_slash = 0usize;
+        let mut found_slash = false;
+        for (i, &b) in rel.iter().enumerate() {
+            if b == b'/' {
+                last_slash = i;
+                found_slash = true;
+            }
+        }
+        if found_slash {
+            let mut start = 0usize;
+            for i in 0..=last_slash {
+                if i == last_slash || rel[i] == b'/' {
+                    let comp = &rel[start..i];
+                    match virt_lookup(cur_dir, comp, &virt_entries)? {
+                        Some((cino, dt)) => {
+                            if dt != (bindings::DT_DIR as u8) {
+                                return Err(Error::from_errno(-(bindings::ENOTDIR as c_int)));
+                            }
+                            touch_live_dir(
+                                cino,
+                                &mut plan.touched_live_dirs,
+                                &mut virt_next_seq,
+                                &mut virt_dir_count,
+                            )?;
+                            cur_dir = cino;
+                        }
+                        None => {
+                            missing_parent = true;
+                            break;
+                        }
+                    }
+                    start = i + 1;
+                }
+            }
+        }
+        if missing_parent {
+            if missing_ok {
+                continue;
+            }
+            return Err(ENOENT);
+        }
+        let leaf = if found_slash {
+            &rel[last_slash + 1..]
+        } else {
+            rel
+        };
+        let Some((target_ino, dt)) = virt_lookup(cur_dir, leaf, &virt_entries)? else {
+            if missing_ok {
+                continue;
+            }
+            return Err(ENOENT);
+        };
+        let target_is_dir = dt == (bindings::DT_DIR as u8);
+        if is_rmdir && !target_is_dir {
+            return Err(Error::from_errno(-(bindings::ENOTDIR as c_int)));
+        }
+        if !is_rmdir && target_is_dir {
+            return Err(Error::from_errno(-(bindings::EISDIR as c_int)));
+        }
+        if is_rmdir {
+            let dp = lookup_live_dir(target_ino)?;
+            let mut rem_children = unsafe { (*dp).read(|m| m.dir.count as i64) };
+            unsafe { GranfsInode::dec_ref(dp) };
+            for ve in virt_entries.iter() {
+                if ve.dir_ino == target_ino && ve.child.is_none() {
+                    rem_children -= 1;
+                }
+            }
+            if rem_children > 0 {
+                return Err(Error::from_errno(-(bindings::ENOTEMPTY as c_int)));
+            }
+            let p_nl = get_virt_nlink(cur_dir, &mut virt_nlink)?;
+            let next_nl = p_nl.saturating_sub(1);
+            set_virt_nlink(cur_dir, next_nl, &mut virt_nlink)?;
+            if let Some(existing) = plan.nlink_updates.iter_mut().find(|u| u.ino == cur_dir) {
+                existing.new_nlink = next_nl;
+                existing.is_orphan = false;
+                existing.is_dir = true;
+            } else {
+                plan.nlink_updates.push(
+                    TxInodeNlinkSync {
+                        ino: cur_dir,
+                        new_nlink: next_nl,
+                        is_orphan: false,
+                        is_dir: true,
+                    },
+                    GFP_KERNEL,
+                )?;
+            }
+        }
+
+        touch_live_dir(
+            cur_dir,
+            &mut plan.touched_live_dirs,
+            &mut virt_next_seq,
+            &mut virt_dir_count,
+        )?;
+        let mut nm_k = KVec::with_capacity(leaf.len(), GFP_KERNEL)?;
+        nm_k.extend_from_slice(leaf, GFP_KERNEL)?;
+        let mut nm_inval = KVec::with_capacity(leaf.len(), GFP_KERNEL)?;
+        nm_inval.extend_from_slice(leaf, GFP_KERNEL)?;
+        let mut nm_ve = KVec::with_capacity(leaf.len(), GFP_KERNEL)?;
+        nm_ve.extend_from_slice(leaf, GFP_KERNEL)?;
+
+        plan.dir_removes.push(
+            TxDirRemovePlan {
+                dir_ino: cur_dir,
+                name: nm_k,
+                dir_seq: 0,
+                removed_ino: target_ino,
+            },
+            GFP_KERNEL,
+        )?;
+        plan.dcache_invals.push(
+            TxDcacheInval {
+                parent_ino: cur_dir,
+                name: nm_inval,
+            },
+            GFP_KERNEL,
+        )?;
+        virt_entries.push(
+            VirtEntry {
+                dir_ino: cur_dir,
+                name: nm_ve,
+                child: None,
+            },
+            GFP_KERNEL,
+        )?;
+        record_live_drop(target_ino, target_is_dir, &mut virt_nlink, &mut plan)?;
+        if let Some(c) = virt_dir_count.iter_mut().find(|(d, _)| *d == cur_dir) {
+            c.1 = c.1.saturating_sub(1);
+        }
+    }
+
+    // 3. Iteratively walk staged subtree: overlay-merge matching live subdirs, promote new subtrees.
+    let mut merge_q: KVVec<(u64, u64)> = KVVec::new();
+    merge_q.push((tx.staging_root_ino, tx.target_dir_ino), GFP_KERNEL)?;
+    let mut new_dir_q: KVVec<u64> = KVVec::new();
+    let mut new_dir_inos: KVVec<u64> = KVVec::new();
+
+    let mut q_idx = 0usize;
+    while q_idx < merge_q.len() {
+        let (staged_dir_ino, live_dir_ino) = merge_q[q_idx];
+        q_idx += 1;
+        touch_live_dir(
+            live_dir_ino,
+            &mut plan.touched_live_dirs,
+            &mut virt_next_seq,
+            &mut virt_dir_count,
+        )?;
+        let Some(sdp) = gsb.get_inode(staged_dir_ino) else {
+            continue;
+        };
+        let mut children: KVVec<(KVec<u8>, u64, u8)> = KVVec::new();
+        let cread = unsafe {
+            (*sdp).read(|m| -> Result {
+                for slot_opt in m.dir.slots.iter() {
+                    if let Some(slot) = slot_opt {
+                        let mut nm = KVec::with_capacity(slot.name.len(), GFP_KERNEL)?;
+                        nm.extend_from_slice(slot.name.as_slice(), GFP_KERNEL)?;
+                        children.push((nm, slot.ino, slot.d_type), GFP_KERNEL)?;
+                    }
+                }
+                Ok(())
+            })
+        };
+        unsafe { GranfsInode::dec_ref(sdp) };
+        cread?;
+
+        for (cname, cino, cdt) in children.into_iter() {
+            let is_dir = cdt == (bindings::DT_DIR as u8);
+            let live_hit = virt_lookup(live_dir_ino, cname.as_slice(), &virt_entries)?;
+            if is_dir {
+                if let Some((ex_ino, ex_dt)) = live_hit {
+                    if ex_dt != (bindings::DT_DIR as u8) {
+                        return Err(Error::from_errno(-(bindings::ENOTDIR as c_int)));
+                    }
+                    touch_live_dir(
+                        ex_ino,
+                        &mut plan.touched_live_dirs,
+                        &mut virt_next_seq,
+                        &mut virt_dir_count,
+                    )?;
+                    plan.merged_away_staged_dirs.push(cino, GFP_KERNEL)?;
+                    merge_q.push((cino, ex_ino), GFP_KERNEL)?;
+                    continue;
+                }
+                // Brand-new directory inserted into `live_dir_ino`.
+                let p_nl = get_virt_nlink(live_dir_ino, &mut virt_nlink)?;
+                let next_nl = p_nl.saturating_add(1);
+                set_virt_nlink(live_dir_ino, next_nl, &mut virt_nlink)?;
+                if let Some(existing) = plan
+                    .nlink_updates
+                    .iter_mut()
+                    .find(|u| u.ino == live_dir_ino)
+                {
+                    existing.new_nlink = next_nl;
+                    existing.is_orphan = false;
+                    existing.is_dir = true;
+                } else {
+                    plan.nlink_updates.push(
+                        TxInodeNlinkSync {
+                            ino: live_dir_ino,
+                            new_nlink: next_nl,
+                            is_orphan: false,
+                            is_dir: true,
+                        },
+                        GFP_KERNEL,
+                    )?;
+                }
+                if !plan.promoted_staged_inos.iter().any(|&x| x == cino) {
+                    plan.promoted_staged_inos.push(cino, GFP_KERNEL)?;
+                }
+                new_dir_inos.push(cino, GFP_KERNEL)?;
+                new_dir_q.push(cino, GFP_KERNEL)?;
+            } else {
+                let mut replaced_ino = None;
+                if let Some((ex_ino, ex_dt)) = live_hit {
+                    if ex_dt == (bindings::DT_DIR as u8) {
+                        return Err(Error::from_errno(-(bindings::EISDIR as c_int)));
+                    }
+                    replaced_ino = Some(ex_ino);
+                    record_live_drop(ex_ino, false, &mut virt_nlink, &mut plan)?;
+                }
+                if !plan.promoted_staged_inos.iter().any(|&x| x == cino) {
+                    plan.promoted_staged_inos.push(cino, GFP_KERNEL)?;
+                }
+                let iseq = alloc_virt_seq(live_dir_ino, &mut virt_next_seq)?;
+                let mut nm_inval = KVec::with_capacity(cname.len(), GFP_KERNEL)?;
+                nm_inval.extend_from_slice(cname.as_slice(), GFP_KERNEL)?;
+                let mut nm_ve = KVec::with_capacity(cname.len(), GFP_KERNEL)?;
+                nm_ve.extend_from_slice(cname.as_slice(), GFP_KERNEL)?;
+                plan.dir_inserts.push(
+                    TxDirInsertPlan {
+                        dir_ino: live_dir_ino,
+                        name: cname,
+                        child_ino: cino,
+                        d_type: cdt,
+                        dir_seq: iseq,
+                        replaced_ino,
+                    },
+                    GFP_KERNEL,
+                )?;
+                plan.dcache_invals.push(
+                    TxDcacheInval {
+                        parent_ino: live_dir_ino,
+                        name: nm_inval,
+                    },
+                    GFP_KERNEL,
+                )?;
+                virt_entries.push(
+                    VirtEntry {
+                        dir_ino: live_dir_ino,
+                        name: nm_ve,
+                        child: Some((cino, cdt)),
+                    },
+                    GFP_KERNEL,
+                )?;
+                if replaced_ino.is_none() {
+                    if let Some(c) = virt_dir_count.iter_mut().find(|(d, _)| *d == live_dir_ino) {
+                        c.1 = c.1.saturating_add(1);
+                    }
+                }
+                continue;
+            }
+            let iseq = alloc_virt_seq(live_dir_ino, &mut virt_next_seq)?;
+            let mut nm_inval = KVec::with_capacity(cname.len(), GFP_KERNEL)?;
+            nm_inval.extend_from_slice(cname.as_slice(), GFP_KERNEL)?;
+            let mut nm_ve = KVec::with_capacity(cname.len(), GFP_KERNEL)?;
+            nm_ve.extend_from_slice(cname.as_slice(), GFP_KERNEL)?;
+            plan.dir_inserts.push(
+                TxDirInsertPlan {
+                    dir_ino: live_dir_ino,
+                    name: cname,
+                    child_ino: cino,
+                    d_type: cdt,
+                    dir_seq: iseq,
+                    replaced_ino: None,
+                },
+                GFP_KERNEL,
+            )?;
+            plan.dcache_invals.push(
+                TxDcacheInval {
+                    parent_ino: live_dir_ino,
+                    name: nm_inval,
+                },
+                GFP_KERNEL,
+            )?;
+            virt_entries.push(
+                VirtEntry {
+                    dir_ino: live_dir_ino,
+                    name: nm_ve,
+                    child: Some((cino, cdt)),
+                },
+                GFP_KERNEL,
+            )?;
+            if let Some(c) = virt_dir_count.iter_mut().find(|(d, _)| *d == live_dir_ino) {
+                c.1 = c.1.saturating_add(1);
+            }
+        }
+    }
+
+    // Walk brand-new staged subdirectories iteratively to promote all descendants.
+    let mut nq_idx = 0usize;
+    while nq_idx < new_dir_q.len() {
+        let sdir = new_dir_q[nq_idx];
+        nq_idx += 1;
+        let Some(sdp) = gsb.get_inode(sdir) else {
+            continue;
+        };
+        let walk_r = unsafe {
+            (*sdp).read(|m| -> Result {
+                for slot_opt in m.dir.slots.iter() {
+                    if let Some(slot) = slot_opt {
+                        if !plan.promoted_staged_inos.iter().any(|&x| x == slot.ino) {
+                            plan.promoted_staged_inos.push(slot.ino, GFP_KERNEL)?;
+                        }
+                        if slot.d_type == (bindings::DT_DIR as u8) {
+                            new_dir_inos.push(slot.ino, GFP_KERNEL)?;
+                            new_dir_q.push(slot.ino, GFP_KERNEL)?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        };
+        unsafe { GranfsInode::dec_ref(sdp) };
+        walk_r?;
+    }
+
+    // 4. Classify dropped live inodes (`nlink == 0`) strictly via `refcount > 2` (zero VFS locks!).
+    for nu in plan.nlink_updates.iter_mut() {
+        if nu.new_nlink == 0 {
+            let p = gsb.get_or_fault_inode(nu.ino)?;
+            // 1 ref in `gsb.shards` + 1 ref from `get_or_fault_inode` => `> 2` means VFS icache holds it.
+            let pinned_by_vfs = unsafe { (*p).refcount.load(Ordering::Acquire) > 2 };
+            unsafe { GranfsInode::dec_ref(p) };
+            if pinned_by_vfs {
+                nu.is_orphan = true;
+                plan.orphan_inos.push(nu.ino, GFP_KERNEL)?;
+            } else {
+                nu.is_orphan = false;
+                plan.dead_inos.push(nu.ino, GFP_KERNEL)?;
+            }
+        }
+    }
+
+    // 5. Collect `tx_runs` extents to promote and build `CapturedDirtyInode`s for commit.
+    for &sino in plan.promoted_staged_inos.iter() {
+        let Some(p) = gsb.get_inode(sino) else {
+            return Err(EIO);
+        };
+        let is_new_dir = new_dir_inos.iter().any(|&d| d == sino);
+        let cap_r = unsafe {
+            (*p).read(|m| -> Result {
+                for ext in m.extents.iter() {
+                    if ext.birth_gen == TX_REFLINK_BIRTH_GEN {
+                        plan.tx_reflink_extents_to_promote
+                            .push((ext.phys_block, ext.phys_blocks), GFP_KERNEL)?;
+                    } else {
+                        plan.tx_extents_to_promote
+                            .push((ext.phys_block, ext.phys_blocks), GFP_KERNEL)?;
+                    }
+                }
+                for ext in m.verity_extents.iter() {
+                    plan.tx_extents_to_promote
+                        .push((ext.phys_block, ext.phys_blocks), GFP_KERNEL)?;
+                }
+                Ok(())
+            })?;
+            capture_staged_inode_for_commit(&*p, commit_birth_gen, is_new_dir)
+        };
+        unsafe { GranfsInode::dec_ref(p) };
+        captured_inos.push(sino, GFP_KERNEL)?;
+        captured.push(cap_r?, GFP_KERNEL)?;
+    }
+
+    // Remove dead inodes from `captured` and push onto `all_deleted`.
+    for &dino in plan.dead_inos.iter() {
+        if let Some(idx) = captured.iter().position(|c| c.ino == dino) {
+            let _ = captured.remove(idx);
+        }
+        if !all_deleted.iter().any(|&x| x == dino) {
+            all_deleted.push(dino, GFP_KERNEL)?;
+        }
+    }
+
+    // Update surviving `nlink_updates` in `captured`.
+    for nu in plan.nlink_updates.iter() {
+        if nu.new_nlink == 0 && !nu.is_orphan {
+            continue;
+        }
+        let idx = tx_find_or_push_cap(gsb, nu.ino, captured_inos, captured)?;
+        let c = &mut captured[idx];
+        c.nlink = nu.new_nlink;
+        c.ctime = commit_now;
+        c.flags |= DIRTY_ATTR;
+        if nu.is_orphan {
+            c.flags |= DIRTY_ORPHAN;
+        }
+    }
+
+    // Merge planned `dir_removes` / `dir_inserts` into touched live dirs' `CapturedDirtyInode`s.
+    for &ldir in plan.touched_live_dirs.iter() {
+        let idx = tx_find_or_push_cap(gsb, ldir, captured_inos, captured)?;
+        let c = &mut captured[idx];
+        c.flags |= DIRTY_DIR | DIRTY_ATTR;
+        if let Some(&(_, nl)) = virt_nlink.iter().find(|&&(k, _)| k == ldir) {
+            c.nlink = nl;
+        }
+        if let Some(&(_, ns)) = virt_next_seq.iter().find(|&&(k, _)| k == ldir) {
+            c.dir_next_seq = ns;
+        }
+        c.mtime = commit_now;
+        c.ctime = commit_now;
+        for rem in plan.dir_removes.iter() {
+            if rem.dir_ino == ldir {
+                let mut nm = KVec::with_capacity(rem.name.len(), GFP_KERNEL)?;
+                nm.extend_from_slice(rem.name.as_slice(), GFP_KERNEL)?;
+                c.dir_deltas.push(
+                    DirDelta::Remove {
+                        hash: inode::fnv1a_hash(rem.name.as_slice()),
+                        name: nm,
+                        dir_seq: rem.dir_seq,
+                    },
+                    GFP_KERNEL,
+                )?;
+            }
+        }
+        for ins in plan.dir_inserts.iter() {
+            if ins.dir_ino == ldir {
+                let mut nm = KVec::with_capacity(ins.name.len(), GFP_KERNEL)?;
+                nm.extend_from_slice(ins.name.as_slice(), GFP_KERNEL)?;
+                c.dir_deltas.push(
+                    DirDelta::Insert {
+                        hash: inode::fnv1a_hash(ins.name.as_slice()),
+                        name: nm,
+                        child_ino: ins.child_ino,
+                        d_type: ins.d_type,
+                        dir_seq: ins.dir_seq,
+                    },
+                    GFP_KERNEL,
+                )?;
+            }
+        }
+        plan.dir_attr_syncs.push(
+            TxDirAttrSync {
+                dir_ino: ldir,
+                new_size: c.size,
+                mtime_sec: commit_now.sec,
+                mtime_nsec: commit_now.nsec,
+            },
+            GFP_KERNEL,
+        )?;
+    }
+
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_tx_commit_in_ram(
+    gsb: &GranfsSb,
+    tx_ptr: *mut TxState,
+    plan: &TxCommitPlan,
+    commit_birth_gen: u64,
+    wal_seq: u64,
+    commit_now: Timestamp,
+    new_live_inodes: u64,
+    new_orphans: u64,
+) {
+    // 1. Apply removes & inserts to live directories and bump `tx_gen`.
+    for rem in plan.dir_removes.iter() {
+        if let Some(p) = gsb.get_inode(rem.dir_ino) {
+            unsafe {
+                (*p).write(|m| {
+                    m.dir.remove(rem.name.as_slice());
+                    m.mtime = commit_now;
+                    m.ctime = commit_now;
+                });
+                gsb.bump_dir_tx_gen(&*p);
+                GranfsInode::dec_ref(p);
+            }
+        }
+    }
+    for ins in plan.dir_inserts.iter() {
+        if let Some(p) = gsb.get_inode(ins.dir_ino) {
+            unsafe {
+                (*p).write(|m| {
+                    let _ = m.dir.insert_with_seq(
+                        ins.name.as_slice(),
+                        ins.child_ino,
+                        ins.d_type,
+                        ins.dir_seq,
+                    );
+                    if m.dir.next_seq <= ins.dir_seq {
+                        m.dir.next_seq = ins.dir_seq.saturating_add(1);
+                    }
+                    m.mtime = commit_now;
+                    m.ctime = commit_now;
+                });
+                gsb.bump_dir_tx_gen(&*p);
+                GranfsInode::dec_ref(p);
+            }
+        }
+    }
+    for nu in plan.nlink_updates.iter() {
+        if let Some(p) = gsb.get_inode(nu.ino) {
+            unsafe {
+                (*p).write(|m| {
+                    m.nlink = nu.new_nlink;
+                    m.ctime = commit_now;
+                });
+                GranfsInode::dec_ref(p);
+            }
+        }
+    }
+
+    // 2. Promote staged inodes into live durable namespace (`tx_id = 0`, real `birth_gen`).
+    for &sino in plan.promoted_staged_inos.iter() {
+        if let Some(p) = gsb.get_inode(sino) {
+            unsafe {
+                (*p).write(|m| {
+                    m.extents.set_all_birth_gen(commit_birth_gen);
+                    m.verity_extents.set_all_birth_gen(commit_birth_gen);
+                });
+                (*p).tx_id.store(0, Ordering::Release);
+                clear_dirty_inode_after_commit(&*p);
+                GranfsInode::dec_ref(p);
+            }
+        }
+    }
+
+    // 3. Remove merged-away staged dirs and staging root from `gsb.shards`.
+    let tx = unsafe { &*tx_ptr };
+    for &mdir in plan.merged_away_staged_dirs.iter() {
+        if let Some(p) = gsb.get_inode(mdir) {
+            unsafe {
+                (*p).write(|m| {
+                    m.dir.clear();
+                    m.nlink = 0;
+                });
+                gsb.remove_inode(mdir);
+                GranfsInode::dec_ref(p);
+            }
+        }
+    }
+    if let Some(p) = gsb.get_inode(tx.staging_root_ino) {
+        unsafe {
+            (*p).write(|m| {
+                m.dir.clear();
+                m.nlink = 0;
+            });
+            gsb.remove_inode(tx.staging_root_ino);
+            GranfsInode::dec_ref(p);
+        }
+    }
+
+    // 4. Defer-free unreferenced dead inodes removed by whiteouts/replacements.
+    for &dino in plan.dead_inos.iter() {
+        if let Some(p) = gsb.get_inode(dino) {
+            unsafe {
+                (*p).write(|m| {
+                    if m.is_inline && !m.inline_data.is_empty() {
+                        gsb.inline_ram_used
+                            .fetch_sub(m.inline_data.len() as u64, Ordering::Relaxed);
+                        m.inline_data.clear();
+                    }
+                    for ext in m.extents.iter() {
+                        if !gsb.is_extent_protected_by_snap(ext.birth_gen) {
+                            let _ = gsb.allocator.dec_ref_deferred(
+                                ext.phys_block,
+                                ext.phys_blocks,
+                                wal_seq,
+                            );
+                        }
+                    }
+                    for ext in m.verity_extents.iter() {
+                        for b in 0..ext.phys_blocks {
+                            gsb.metacache.invalidate_block(ext.phys_block + b);
+                        }
+                        if !gsb.is_extent_protected_by_snap(ext.birth_gen) {
+                            let _ = gsb.allocator.dec_ref_deferred(
+                                ext.phys_block,
+                                ext.phys_blocks,
+                                wal_seq,
+                            );
+                        }
+                    }
+                    m.extents.clear();
+                    m.verity_extents.clear();
+                    m.verity_root = None;
+                    m.block_crcs.clear();
+                });
+                gsb.remove_inode(dino);
+                GranfsInode::dec_ref(p);
+            }
+        }
+    }
+
+    gsb.live_inode_count
+        .store(new_live_inodes, Ordering::Release);
+    gsb.orphan_count.store(new_orphans, Ordering::Release);
+    tx.state.store(TX_STATE_COMMITTED, Ordering::Release);
+    tx.write_inner(|inner| {
+        inner.staged_ino_list.clear();
+        inner.whiteouts.clear();
+    });
+    tx.staged_bytes.store(0, Ordering::Release);
+    tx.staged_inodes.store(0, Ordering::Release);
+    if let Some(rm) = gsb.tx_table.remove(tx.tx_id) {
+        unsafe { TxTable::put(rm) };
+    }
+}
+
+unsafe fn granfs_ioctl_tx_begin(
+    file: *mut bindings::file,
+    inode: *mut bindings::inode,
+    gsb: &GranfsSb,
+    arg: c_ulong,
+) -> c_long {
+    if gsb.is_shutdown() {
+        return EIO.to_errno() as c_long;
+    }
+    let sb = unsafe { (*inode).i_sb };
+    if unsafe { bindings::granfs_sb_rdonly(sb) } || gsb.norecovery.load(Ordering::Acquire) {
+        return EROFS.to_errno() as c_long;
+    }
+    if unsafe { (*inode).i_private.is_null() } {
+        return EINVAL.to_errno() as c_long;
+    }
+    let mode_fmt = unsafe { (*inode).i_mode as u32 } & (bindings::S_IFMT as u32);
+    if mode_fmt != (bindings::S_IFDIR as u32) {
+        return (-(bindings::ENOTDIR as c_int)) as c_long;
+    }
+    let dir_gi = unsafe { get_gi(inode) };
+    if dir_gi.is_ephemeral() || dir_gi.is_tx_staged() {
+        return EINVAL.to_errno() as c_long;
+    }
+    let perm_rc = unsafe { bindings::granfs_inode_permission_write(file, inode) };
+    if perm_rc < 0 {
+        return perm_rc as c_long;
+    }
+
+    let mut req: GranfsTxBeginArgs = unsafe { core::mem::zeroed() };
+    let rem = unsafe {
+        bindings::granfs_copy_from_user(
+            (&mut req as *mut GranfsTxBeginArgs).cast(),
+            arg as *const c_void,
+            core::mem::size_of::<GranfsTxBeginArgs>(),
+        )
+    };
+    if rem != 0 {
+        return EFAULT.to_errno() as c_long;
+    }
+    if req.flags != 0 {
+        return EINVAL.to_errno() as c_long;
+    }
+    if gsb.next_ino.load(Ordering::Relaxed) > format::MAX_REAL_INO {
+        return ENOSPC.to_errno() as c_long;
+    }
+
+    let snapshot_dir_seq = gsb.global_dir_seq.load(Ordering::Acquire);
+    let staging_root_ino = gsb.alloc_ino();
+    let uid = unsafe { bindings::granfs_current_uid() };
+    let gid = unsafe { bindings::granfs_current_gid() };
+    let staging_gi = match GranfsInode::new(
+        staging_root_ino,
+        (bindings::S_IFDIR as u32) | 0o700,
+        uid,
+        gid,
+        2,
+    ) {
+        Ok(p) => p,
+        Err(e) => return e.to_errno() as c_long,
+    };
+    let tx_ptr = match gsb
+        .tx_table
+        .insert_new(dir_gi.ino, staging_root_ino, snapshot_dir_seq)
+    {
+        Ok(tp) => tp,
+        Err(e) => {
+            unsafe { GranfsInode::dec_ref(staging_gi) };
+            return e.to_errno() as c_long;
+        }
+    };
+    let tx_id = unsafe { (*tx_ptr).tx_id };
+    unsafe {
+        (*staging_gi).tx_id.store(tx_id, Ordering::Release);
+        (*staging_gi).is_tx_root.store(true, Ordering::Release);
+        (*staging_gi).dir_loaded.store(true, Ordering::Release);
+        (*staging_gi).xattrs_loaded.store(true, Ordering::Release);
+        (*staging_gi).crcs_loaded.store(true, Ordering::Release);
+    }
+    if let Err(e) = gsb.insert_inode(staging_root_ino, staging_gi) {
+        if let Some(rm) = gsb.tx_table.remove(tx_id) {
+            unsafe { TxTable::put(rm) };
+        }
+        unsafe { GranfsInode::dec_ref(staging_gi) };
+        return e.to_errno() as c_long;
+    }
+    let vfs_staging = unsafe { bindings::new_inode(sb) };
+    if vfs_staging.is_null() {
+        gsb.remove_inode(staging_root_ino);
+        if let Some(rm) = gsb.tx_table.remove(tx_id) {
+            unsafe { TxTable::put(rm) };
+        }
+        unsafe { GranfsInode::dec_ref(staging_gi) };
+        return ENOMEM.to_errno() as c_long;
+    }
+    unsafe {
+        (*vfs_staging).i_ino = staging_root_ino as c_ulong;
+        populate_vfs_inode(sb, vfs_staging, staging_gi);
+        bindings::granfs_inode_init_ts(vfs_staging);
+    }
+
+    let mut out_file: *mut bindings::file = ptr::null_mut();
+    let mut out_dentry: *mut bindings::dentry = ptr::null_mut();
+    let fd = unsafe {
+        bindings::granfs_tx_prep_dir_fd(
+            file,
+            vfs_staging,
+            &GRANFS_TX_ROOT_FOPS.0,
+            &mut out_file,
+            &mut out_dentry,
+        )
+    };
+    // Release our local refs (`d_make_root(igrab)` took its own VFS ref).
+    unsafe {
+        bindings::iput(vfs_staging);
+        GranfsInode::dec_ref(staging_gi);
+    }
+    if fd < 0 {
+        gsb.remove_inode(staging_root_ino);
+        if let Some(rm) = gsb.tx_table.remove(tx_id) {
+            unsafe { TxTable::put(rm) };
+        }
+        return fd as c_long;
+    }
+    unsafe {
+        (*tx_ptr)
+            .staging_dentry
+            .store(out_dentry, Ordering::Release);
+    }
+
+    req.tx_fd = fd;
+    req.tx_id = tx_id;
+    let rem2 = unsafe {
+        bindings::granfs_copy_to_user(
+            arg as *mut c_void,
+            (&req as *const GranfsTxBeginArgs).cast(),
+            core::mem::size_of::<GranfsTxBeginArgs>(),
+        )
+    };
+    if rem2 != 0 {
+        unsafe {
+            let sd = (*tx_ptr)
+                .staging_dentry
+                .swap(ptr::null_mut(), Ordering::AcqRel);
+            bindings::granfs_tx_abort_fd(fd, out_file, sd);
+        }
+        gsb.remove_inode(staging_root_ino);
+        if let Some(rm) = gsb.tx_table.remove(tx_id) {
+            unsafe { TxTable::put(rm) };
+        }
+        return EFAULT.to_errno() as c_long;
+    }
+    // SAFETY: `fd` and `out_file` are valid after `granfs_tx_prep_dir_fd` succeeded and
+    // `tx.staging_dentry` is already published before exposing `fd` to userspace.
+    unsafe { bindings::granfs_tx_install_fd(fd, out_file) };
+    0
+}
+
+unsafe fn granfs_ioctl_tx_unlink(
+    inode: *mut bindings::inode,
+    gsb: &GranfsSb,
+    arg: c_ulong,
+) -> c_long {
+    if gsb.is_shutdown() {
+        return EIO.to_errno() as c_long;
+    }
+    if unsafe { (*inode).i_private.is_null() } {
+        return EINVAL.to_errno() as c_long;
+    }
+    let gi = unsafe { get_gi(inode) };
+    let tx_id = gi.tx_id.load(Ordering::Acquire);
+    if tx_id == 0 || !gi.is_tx_root.load(Ordering::Acquire) {
+        return EINVAL.to_errno() as c_long;
+    }
+    let mut req: GranfsTxUnlinkArgs = unsafe { core::mem::zeroed() };
+    let rem = unsafe {
+        bindings::granfs_copy_from_user(
+            (&mut req as *mut GranfsTxUnlinkArgs).cast(),
+            arg as *const c_void,
+            core::mem::size_of::<GranfsTxUnlinkArgs>(),
+        )
+    };
+    if rem != 0 {
+        return EFAULT.to_errno() as c_long;
+    }
+    if (req.flags & !(TX_UNLINK_MISSING_OK | TX_UNLINK_RMDIR)) != 0
+        || req.path_len == 0
+        || req.path_len > 4096
+    {
+        return EINVAL.to_errno() as c_long;
+    }
+    let mut raw_path = KVec::new();
+    if raw_path.resize(req.path_len as usize, 0, GFP_KERNEL).is_err() {
+        return ENOMEM.to_errno() as c_long;
+    }
+    let rem_p = unsafe {
+        bindings::granfs_copy_from_user(
+            raw_path.as_mut_ptr().cast(),
+            req.path_ptr as *const c_void,
+            req.path_len as usize,
+        )
+    };
+    if rem_p != 0 {
+        return EFAULT.to_errno() as c_long;
+    }
+    let rel_path = match validate_tx_rel_path(raw_path.as_slice()) {
+        Ok(v) => v,
+        Err(e) => return e.to_errno() as c_long,
+    };
+    let Some(tp) = gsb.tx_table.get(tx_id) else {
+        return estale_err().to_errno() as c_long;
+    };
+    let res = unsafe { (*tp).record_whiteout(rel_path, req.flags) };
+    unsafe { TxTable::put(tp) };
+    match res {
+        Ok(()) => 0,
+        Err(e) => e.to_errno() as c_long,
+    }
+}
+
+unsafe fn granfs_ioctl_tx_abort(inode: *mut bindings::inode, gsb: &GranfsSb) -> c_long {
+    if unsafe { (*inode).i_private.is_null() } {
+        return EINVAL.to_errno() as c_long;
+    }
+    let gi = unsafe { get_gi(inode) };
+    let tx_id = gi.tx_id.load(Ordering::Acquire);
+    if tx_id == 0 || !gi.is_tx_root.load(Ordering::Acquire) {
+        return EINVAL.to_errno() as c_long;
+    }
+    let Some(tp) = gsb.tx_table.get(tx_id) else {
+        return estale_err().to_errno() as c_long;
+    };
+    unsafe {
+        granfs_tx_abort_and_reclaim(gsb, tp, true);
+        TxTable::put(tp);
+    }
+    0
+}
+
+unsafe fn granfs_ioctl_tx_commit(
+    _file: *mut bindings::file,
+    inode: *mut bindings::inode,
+    gsb: &GranfsSb,
+    arg: c_ulong,
+) -> c_long {
+    if gsb.is_shutdown() {
+        return EIO.to_errno() as c_long;
+    }
+    let sb = unsafe { (*inode).i_sb };
+    if unsafe { bindings::granfs_sb_rdonly(sb) } || gsb.norecovery.load(Ordering::Acquire) {
+        return EROFS.to_errno() as c_long;
+    }
+    if unsafe { (*inode).i_private.is_null() } {
+        return EINVAL.to_errno() as c_long;
+    }
+    let gi = unsafe { get_gi(inode) };
+    let tx_id = gi.tx_id.load(Ordering::Acquire);
+    if tx_id == 0 || !gi.is_tx_root.load(Ordering::Acquire) {
+        return EINVAL.to_errno() as c_long;
+    }
+    let mut req: GranfsTxCommitArgs = unsafe { core::mem::zeroed() };
+    let rem = unsafe {
+        bindings::granfs_copy_from_user(
+            (&mut req as *mut GranfsTxCommitArgs).cast(),
+            arg as *const c_void,
+            core::mem::size_of::<GranfsTxCommitArgs>(),
+        )
+    };
+    if rem != 0 {
+        return EFAULT.to_errno() as c_long;
+    }
+    if req.flags != 0 {
+        return EINVAL.to_errno() as c_long;
+    }
+    let Some(tp) = gsb.tx_table.get(tx_id) else {
+        return estale_err().to_errno() as c_long;
+    };
+
+    // Phase 0 (NO `sb_meta_lock`, NO `checkpoint_quiesce`): transition OPEN -> COMMITTING,
+    // flush every staged inode's page cache + DIO, and issue M6 device flush.
+    let flush_inos = unsafe {
+        (*tp).write_inner(|inner| -> Result<KVVec<u64>> {
+            let cur = (*tp).state.load(Ordering::Acquire);
+            if cur != TX_STATE_OPEN {
+                return Err(estale_err());
+            }
+            (*tp).state.store(TX_STATE_COMMITTING, Ordering::Release);
+            let mut v = KVVec::new();
+            for &ino in inner.staged_ino_list.iter() {
+                v.push(ino, GFP_KERNEL)?;
+            }
+            v.push((*tp).staging_root_ino, GFP_KERNEL)?;
+            Ok(v)
+        })
+    };
+    let flush_inos = match flush_inos {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe { TxTable::put(tp) };
+            return e.to_errno() as c_long;
+        }
+    };
+    for &sino in flush_inos.iter() {
+        let rc = unsafe { bindings::granfs_filemap_flush_if_cached(sb, sino) };
+        if rc < 0 {
+            unsafe {
+                (*tp).state.store(TX_STATE_OPEN, Ordering::Release);
+                TxTable::put(tp);
+            }
+            return rc as c_long;
+        }
+    }
+    let frc = unsafe { bindings::granfs_bdev_flush(gsb.bdev) };
+    if frc < 0 {
+        unsafe {
+            (*tp).state.store(TX_STATE_OPEN, Ordering::Release);
+            TxTable::put(tp);
+        }
+        return frc as c_long;
+    }
+
+    // Phase 1 (under `sb_meta_lock -> checkpoint_quiesce(write)`): single atomic CoW flip!
+    unsafe { bindings::granfs_mutex_lock(gsb.sb_meta_lock.get()) };
+    let commit_res = gsb.write_checkpoint_locked_with_tx(tp);
+    unsafe { bindings::granfs_mutex_unlock(gsb.sb_meta_lock.get()) };
+
+    let (new_gen, plan) = match commit_res {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe { TxTable::put(tp) };
+            return e.to_errno() as c_long;
+        }
+    };
+
+    // Phase 2 (strictly AFTER releasing `checkpoint_quiesce` and `sb_meta_lock`):
+    // 1. Drain staging dentry tree so no unhashed/stale aliases linger before `umount`.
+    let sd = unsafe { (*tp).staging_dentry.swap(ptr::null_mut(), Ordering::AcqRel) };
+    if !sd.is_null() {
+        unsafe {
+            bindings::granfs_shrink_dcache_parent(sd);
+            bindings::granfs_dput(sd);
+        }
+    }
+    // 2. Sync VFS icache nlink and directory attributes.
+    for nu in plan.nlink_updates.iter() {
+        unsafe { bindings::granfs_icache_sync_nlink(sb, nu.ino, nu.new_nlink) };
+    }
+    for da in plan.dir_attr_syncs.iter() {
+        unsafe {
+            bindings::granfs_icache_sync_dir_attr(
+                sb,
+                da.dir_ino,
+                da.new_size,
+                da.mtime_sec,
+                da.mtime_nsec,
+            );
+        }
+    }
+    // 3. Invalidate BOTH positive & negative cached dentries!
+    for inv in plan.dcache_invals.iter() {
+        unsafe {
+            bindings::granfs_dcache_invalidate_child(
+                sb,
+                inv.parent_ino,
+                inv.name.as_ptr().cast(),
+                inv.name.len(),
+            );
+        }
+    }
+    unsafe { TxTable::put(tp) };
+
+    req.generation = new_gen;
+    req.committed_inodes = plan.promoted_staged_inos.len() as u64;
+    let rem2 = unsafe {
+        bindings::granfs_copy_to_user(
+            arg as *mut c_void,
+            (&req as *const GranfsTxCommitArgs).cast(),
+            core::mem::size_of::<GranfsTxCommitArgs>(),
+        )
+    };
+    if rem2 != 0 {
+        EFAULT.to_errno() as c_long
+    } else {
+        0
+    }
+}
 
 static GRANFS_DIR_IOPS: bindings::inode_operations = {
     let mut i: bindings::inode_operations = unsafe { core::mem::zeroed() };
@@ -10579,7 +14000,7 @@ unsafe extern "C" fn granfs_dirty_inode(inode: *mut bindings::inode, _flags: c_i
     }
     let gi = unsafe { get_gi(inode) };
     let _ = unsafe { sync_vfs_times_to_gi(inode, gi) };
-    if gi.is_ephemeral_child() {
+    if gi.is_ephemeral_child() || gi.is_tx_staged() {
         gi.times_dirty.store(false, Ordering::Release);
     }
 }
@@ -10598,7 +14019,7 @@ unsafe extern "C" fn granfs_write_inode(
     }
     let gi = unsafe { get_gi(inode) };
     let _ = unsafe { sync_vfs_times_to_gi(inode, gi) };
-    if gi.is_ephemeral_child() {
+    if gi.is_ephemeral_child() || gi.is_tx_staged() {
         gi.times_dirty.store(false, Ordering::Release);
         return 0;
     }
@@ -10643,7 +14064,7 @@ unsafe extern "C" fn granfs_evict_inode(inode: *mut bindings::inode) {
     {
         let gi = unsafe { get_gi(inode) };
         let _ = unsafe { sync_vfs_times_to_gi(inode, gi) };
-        if gi.is_ephemeral_child() {
+        if gi.is_ephemeral_child() || gi.is_tx_staged() {
             gi.times_dirty.store(false, Ordering::Release);
         } else if let Some(gsb) = gsb_pre {
             if !gsb.is_shutdown()
@@ -10685,7 +14106,49 @@ unsafe extern "C" fn granfs_evict_inode(inode: *mut bindings::inode) {
             );
         }
         if unsafe { (*inode).__bindgen_anon_1.i_nlink } == 0 {
-            if gi.is_ephemeral_child() {
+            if gi.is_tx_staged() {
+                let tx_id = gi.tx_id.load(Ordering::Acquire);
+                let mut freed_bytes = 0u64;
+                gi.write(|m| {
+                    if m.is_inline && !m.inline_data.is_empty() {
+                        gsb.inline_ram_used
+                            .fetch_sub(m.inline_data.len() as u64, Ordering::Relaxed);
+                        m.inline_data.clear();
+                    }
+                    for ext in m.extents.iter() {
+                        if ext.birth_gen == TX_REFLINK_BIRTH_GEN {
+                            let _ = gsb
+                                .allocator
+                                .release_tx_pinned_range(ext.phys_block, ext.phys_blocks);
+                        } else {
+                            let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+                            freed_bytes = freed_bytes
+                                .saturating_add(ext.phys_blocks.saturating_mul(BLOCK_SIZE_U64));
+                        }
+                    }
+                    for ext in m.verity_extents.iter() {
+                        for b in 0..ext.phys_blocks {
+                            gsb.metacache.invalidate_block(ext.phys_block + b);
+                        }
+                        let _ = gsb.allocator.free_tx_range(ext.phys_block, ext.phys_blocks);
+                        freed_bytes = freed_bytes
+                            .saturating_add(ext.phys_blocks.saturating_mul(BLOCK_SIZE_U64));
+                    }
+                    m.extents.clear();
+                    m.verity_extents.clear();
+                    m.verity_root = None;
+                    m.block_crcs.clear();
+                });
+                gsb.remove_inode(gi.ino);
+                if let Some(tp) = gsb.tx_table.get(tx_id) {
+                    // SAFETY: `tp` is refcounted by `tx_table.get`.
+                    unsafe {
+                        (*tp).release_bytes(freed_bytes);
+                        (*tp).release_inode_slot();
+                        TxTable::put(tp);
+                    }
+                }
+            } else if gi.is_ephemeral_child() {
                 gi.write(|m| {
                     if m.is_inline && !m.inline_data.is_empty() {
                         gsb.inline_ram_used
@@ -10734,7 +14197,24 @@ unsafe extern "C" fn granfs_evict_inode(inode: *mut bindings::inode) {
                             let _ = gsb.allocator.dec_ref(ext.phys_block, ext.phys_blocks);
                         }
                     }
+                    for ext in m.verity_extents.iter() {
+                        for b in 0..ext.phys_blocks {
+                            gsb.metacache.invalidate_block(ext.phys_block + b);
+                        }
+                        if gsb.is_extent_protected_by_snap(ext.birth_gen) {
+                            continue;
+                        }
+                        if let Some(dseq) = del_seq {
+                            let _ = gsb
+                                .allocator
+                                .dec_ref_deferred(ext.phys_block, ext.phys_blocks, dseq);
+                        } else if ro {
+                            let _ = gsb.allocator.dec_ref(ext.phys_block, ext.phys_blocks);
+                        }
+                    }
                     m.extents.clear();
+                    m.verity_extents.clear();
+                    m.verity_root = None;
                     m.block_crcs.clear();
                 });
                 gsb.remove_inode(gi.ino);
@@ -10755,15 +14235,21 @@ unsafe extern "C" fn granfs_evict_inode(inode: *mut bindings::inode) {
             }
         } else if gi.ino > ROOT_INO
             && !gi.is_ephemeral_child()
+            && !gi.is_tx_staged()
             && (!gi.is_ephemeral_root() || gi.read(|m| m.dir.is_empty()))
             && gi.dirty_flags.load(Ordering::Acquire) == 0
             && !gi.dirty_listed.load(Ordering::Acquire)
             && !gi.times_dirty.load(Ordering::Acquire)
         {
             // Evict clean `i_nlink > 0` inode from `gsb.shards` so live-inode RAM stays bounded!
-            if let Some(old) = gsb.shards[GranfsSb::shard_idx(gi.ino)]
-                .remove_if_clean(gi.ino, &gsb.checkpoint_persisting)
-            {
+            let open_tx = gsb.tx_table.open_tx_count.load(Ordering::Acquire);
+            let min_seq = gsb.tx_table.min_open_tx_seq.load(Ordering::Acquire);
+            if let Some(old) = gsb.shards[GranfsSb::shard_idx(gi.ino)].remove_if_clean(
+                gi.ino,
+                &gsb.checkpoint_persisting,
+                open_tx,
+                min_seq,
+            ) {
                 gsb.approx_inodes.fetch_sub(1, Ordering::Relaxed);
                 unsafe {
                     (*old).read(|m| {
@@ -10843,6 +14329,12 @@ unsafe extern "C" fn granfs_put_super(sb: *mut bindings::super_block) {
             let _ = bindings::granfs_cancel_delayed_work_sync(gsb.auto_snap_work.dwork.get());
             if !gsb.ioend_wq.is_null() {
                 bindings::granfs_flush_wq(gsb.ioend_wq);
+            }
+            let leftover_txs = gsb.tx_table.drain_all();
+            for &tp in leftover_txs.iter() {
+                // SAFETY: `put_super` owns the drained table entries.
+                granfs_tx_abort_and_reclaim(gsb, tp, false);
+                TxTable::put(tp);
             }
             if !bindings::granfs_sb_rdonly(sb) && !gsb.is_shutdown() {
                 if let Err(e) = gsb.reap_orphans() {
@@ -11570,7 +15062,7 @@ fn replay_wal_meta(st: &mut ReplayMountState<'_>, tag: u8, r: &mut BinReader<'_>
             if let Some(p) = st.fault_inode(ino)? {
                 unsafe {
                     (*p).write(|m| {
-                        m.fs_flags = fs_flags;
+                        m.fs_flags = (m.fs_flags & INODE_F_VERITY) | fs_flags;
                         m.mtime = mtime;
                     });
                     let is_dir = (*p).read(|m| {
@@ -11641,6 +15133,63 @@ fn replay_wal_meta(st: &mut ReplayMountState<'_>, tag: u8, r: &mut BinReader<'_>
                 }
             }
         }
+        19 => {
+            let ino = r.read_u64()?;
+            let raw_vr = r.read_bytes(blake3::VERITY_ROOT_ENCODED_LEN)?;
+            let vr = MetaVerityRootItem::decode(raw_vr)?;
+            let ext_cnt = r.read_u32()? as usize;
+            if ext_cnt > 8192 || ext_cnt.saturating_mul(32) > r.remaining() {
+                return Err(EINVAL);
+            }
+            let mut vexts = ExtentList::new();
+            let mut covered = 0u64;
+            for _ in 0..ext_cnt {
+                let loff = r.read_u64()?;
+                let llen = r.read_u64()?;
+                let pblk = r.read_u64()?;
+                let pblks = r.read_u64()?;
+                let ext = Extent {
+                    logical_offset: loff,
+                    logical_len: llen,
+                    phys_block: pblk,
+                    phys_blocks: pblks,
+                    birth_gen: st.replay_birth_gen,
+                };
+                validate_extent(&ext, st.data_start_block, st.total_blocks)?;
+                if loff != covered {
+                    return Err(EINVAL);
+                }
+                covered = covered.checked_add(llen).ok_or(EINVAL)?;
+                vexts.push_ordered(ext)?;
+            }
+            let mtime = Timestamp::decode(r)?;
+            let expected_bytes = vr
+                .hash_block_count
+                .checked_mul(VERITY_BLOCK_SIZE_U64)
+                .ok_or(EINVAL)?;
+            if covered != expected_bytes {
+                return Err(EINVAL);
+            }
+            // M6/H1: mark every replayed Merkle hash extent allocated in ExtentAllocator.
+            for ext in vexts.iter() {
+                st.allocator
+                    .replay_mark_allocated(ext.phys_block, ext.phys_blocks)?;
+            }
+            if let Some(p) = st.fault_inode(ino)? {
+                // SAFETY: `p` is refcounted by `fault_inode` and released below.
+                unsafe {
+                    (*p).write(|m| {
+                        m.verity_root = Some(vr);
+                        m.verity_extents = vexts;
+                        m.fs_flags |= INODE_F_VERITY;
+                        m.mtime = mtime;
+                    });
+                    (*p).is_verity.store(true, Ordering::Release);
+                    st.mark(p, DIRTY_VERITY | DIRTY_ATTR)?;
+                    GranfsInode::dec_ref(p);
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -11656,7 +15205,7 @@ fn replay_wal_record_v3(
         1 | 2 | 3 | 12 => replay_wal_inode_life(st, tag, r),
         4 | 5 => replay_wal_dir(st, tag, r),
         6 | 7 | 8 | 15 | 18 => replay_wal_data(st, tag, r),
-        9 | 10 | 11 | 13 | 14 | 16 | 17 => replay_wal_meta(st, tag, r),
+        9 | 10 | 11 | 13 | 14 | 16 | 17 | 19 => replay_wal_meta(st, tag, r),
         _ => Ok(()),
     }
 }
@@ -11831,6 +15380,7 @@ fn mount_alloc_gsb(
     let sb_val = sb_disk.clone();
     let now_j = unsafe { bindings::granfs_jiffies() } as u64;
     let ram_pages = unsafe { bindings::granfs_totalram_pages() } as u64;
+    let total_ram_bytes = unsafe { bindings::granfs_totalram_bytes() };
     let dirty_wm = (ram_pages / 16).clamp(2_048, DIRTY_INODE_CKPT_WATERMARK);
 
     let gsb = unsafe {
@@ -11857,6 +15407,8 @@ fn mount_alloc_gsb(
         ptr::write(ptr::addr_of_mut!((*p).next_ephem_ino), AtomicU64::new(EPHEMERAL_INO_BASE));
         ptr::write(ptr::addr_of_mut!((*p).ephemeral_inode_count), AtomicU64::new(0));
         ptr::write(ptr::addr_of_mut!((*p).max_ephemeral_inodes), AtomicU64::new(max_ephem_ino_limit));
+        ptr::write(ptr::addr_of_mut!((*p).tx_table), TxTable::new(total_ram_bytes / 4));
+        ptr::write(ptr::addr_of_mut!((*p).global_dir_seq), AtomicU64::new(0));
         ptr::write(ptr::addr_of_mut!((*p).next_snap_id), AtomicU64::new(next_snap_id));
         ptr::write(ptr::addr_of_mut!((*p).last_ckpt_jiffies), AtomicU64::new(now_j));
         ptr::write(ptr::addr_of_mut!((*p).discard_enabled), AtomicBool::new(discard_on));
@@ -11881,6 +15433,7 @@ fn mount_alloc_gsb(
         bindings::granfs_rwsem_init_class(gsb.checkpoint_quiesce.get(), 1);
         bindings::granfs_rwsem_init_class(gsb.snap_lock.get(), 2);
         bindings::granfs_rwsem_init_class(gsb.tree_root_lock.get(), 4);
+        gsb.tx_table.init();
         gsb.allocator.init_locks();
         gsb.wal.init_locks();
         for ds in gsb.dio_inflight.iter() {

@@ -93,10 +93,10 @@ impl AllocGroup {
     fn mark_allocated_from_free(&mut self, start: u64, count: u64) {
         let end = start + count;
         let mut hits: Vec<(u64, u64)> = Vec::new();
-        if let Some((&f_start, &f_len)) = self.free_by_offset.range(..start).next_back() {
-            if f_start + f_len > start {
-                hits.push((f_start, f_len));
-            }
+        if let Some((&f_start, &f_len)) = self.free_by_offset.range(..start).next_back()
+            && f_start + f_len > start
+        {
+            hits.push((f_start, f_len));
         }
         for (&f_start, &f_len) in self.free_by_offset.range(start..end) {
             hits.push((f_start, f_len));
@@ -127,13 +127,13 @@ impl AllocGroup {
         self.free_blocks += count;
 
         // Coalesce with preceding free extent.
-        if let Some((&prev_start, &prev_len)) = self.free_by_offset.range(..start).next_back() {
-            if prev_start + prev_len == start {
-                self.free_by_offset.remove(&prev_start);
-                self.free_by_len.remove(&(prev_len, prev_start));
-                start = prev_start;
-                count += prev_len;
-            }
+        if let Some((&prev_start, &prev_len)) = self.free_by_offset.range(..start).next_back()
+            && prev_start + prev_len == start
+        {
+            self.free_by_offset.remove(&prev_start);
+            self.free_by_len.remove(&(prev_len, prev_start));
+            start = prev_start;
+            count += prev_len;
         }
 
         // Coalesce with following free extent.
@@ -412,11 +412,11 @@ impl ExtentAllocator {
                 } else {
                     Some(ag.lock())
                 };
-                if let Some(mut guard) = guard_opt {
-                    if let Some(blk) = guard.alloc_contiguous(count) {
-                        self.free_blocks_total.fetch_sub(count, Ordering::Relaxed);
-                        return Ok(blk);
-                    }
+                if let Some(mut guard) = guard_opt
+                    && let Some(blk) = guard.alloc_contiguous(count)
+                {
+                    self.free_blocks_total.fetch_sub(count, Ordering::Relaxed);
+                    return Ok(blk);
                 }
             }
         }

@@ -238,6 +238,7 @@ pub struct Inode {
     pub mtime: Timestamp,
     pub ctime: Timestamp,
     pub btime: Timestamp,
+    #[allow(clippy::type_complexity)]
     pub xattrs: Option<Box<FxHashMap<Box<[u8]>, Box<[u8]>>>>,
     /// In-memory only (never serialized): set under the inode lock when the inode has been
     /// destroyed and its extents handed back. Any operation that would attach new extents to it

@@ -249,6 +249,7 @@ if dmesg | grep -iE "BUG:|Oops:|WARNING:|Kernel panic|Out of memory|Killed proce
     halt_vm
 fi
 echo "LOWRAM_SCALE_PASS"
+sleep 1
 halt_vm
 INITEOF
 chmod +x "$STAGE/init"

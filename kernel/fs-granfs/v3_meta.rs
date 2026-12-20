@@ -3,24 +3,26 @@
 //! lazy snapshot reference reconciliation, orphan scanning, and snapshot readers.
 
 use crate::allocator::ExtentAllocator;
+use crate::blake3::VERITY_BLOCK_SIZE_U64;
 use crate::format::{
     fnv1a_64, BinReader, NofsGuard, Timestamp, MAX_REAL_INO, MAX_SYMLINK_LEN, MAX_XATTRS_PER_INODE,
     MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN, NODE_TYPE_META,
 };
 use crate::inode::{
-    DirDelta, Extent, ExtentList, FastDir, GranfsInode, XattrItem, DIRTY_ATTR, DIRTY_CRCS,
-    DIRTY_DELETED, DIRTY_DIR, DIRTY_EXTENTS, DIRTY_INLINE, DIRTY_NEW, DIRTY_ORPHAN, DIRTY_SYMLINK,
-    DIRTY_XATTR, EPHEM_ROOT, INODE_F_EPHEMERAL,
+    validate_extent, DirDelta, Extent, ExtentList, FastDir, GranfsInode, XattrItem, DIRTY_ATTR,
+    DIRTY_CRCS, DIRTY_DELETED, DIRTY_DIR, DIRTY_EXTENTS, DIRTY_INLINE, DIRTY_NEW, DIRTY_ORPHAN,
+    DIRTY_SYMLINK, DIRTY_VERITY, DIRTY_XATTR, EPHEM_ROOT, INODE_F_EPHEMERAL, INODE_F_VERITY,
 };
 use crate::metacache::{BTreeKey, MetaCache, VerifyCtx};
 use crate::ondisk_btree::{
     decode_block_crc_chunk, decode_dir_hash_bucket, decode_dir_index_item, dir_hash_key,
     encode_block_crc_chunk, encode_dir_hash_bucket, encode_dir_index_item, lookup_item,
     scan_range, CowOp, CowSnapCtx, MetaDirHashEntry, MetaExtentItem, MetaInodeItem,
-    INODE_FLAG_HAS_CRCS, INODE_FLAG_HAS_XATTRS, INODE_FLAG_INLINE, META_ITEM_BLOCK_CRC,
-    META_ITEM_DIR_HASH, META_ITEM_DIR_INDEX, META_ITEM_EXTENT, META_ITEM_INLINE_DATA,
-    META_ITEM_INODE, META_ITEM_ORPHAN, META_ITEM_SYMLINK_CHUNK, META_ITEM_XATTR_CHUNK,
-    ORPHAN_OBJ_ID, SYMLINK_CHUNK_MAX, XATTR_CHUNK_MAX,
+    MetaVerityRootItem, INODE_FLAG_HAS_CRCS, INODE_FLAG_HAS_VERITY, INODE_FLAG_HAS_XATTRS,
+    INODE_FLAG_INLINE, META_ITEM_BLOCK_CRC, META_ITEM_DIR_HASH, META_ITEM_DIR_INDEX,
+    META_ITEM_EXTENT, META_ITEM_INLINE_DATA, META_ITEM_INODE, META_ITEM_MAX_PER_INODE,
+    META_ITEM_ORPHAN, META_ITEM_SYMLINK_CHUNK, META_ITEM_VERITY_EXTENT, META_ITEM_VERITY_ROOT,
+    META_ITEM_XATTR_CHUNK, ORPHAN_OBJ_ID, SYMLINK_CHUNK_MAX, XATTR_CHUNK_MAX,
 };
 use core::sync::atomic::Ordering;
 use kernel::alloc::{KVVec, KVec};
@@ -178,13 +180,101 @@ pub fn fault_inode_from_meta_tree(
             .iter()
             .any(|e| !allocator.is_exclusive(e.phys_block, e.phys_blocks));
 
+    let has_verity = is_reg_mode(mi.mode)
+        && ((mi.fs_flags & INODE_F_VERITY) != 0 || (mi.inline_flags & INODE_FLAG_HAS_VERITY) != 0);
+    let mut verity_root: Option<MetaVerityRootItem> = None;
+    let mut verity_extents = ExtentList::new();
+    if has_verity {
+        if (mi.fs_flags & INODE_F_VERITY) == 0 {
+            return Err(EIO);
+        }
+        let Some(raw_vr) = lookup_item(
+            cache,
+            bdev,
+            ctx,
+            tree.root_block,
+            tree.tree_height,
+            NODE_TYPE_META,
+            tree.max_gen,
+            BTreeKey::new(ino, META_ITEM_VERITY_ROOT, 0),
+        )?
+        else {
+            return Err(EIO);
+        };
+        let vr = MetaVerityRootItem::decode(raw_vr.as_slice())?;
+        if vr.data_size != mi.size {
+            return Err(EIO);
+        }
+        if vr.hash_block_count > 0 {
+            let mut ext_err: Option<Error> = None;
+            scan_range(
+                cache,
+                bdev,
+                ctx,
+                tree.root_block,
+                tree.tree_height,
+                NODE_TYPE_META,
+                tree.max_gen,
+                BTreeKey::new(ino, META_ITEM_VERITY_EXTENT, 0),
+                BTreeKey::new(ino, META_ITEM_VERITY_EXTENT, u64::MAX),
+                |k, val| {
+                    let me = match MetaExtentItem::decode(val) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            ext_err = Some(e);
+                            return Ok(false);
+                        }
+                    };
+                    let ext = Extent {
+                        logical_offset: k.item_key,
+                        logical_len: me.logical_len,
+                        phys_block: me.phys_block,
+                        phys_blocks: me.phys_blocks,
+                        birth_gen: me.birth_gen,
+                    };
+                    if validate_extent(&ext, ctx.data_start_block, ctx.total_blocks).is_err() {
+                        ext_err = Some(EIO);
+                        return Ok(false);
+                    }
+                    if let Err(e) = verity_extents.push_ordered(ext) {
+                        ext_err = Some(e);
+                        return Ok(false);
+                    }
+                    Ok(true)
+                },
+            )?;
+            if let Some(e) = ext_err {
+                return Err(e);
+            }
+            let expected_bytes = vr
+                .hash_block_count
+                .checked_mul(VERITY_BLOCK_SIZE_U64)
+                .ok_or(EIO)?;
+            let mut covered = 0u64;
+            for ext in verity_extents.iter() {
+                if ext.logical_offset != covered {
+                    return Err(EIO);
+                }
+                covered = covered.checked_add(ext.logical_len).ok_or(EIO)?;
+            }
+            if covered != expected_bytes {
+                return Err(EIO);
+            }
+        }
+        verity_root = Some(vr);
+    }
+
     let is_ephem_root = is_dir && (mi.fs_flags & INODE_F_EPHEMERAL) != 0;
     let dir_empty_init = !is_dir || is_ephem_root || mi.dir_next_seq == 0;
     let ptr = GranfsInode::new_with_rdev(ino, mi.mode, mi.uid, mi.gid, mi.nlink, mi.rdev)?;
+    // SAFETY: `ptr` was freshly allocated and is not yet published to any other thread.
     let res = unsafe {
         if is_ephem_root {
             (*ptr).ephemeral_state.store(EPHEM_ROOT, Ordering::Release);
         }
+        (*ptr)
+            .is_verity
+            .store(verity_root.is_some(), Ordering::Release);
         (*ptr).is_inline_atomic.store(is_inline, Ordering::Release);
         (*ptr).has_shared_extents.store(has_shared, Ordering::Release);
         (*ptr)
@@ -203,6 +293,8 @@ pub fn fault_inode_from_meta_tree(
             m.extents = extents;
             m.dir.next_seq = if is_ephem_root { 0 } else { mi.dir_next_seq };
             m.symlink = symlink;
+            m.verity_root = verity_root;
+            m.verity_extents = verity_extents;
             Ok(())
         })
     };
@@ -887,6 +979,7 @@ pub struct CapturedDirtyInode {
     pub is_inline: bool,
     pub has_xattrs: bool,
     pub has_crcs: bool,
+    pub has_verity: bool,
     pub dir_next_seq: u64,
     pub extent_count_hint: u32,
     pub inline_data: KVec<u8>,
@@ -896,6 +989,8 @@ pub struct CapturedDirtyInode {
     pub dir_deltas: KVVec<DirDelta>,
     pub symlink: KVec<u8>,
     pub xattrs: KVec<XattrItem>,
+    pub verity_root: Option<MetaVerityRootItem>,
+    pub verity_extents: KVec<Extent>,
 }
 
 /// Snapshot dirty fields from `gi` while `checkpoint_quiesce` write lock is held without clearing
@@ -903,7 +998,7 @@ pub struct CapturedDirtyInode {
 /// the checkpoint superblock commit succeeds.
 pub fn capture_dirty_inode(gi: &GranfsInode) -> Result<Option<CapturedDirtyInode>> {
     let _nofs = NofsGuard::new();
-    if gi.is_ephemeral_child() {
+    if gi.is_ephemeral_child() || gi.is_tx_staged() {
         return Ok(None);
     }
     let is_ephem_root = gi.is_ephemeral_root();
@@ -1001,6 +1096,19 @@ pub fn capture_dirty_inode(gi: &GranfsInode) -> Result<Option<CapturedDirtyInode
             }
         }
 
+        let mut cap_verity_extents = KVec::new();
+        let cap_verity_root = if (flags & DIRTY_DELETED) == 0 {
+            if (flags & DIRTY_VERITY) != 0 {
+                cap_verity_extents.reserve(m.verity_extents.len(), GFP_KERNEL)?;
+                for ext in m.verity_extents.iter() {
+                    cap_verity_extents.push(ext, GFP_KERNEL)?;
+                }
+            }
+            m.verity_root
+        } else {
+            None
+        };
+
         let has_xattrs = if gi.xattrs_loaded.load(Ordering::Acquire) {
             !m.xattrs.is_empty()
         } else {
@@ -1028,6 +1136,7 @@ pub fn capture_dirty_inode(gi: &GranfsInode) -> Result<Option<CapturedDirtyInode
             is_inline: m.is_inline,
             has_xattrs,
             has_crcs,
+            has_verity: cap_verity_root.is_some(),
             dir_next_seq: if is_ephem_root { 0 } else { m.dir.next_seq },
             extent_count_hint: m.extents.len() as u32,
             inline_data: cap_inline,
@@ -1037,10 +1146,130 @@ pub fn capture_dirty_inode(gi: &GranfsInode) -> Result<Option<CapturedDirtyInode
             dir_deltas: cap_deltas,
             symlink: cap_symlink,
             xattrs: cap_xattrs,
+            verity_root: cap_verity_root,
+            verity_extents: cap_verity_extents,
         })
     })?;
 
     Ok(Some(res))
+}
+
+/// Capture a staged transaction inode (`gi.is_tx_staged()`) for atomic `TX_COMMIT` persistence
+/// WITHOUT mutating `gi` before Superblock FUA succeeds. Stamps `commit_birth_gen` on all extents
+/// and verity extents so snapshots taken after commit track them identically to normal files.
+pub fn capture_staged_inode_for_commit(
+    gi: &GranfsInode,
+    commit_birth_gen: u64,
+    is_new_dir_promoted: bool,
+) -> Result<CapturedDirtyInode> {
+    let _nofs = NofsGuard::new();
+    let res = gi.read(|m| -> Result<CapturedDirtyInode> {
+        let mut flags = DIRTY_NEW | DIRTY_ATTR;
+        let mut cap_inline = KVec::new();
+        let mut cap_extents = KVec::new();
+        if m.is_inline {
+            flags |= DIRTY_INLINE;
+            cap_inline.extend_from_slice(m.inline_data.as_slice(), GFP_KERNEL)?;
+        } else if !m.extents.is_empty() {
+            flags |= DIRTY_EXTENTS;
+            cap_extents.reserve(m.extents.len(), GFP_KERNEL)?;
+            for mut ext in m.extents.iter() {
+                ext.birth_gen = commit_birth_gen;
+                cap_extents.push(ext, GFP_KERNEL)?;
+            }
+        }
+        let mut cap_symlink = KVec::new();
+        if is_lnk_mode(m.mode) {
+            flags |= DIRTY_SYMLINK;
+            cap_symlink.extend_from_slice(m.symlink.as_slice(), GFP_KERNEL)?;
+        }
+        let mut cap_xattrs = KVec::new();
+        if !m.xattrs.is_empty() {
+            flags |= DIRTY_XATTR;
+            cap_xattrs.reserve(m.xattrs.len(), GFP_KERNEL)?;
+            for xa in m.xattrs.iter() {
+                cap_xattrs.push(
+                    XattrItem {
+                        name: clone_kvec(xa.name.as_slice())?,
+                        value: clone_kvec(xa.value.as_slice())?,
+                    },
+                    GFP_KERNEL,
+                )?;
+            }
+        }
+        let mut cap_crcs: KVec<(u64, KVec<u8>)> = KVec::new();
+        let has_crcs = !m.block_crcs.is_empty();
+        if has_crcs {
+            flags |= DIRTY_CRCS;
+            let mut cids = KVec::new();
+            m.block_crcs.append_disk_cids(&mut cids)?;
+            for &dcid in cids.iter() {
+                let mut arr = [0u32; 256];
+                m.block_crcs.copy_window(dcid * 256, &mut arr);
+                if let Some(payload) = encode_block_crc_chunk(&arr)? {
+                    cap_crcs.push((dcid, payload), GFP_KERNEL)?;
+                }
+            }
+        }
+        let mut cap_deltas: KVVec<DirDelta> = KVVec::new();
+        if is_dir_mode(m.mode) && is_new_dir_promoted && !m.dir.is_empty() {
+            flags |= DIRTY_DIR;
+            for slot_opt in m.dir.slots.iter() {
+                if let Some(slot) = slot_opt {
+                    cap_deltas.push(
+                        DirDelta::Insert {
+                            hash: slot.hash,
+                            name: clone_kvec(slot.name.as_slice())?,
+                            child_ino: slot.ino,
+                            d_type: slot.d_type,
+                            dir_seq: slot.dir_seq,
+                        },
+                        GFP_KERNEL,
+                    )?;
+                }
+            }
+        }
+        let mut cap_verity_extents = KVec::new();
+        let cap_verity_root = m.verity_root;
+        if cap_verity_root.is_some() {
+            flags |= DIRTY_VERITY;
+            cap_verity_extents.reserve(m.verity_extents.len(), GFP_KERNEL)?;
+            for mut ext in m.verity_extents.iter() {
+                ext.birth_gen = commit_birth_gen;
+                cap_verity_extents.push(ext, GFP_KERNEL)?;
+            }
+        }
+        Ok(CapturedDirtyInode {
+            ino: gi.ino,
+            flags,
+            mode: m.mode,
+            uid: m.uid,
+            gid: m.gid,
+            nlink: m.nlink,
+            rdev: m.rdev,
+            fs_flags: m.fs_flags,
+            size: m.size,
+            atime: m.atime,
+            mtime: m.mtime,
+            ctime: m.ctime,
+            is_inline: m.is_inline,
+            has_xattrs: !cap_xattrs.is_empty(),
+            has_crcs,
+            has_verity: cap_verity_root.is_some(),
+            dir_next_seq: m.dir.next_seq,
+            extent_count_hint: m.extents.len() as u32,
+            inline_data: cap_inline,
+            extents: cap_extents,
+            crc_dirty_all: has_crcs,
+            dirty_crc_chunks: cap_crcs,
+            dir_deltas: cap_deltas,
+            symlink: cap_symlink,
+            xattrs: cap_xattrs,
+            verity_root: cap_verity_root,
+            verity_extents: cap_verity_extents,
+        })
+    })?;
+    Ok(res)
 }
 
 /// Clear all checkpointed dirty flags and delta buffers on `gi` AFTER superblock FUA commit
@@ -1075,7 +1304,7 @@ pub fn append_captured_inode_ops(
         ops.push(
             CowOp::DeleteRange(
                 BTreeKey::new(ino, META_ITEM_INODE, 0),
-                BTreeKey::new(ino, META_ITEM_XATTR_CHUNK, u64::MAX),
+                BTreeKey::new(ino, META_ITEM_MAX_PER_INODE, u64::MAX),
             ),
             GFP_KERNEL,
         )?;
@@ -1108,7 +1337,8 @@ pub fn append_captured_inode_ops(
             | DIRTY_DIR
             | DIRTY_CRCS
             | DIRTY_XATTR
-            | DIRTY_SYMLINK))
+            | DIRTY_SYMLINK
+            | DIRTY_VERITY))
         != 0
     {
         let mut iflags = 0u8;
@@ -1120,6 +1350,9 @@ pub fn append_captured_inode_ops(
         }
         if cap.has_crcs {
             iflags |= INODE_FLAG_HAS_CRCS;
+        }
+        if cap.has_verity {
+            iflags |= INODE_FLAG_HAS_VERITY;
         }
         let mi = MetaInodeItem {
             mode: cap.mode,
@@ -1249,6 +1482,38 @@ pub fn append_captured_inode_ops(
                 )?;
                 off = end;
                 cidx += 1;
+            }
+        }
+    }
+
+    if (cap.flags & DIRTY_VERITY) != 0 {
+        if let Some(ref vr) = cap.verity_root {
+            ops.push(
+                CowOp::Upsert(BTreeKey::new(ino, META_ITEM_VERITY_ROOT, 0), vr.encode()?),
+                GFP_KERNEL,
+            )?;
+            ops.push(
+                CowOp::DeleteRange(
+                    BTreeKey::new(ino, META_ITEM_VERITY_EXTENT, 0),
+                    BTreeKey::new(ino, META_ITEM_VERITY_EXTENT, u64::MAX),
+                ),
+                GFP_KERNEL,
+            )?;
+            for ext in cap.verity_extents.iter() {
+                let enc = MetaExtentItem {
+                    logical_len: ext.logical_len,
+                    phys_block: ext.phys_block,
+                    phys_blocks: ext.phys_blocks,
+                    birth_gen: ext.birth_gen,
+                }
+                .encode()?;
+                ops.push(
+                    CowOp::Upsert(
+                        BTreeKey::new(ino, META_ITEM_VERITY_EXTENT, ext.logical_offset),
+                        enc,
+                    ),
+                    GFP_KERNEL,
+                )?;
             }
         }
     }

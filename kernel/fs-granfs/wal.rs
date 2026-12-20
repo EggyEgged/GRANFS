@@ -3,10 +3,12 @@
 //! chained frames, C1 non-destructive error recovery, C2 ring-wrap backpressure,
 //! M4/M5 strict prefix replay, and M6 data=ordered barriers.
 
+use crate::blake3::VERITY_ROOT_ENCODED_LEN;
 use crate::format::{
     align_up, heap_sort_by, hw_crc32c, BinReader, NofsGuard, Timestamp, VmallocBuf,
     BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, MAX_WAL_BLOCKS,
 };
+use crate::inode::Extent;
 use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -201,6 +203,12 @@ pub enum WalOp<'a> {
         size: u64,
         mtime: Timestamp,
     },
+    SetVerity {
+        ino: u64,
+        root: [u8; VERITY_ROOT_ENCODED_LEN],
+        extents: &'a [Extent],
+        mtime: Timestamp,
+    },
 }
 
 struct SliceWriter<'a> {
@@ -267,7 +275,7 @@ impl<'a> SliceWriter<'a> {
 impl WalOp<'_> {
     #[inline]
     fn marks_extent_data(&self) -> bool {
-        matches!(*self, WalOp::AddExtent { .. })
+        matches!(*self, WalOp::AddExtent { .. } | WalOp::SetVerity { .. })
     }
 
     #[inline]
@@ -297,6 +305,11 @@ impl WalOp<'_> {
             WalOp::PunchOrZero { .. } => 1 + 8 * 4 + 12,
             WalOp::CreateSnapshot { name, .. } => 1 + 8 + 4 + name.len(),
             WalOp::SetTimes { .. } => 1 + 8 + 12 * 3,
+            WalOp::SetVerity { extents, .. } => extents
+                .len()
+                .checked_mul(32)
+                .and_then(|v| v.checked_add(1 + 8 + VERITY_ROOT_ENCODED_LEN + 4 + 12))
+                .ok_or(EINVAL)?,
         };
         Ok(len)
     }
@@ -510,6 +523,24 @@ impl WalOp<'_> {
                 w.write_u64(phys_block)?;
                 w.write_u64(phys_blocks)?;
                 w.write_u64(size)?;
+                w.write_ts(mtime)?;
+            }
+            WalOp::SetVerity {
+                ino,
+                root,
+                extents,
+                mtime,
+            } => {
+                w.write_u8(19)?;
+                w.write_u64(ino)?;
+                w.write_bytes(&root)?;
+                w.write_u32(u32::try_from(extents.len()).map_err(|_| EINVAL)?)?;
+                for ext in extents {
+                    w.write_u64(ext.logical_offset)?;
+                    w.write_u64(ext.logical_len)?;
+                    w.write_u64(ext.phys_block)?;
+                    w.write_u64(ext.phys_blocks)?;
+                }
                 w.write_ts(mtime)?;
             }
         }

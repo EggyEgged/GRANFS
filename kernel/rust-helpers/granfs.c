@@ -13,6 +13,7 @@
 #include <linux/dcache.h>
 #include <linux/err.h>
 #include <linux/falloc.h>
+#include <linux/file.h>
 #include <linux/fileattr.h>
 #include <linux/fiemap.h>
 #include <linux/fs.h>
@@ -23,6 +24,8 @@
 #include <linux/lockdep_types.h>
 #include <linux/lz4.h>
 #include <linux/mm.h>
+#include <linux/mount.h>
+#include <linux/namei.h>
 #include <linux/pagemap.h>
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
@@ -69,7 +72,12 @@ void rust_helper_granfs_i_size_write(struct inode *inode, loff_t size)
 
 void rust_helper_granfs_set_nlink(struct inode *inode, unsigned int nlink)
 {
-	set_nlink(inode, nlink);
+	if (nlink == 0 && S_ISDIR(inode->i_mode)) {
+		clear_nlink(inode);
+		inode->i_flags |= S_DEAD;
+	} else {
+		set_nlink(inode, nlink);
+	}
 }
 
 void rust_helper_granfs_inc_nlink(struct inode *inode)
@@ -500,13 +508,14 @@ int rust_helper_granfs_bdev_flush(struct block_device *bdev)
 }
 
 /* ---- Locking helpers (rw_semaphore & spinlock & mutex) ---- */
-static struct lock_class_key granfs_rwsem_keys[5];
-static const char *const granfs_rwsem_names[5] = {
+static struct lock_class_key granfs_rwsem_keys[6];
+static const char *const granfs_rwsem_names[6] = {
 	"granfs_shard_rwsem",
 	"granfs_quiesce_rwsem",
 	"granfs_snap_rwsem",
 	"granfs_inode_rwsem",
 	"granfs_treeroot_rwsem",
+	"granfs_tx_op_rwsem",
 };
 
 void rust_helper_granfs_rwsem_init(struct rw_semaphore *sem)
@@ -516,7 +525,7 @@ void rust_helper_granfs_rwsem_init(struct rw_semaphore *sem)
 
 void rust_helper_granfs_rwsem_init_class(struct rw_semaphore *sem, unsigned int cls)
 {
-	unsigned int idx = cls < 5 ? cls : 0;
+	unsigned int idx = cls < 6 ? cls : 0;
 
 	__init_rwsem(sem, granfs_rwsem_names[idx], &granfs_rwsem_keys[idx]);
 }
@@ -556,13 +565,14 @@ void rust_helper_granfs_spin_unlock(spinlock_t *lock)
 	spin_unlock(lock);
 }
 
-static struct lock_class_key granfs_mutex_keys[5];
-static const char *const granfs_mutex_names[5] = {
+static struct lock_class_key granfs_mutex_keys[6];
+static const char *const granfs_mutex_names[6] = {
 	"granfs_ag_mutex",
 	"granfs_reap_mutex",
 	"granfs_sbmeta_mutex",
 	"granfs_wal_mutex",
 	"granfs_metacache_mutex",
+	"granfs_tx_table_mutex",
 };
 
 void rust_helper_granfs_mutex_init(struct mutex *lock)
@@ -572,7 +582,7 @@ void rust_helper_granfs_mutex_init(struct mutex *lock)
 
 void rust_helper_granfs_mutex_init_class(struct mutex *lock, unsigned int cls)
 {
-	unsigned int idx = cls < 5 ? cls : 0;
+	unsigned int idx = cls < 6 ? cls : 0;
 
 	__mutex_init(lock, granfs_mutex_names[idx], &granfs_mutex_keys[idx]);
 }
@@ -691,13 +701,49 @@ void rust_helper_granfs_generic_fillattr(struct mnt_idmap *idmap,
 void rust_helper_granfs_statx_set_fs_flags(struct kstat *stat, u32 fs_flags)
 {
 	stat->attributes_mask |=
-		STATX_ATTR_IMMUTABLE | STATX_ATTR_APPEND | STATX_ATTR_NODUMP;
+		STATX_ATTR_IMMUTABLE | STATX_ATTR_APPEND | STATX_ATTR_NODUMP |
+		STATX_ATTR_VERITY;
 	if (fs_flags & FS_IMMUTABLE_FL)
 		stat->attributes |= STATX_ATTR_IMMUTABLE;
 	if (fs_flags & FS_APPEND_FL)
 		stat->attributes |= STATX_ATTR_APPEND;
 	if (fs_flags & FS_NODUMP_FL)
 		stat->attributes |= STATX_ATTR_NODUMP;
+	if (fs_flags & FS_VERITY_FL)
+		stat->attributes |= STATX_ATTR_VERITY;
+}
+
+int rust_helper_granfs_deny_write_access(struct file *file)
+{
+	return deny_write_access(file);
+}
+
+void rust_helper_granfs_allow_write_access(struct file *file)
+{
+	allow_write_access(file);
+}
+
+bool rust_helper_granfs_file_is_write(const struct file *file)
+{
+	return (file->f_mode & FMODE_WRITE) != 0;
+}
+
+bool rust_helper_granfs_inode_owner_or_capable(struct file *file)
+{
+	return inode_owner_or_capable(file_mnt_idmap(file), file_inode(file));
+}
+
+void rust_helper_granfs_folio_copy_out(struct folio *folio, void *dst, size_t len)
+{
+	size_t fsize = folio_size(folio);
+	size_t copy_n = min(len, fsize);
+	void *kaddr = kmap_local_folio(folio, 0);
+
+	if (copy_n > 0)
+		memcpy(dst, kaddr, copy_n);
+	if (copy_n < len)
+		memset((u8 *)dst + copy_n, 0, len - copy_n);
+	kunmap_local(kaddr);
 }
 
 int rust_helper_granfs_vfs_remap_file_range_prep(struct file *file_in, loff_t pos_in,
@@ -1404,4 +1450,170 @@ void rust_helper_granfs_shrinker_destroy(void *wrap_ptr)
 	if (w->shrinker)
 		shrinker_free(w->shrinker);
 	kfree(w);
+}
+
+/* ---- Arbitrary-directory atomic transaction (GRANFS_IOC_TX_*) helpers ---- */
+u64 rust_helper_granfs_totalram_bytes(void)
+{
+	return (u64)totalram_pages() * (u64)PAGE_SIZE;
+}
+
+int rust_helper_granfs_inode_permission_write(struct file *file, struct inode *inode)
+{
+	return inode_permission(file_mnt_idmap(file), inode, MAY_WRITE);
+}
+
+int rust_helper_granfs_tx_prep_dir_fd(struct file *dir_file,
+				      struct inode *staging_inode,
+				      const struct file_operations *tx_fops,
+				      struct file **out_file,
+				      struct dentry **out_dentry)
+{
+	struct dentry *d;
+	struct path path;
+	struct file *f;
+	int fd;
+
+	d = d_make_root(igrab(staging_inode));
+	if (!d)
+		return -ENOMEM;
+
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		dput(d);
+		return fd;
+	}
+
+	path.mnt = dir_file->f_path.mnt;
+	path.dentry = d;
+	f = dentry_open(&path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, current_cred());
+	if (IS_ERR(f)) {
+		put_unused_fd(fd);
+		dput(d);
+		return PTR_ERR(f);
+	}
+
+	/* Install TX root fops ONLY on the owning tx_fd (so child openat(".") never aborts TX). */
+	if (tx_fops)
+		replace_fops(f, fops_get(tx_fops));
+
+	*out_file = f;
+	*out_dentry = d;
+	return fd;
+}
+
+void rust_helper_granfs_tx_install_fd(int fd, struct file *f)
+{
+	fd_install(fd, f);
+}
+
+void rust_helper_granfs_tx_abort_fd(int fd, struct file *f, struct dentry *d)
+{
+	if (f)
+		fput(f);
+	if (fd >= 0)
+		put_unused_fd(fd);
+	if (d)
+		dput(d);
+}
+
+void rust_helper_granfs_dput(struct dentry *dentry)
+{
+	if (dentry)
+		dput(dentry);
+}
+
+void rust_helper_granfs_shrink_dcache_parent(struct dentry *dentry)
+{
+	if (dentry)
+		shrink_dcache_parent(dentry);
+}
+
+int rust_helper_granfs_filemap_flush_if_cached(struct super_block *sb, u64 ino)
+{
+	struct inode *inode = ilookup(sb, (unsigned long)ino);
+	int rc = 0;
+
+	if (!inode)
+		return 0;
+	rc = filemap_write_and_wait(inode->i_mapping);
+	inode_dio_wait(inode);
+	iput(inode);
+	return rc;
+}
+
+void rust_helper_granfs_tx_discard_pagecache_if_cached(struct super_block *sb, u64 ino)
+{
+	struct inode *inode = ilookup(sb, (unsigned long)ino);
+
+	if (!inode)
+		return;
+	inode_dio_wait(inode);
+	truncate_inode_pages(inode->i_mapping, 0);
+	iput(inode);
+}
+
+void rust_helper_granfs_dcache_invalidate_child(struct super_block *sb,
+						u64 parent_ino,
+						const char *name,
+						size_t name_len)
+{
+	struct inode *parent_inode;
+	struct dentry *parent_dentry;
+	struct dentry *child;
+	struct qstr qname;
+
+	if (!name || name_len == 0 || name_len > NAME_MAX)
+		return;
+	parent_inode = ilookup(sb, (unsigned long)parent_ino);
+	if (!parent_inode)
+		return;
+	parent_dentry = d_find_alias(parent_inode);
+	if (!parent_dentry) {
+		iput(parent_inode);
+		return;
+	}
+	qname = QSTR_LEN(name, (unsigned int)name_len);
+	qname.hash = full_name_hash(parent_dentry, qname.name, qname.len);
+	child = d_lookup(parent_dentry, &qname);
+	if (!IS_ERR_OR_NULL(child)) {
+		if (d_is_positive(child))
+			d_invalidate(child);
+		else
+			d_drop(child);
+		dput(child);
+	}
+	dput(parent_dentry);
+	iput(parent_inode);
+}
+
+void rust_helper_granfs_icache_sync_nlink(struct super_block *sb, u64 ino, u32 nlink)
+{
+	struct inode *inode = ilookup(sb, (unsigned long)ino);
+
+	if (!inode)
+		return;
+	if (nlink == 0 && S_ISDIR(inode->i_mode)) {
+		clear_nlink(inode);
+		inode->i_flags |= S_DEAD;
+	} else {
+		set_nlink(inode, nlink);
+	}
+	iput(inode);
+}
+
+void rust_helper_granfs_icache_sync_dir_attr(struct super_block *sb,
+					     u64 ino,
+					     u64 size,
+					     s64 mtime_sec,
+					     u32 mtime_nsec)
+{
+	struct inode *inode = ilookup(sb, (unsigned long)ino);
+
+	if (!inode)
+		return;
+	i_size_write(inode, (loff_t)size);
+	inode_set_mtime(inode, mtime_sec, mtime_nsec);
+	inode_set_ctime(inode, mtime_sec, mtime_nsec);
+	iput(inode);
 }

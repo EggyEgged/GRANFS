@@ -20,8 +20,480 @@ const FS_IOC_SETFLAGS: libc::Ioctl = 0x4008_6602u32 as libc::Ioctl;
 const FITRIM: libc::Ioctl = 0xC018_5879u32 as libc::Ioctl;
 const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660Bu32 as libc::Ioctl;
 const GRANFS_IOC_RESIZE_FS: libc::Ioctl = 0x4010_4701u32 as libc::Ioctl;
+const GRANFS_IOC_ENABLE_VERITY: libc::Ioctl = 0xC040_4705u32 as libc::Ioctl;
+const GRANFS_IOC_MEASURE_VERITY: libc::Ioctl = 0x8040_4706u32 as libc::Ioctl;
+const GRANFS_IOC_TX_BEGIN: libc::Ioctl = 0xC020_4707u32 as libc::Ioctl;
+const GRANFS_IOC_TX_COMMIT: libc::Ioctl = 0xC020_4708u32 as libc::Ioctl;
+const GRANFS_IOC_TX_ABORT: libc::Ioctl = 0x0000_4709u32 as libc::Ioctl;
+const GRANFS_IOC_TX_UNLINK: libc::Ioctl = 0x4018_470Au32 as libc::Ioctl;
+const FICLONE: libc::Ioctl = 0x4004_9409u32 as libc::Ioctl;
+const FICLONERANGE: libc::Ioctl = 0x4020_940Du32 as libc::Ioctl;
 const FS_IMMUTABLE_FL: libc::c_long = 0x0000_0010;
 const FS_APPEND_FL: libc::c_long = 0x0000_0020;
+const FS_VERITY_FL: libc::c_long = 0x0010_0000;
+const STATX_ATTR_VERITY: u64 = 0x0010_0000;
+const TX_UNLINK_RMDIR: u32 = 1 << 1;
+
+#[repr(C)]
+struct GranfsVerityEnableArgs {
+    version: u32,
+    hash_alg: u32,
+    block_size: u32,
+    flags: u32,
+    data_size: u64,
+    hash_blocks: u64,
+    root_hash: [u8; 32],
+}
+
+#[repr(C)]
+struct GranfsVerityMeasureArgs {
+    version: u32,
+    hash_alg: u32,
+    block_size: u32,
+    levels: u32,
+    data_size: u64,
+    hash_blocks: u64,
+    root_hash: [u8; 32],
+}
+
+#[repr(C)]
+struct GranfsTxBeginArgs {
+    flags: u32,
+    tx_fd: i32,
+    tx_id: u64,
+    reserved: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Debug)]
+struct GranfsTxCommitArgs {
+    flags: u32,
+    _pad: u32,
+    generation: u64,
+    committed_inodes: u64,
+    reserved: u64,
+}
+
+#[repr(C)]
+struct GranfsTxUnlinkArgs {
+    path_ptr: u64,
+    path_len: u32,
+    flags: u32,
+    reserved: u64,
+}
+
+#[repr(C)]
+struct FileCloneRange {
+    src_fd: i64,
+    src_offset: u64,
+    src_length: u64,
+    dest_offset: u64,
+}
+
+fn enable_verity(f: &File) -> GranfsVerityEnableArgs {
+    let mut a = GranfsVerityEnableArgs {
+        version: granfs_core::verity::VERITY_VERSION as u32,
+        hash_alg: granfs_core::verity::VERITY_HASH_ALG_BLAKE3 as u32,
+        block_size: granfs_core::verity::VERITY_BLOCK_SIZE as u32,
+        flags: 0,
+        data_size: 0,
+        hash_blocks: 0,
+        root_hash: [0u8; 32],
+    };
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), GRANFS_IOC_ENABLE_VERITY, &mut a) };
+    assert!(
+        rc == 0,
+        "GRANFS_IOC_ENABLE_VERITY failed: {}",
+        std::io::Error::last_os_error()
+    );
+    a
+}
+
+fn measure_verity(f: &File) -> GranfsVerityMeasureArgs {
+    let mut a = GranfsVerityMeasureArgs {
+        version: 0,
+        hash_alg: 0,
+        block_size: 0,
+        levels: 0,
+        data_size: 0,
+        hash_blocks: 0,
+        root_hash: [0u8; 32],
+    };
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), GRANFS_IOC_MEASURE_VERITY, &mut a) };
+    assert!(
+        rc == 0,
+        "GRANFS_IOC_MEASURE_VERITY failed: {}",
+        std::io::Error::last_os_error()
+    );
+    a
+}
+
+fn statfs_bfree(path: &Path) -> u64 {
+    let f = File::open(path).expect("open for statfs");
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    check(unsafe { libc::fstatfs(f.as_raw_fd(), &mut sfs) }, "fstatfs");
+    sfs.f_bfree
+}
+
+fn force_sync_ckpt(path: &Path) {
+    unsafe { libc::sync() };
+    let mut cur = path;
+    loop {
+        let ctl = cur.join(".granfs").join("ctl");
+        if ctl.exists() {
+            let mut f = OpenOptions::new().write(true).open(&ctl).expect("open ctl");
+            f.write_all(b"checkpoint\n").expect("write checkpoint");
+            return;
+        }
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => return,
+        }
+    }
+}
+
+fn tx_begin(dir_f: &File) -> (i32, u64) {
+    let mut a = GranfsTxBeginArgs {
+        flags: 0,
+        tx_fd: -1,
+        tx_id: 0,
+        reserved: [0; 2],
+    };
+    let rc = unsafe { libc::ioctl(dir_f.as_raw_fd(), GRANFS_IOC_TX_BEGIN, &mut a) };
+    assert!(
+        rc == 0,
+        "GRANFS_IOC_TX_BEGIN failed: {}",
+        std::io::Error::last_os_error()
+    );
+    assert!(a.tx_fd >= 0);
+    (a.tx_fd, a.tx_id)
+}
+
+fn tx_commit_raw(tx_fd: i32) -> Result<GranfsTxCommitArgs, i32> {
+    let mut a = GranfsTxCommitArgs {
+        flags: 0,
+        _pad: 0,
+        generation: 0,
+        committed_inodes: 0,
+        reserved: 0,
+    };
+    let rc = unsafe { libc::ioctl(tx_fd, GRANFS_IOC_TX_COMMIT, &mut a) };
+    if rc == 0 {
+        Ok(a)
+    } else {
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO))
+    }
+}
+
+fn tx_abort(tx_fd: i32) {
+    let rc = unsafe { libc::ioctl(tx_fd, GRANFS_IOC_TX_ABORT, 0) };
+    assert!(
+        rc == 0,
+        "GRANFS_IOC_TX_ABORT failed: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+fn tx_unlink(tx_fd: i32, rel: &str, flags: u32) {
+    let b = rel.as_bytes();
+    let a = GranfsTxUnlinkArgs {
+        path_ptr: b.as_ptr() as u64,
+        path_len: b.len() as u32,
+        flags,
+        reserved: 0,
+    };
+    let rc = unsafe { libc::ioctl(tx_fd, GRANFS_IOC_TX_UNLINK, &a) };
+    assert!(
+        rc == 0,
+        "GRANFS_IOC_TX_UNLINK({rel}) failed: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+fn openat_file(dir_fd: i32, rel: &str, flags: i32, mode: u32) -> File {
+    let c = cstr(rel);
+    let fd = unsafe { libc::openat(dir_fd, c.as_ptr(), flags, mode) };
+    assert!(
+        fd >= 0,
+        "openat({rel}) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    unsafe { std::os::unix::io::FromRawFd::from_raw_fd(fd) }
+}
+
+fn assert_mmap_read_sigbus(path: &Path) {
+    let f = File::open(path).expect("open victim for mmap");
+    let len = f.metadata().unwrap().len() as usize;
+    assert!(len >= 4096);
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            unsafe { libc::_exit(2) };
+        }
+        let v = unsafe { std::ptr::read_volatile(ptr as *const u8) };
+        let _ = v;
+        unsafe { libc::_exit(0) };
+    }
+    let mut status: i32 = 0;
+    check(
+        unsafe { libc::waitpid(pid, &mut status, 0) },
+        "waitpid mmap",
+    );
+    assert!(
+        libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGBUS,
+        "expected SIGBUS reading tampered mmap {}, got status={status:#x}",
+        path.display()
+    );
+}
+
+fn assert_direct_read_eio(path: &Path) {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)
+        .expect("open victim O_DIRECT");
+    let mut buf = vec![0u8; 8192];
+    let mis = (buf.as_ptr() as usize) % 4096;
+    let off = if mis == 0 { 0 } else { 4096 - mis };
+    let nr = unsafe {
+        libc::pread(
+            f.as_raw_fd(),
+            buf[off..off + 4096].as_mut_ptr().cast(),
+            4096,
+            0,
+        )
+    };
+    let err = std::io::Error::last_os_error().raw_os_error();
+    assert!(
+        nr < 0 && err == Some(libc::EIO),
+        "expected O_DIRECT EIO on {}, got nr={nr} err={err:?}",
+        path.display()
+    );
+}
+
+fn make_verity_fuzz_images(out_dir: &Path) {
+    use granfs_core::btree_v3::{
+        ALLOC_ITEM_AG_DESC, ALLOC_ITEM_FREE_RUN, AllocAgDescItem, BTreeKey, INODE_FLAG_HAS_VERITY,
+        META_ITEM_DIR_HASH, META_ITEM_DIR_INDEX, META_ITEM_EXTENT, META_ITEM_INODE,
+        META_ITEM_VERITY_EXTENT, META_ITEM_VERITY_ROOT, MetaDirHashEntry, MetaDirIndexItem,
+        MetaExtentItem, MetaInodeItem, bulk_load_nodes, encode_dir_hash_bucket, fnv1a_64,
+    };
+    use granfs_core::format::{
+        BLOCK_SIZE_USIZE, INODE_F_VERITY, NODE_TYPE_ALLOC, NODE_TYPE_META, NODE_TYPE_SNAP, ROOT_INO,
+    };
+    use granfs_core::verity::MetaVerityRootItem;
+    use granfs_core::{ChecksumMode, CompressionMode, GranFs, MkfsOptions, Timestamp};
+    use granfs_io::BlockDevice;
+
+    let ts = Timestamp { sec: 1, nsec: 0 };
+    let valid_vr = MetaVerityRootItem::new(8192, 1, 1, [0x22u8; 32]);
+    let mut bad_hdr = valid_vr.encode();
+    bad_hdr[0] = 9;
+    bad_hdr[1] = 9;
+    bad_hdr[4..8].copy_from_slice(&0xFFu32.to_le_bytes());
+
+    let mut bad_size = valid_vr.encode();
+    bad_size[8..16].copy_from_slice(&4096u64.to_le_bytes());
+
+    let cases: [(&str, [u8; 88], Option<MetaExtentItem>); 4] = [
+        ("fuzz15_verity_bad_hdr.img", bad_hdr, None),
+        ("fuzz16_verity_bad_size_hash.img", bad_size, None),
+        ("fuzz17_verity_missing_extent.img", valid_vr.encode(), None),
+        (
+            "fuzz18_verity_oob_extent.img",
+            valid_vr.encode(),
+            Some(MetaExtentItem {
+                logical_len: 4096,
+                phys_block: 99_999,
+                phys_blocks: 1,
+                birth_gen: 2,
+            }),
+        ),
+    ];
+
+    for (fname, vr_bytes, vr_ext_opt) in cases {
+        let img = out_dir.join(fname);
+        let dev = BlockDevice::create_image(&img, 16 * 1024 * 1024, true).unwrap();
+        let mut sb = GranFs::mkfs_v3(
+            dev.clone(),
+            MkfsOptions {
+                label: "VFUZZ".into(),
+                wal_mb: 2,
+                compression: CompressionMode::Off,
+                checksum: ChecksumMode::Crc32c,
+                alloc_groups: 4,
+            },
+        )
+        .unwrap();
+        let mut next_blk = sb.data_start_block;
+        let data_phys = next_blk;
+        next_blk += 2;
+        dev.write_blocks(data_phys, &[0u8; 8192]).unwrap();
+
+        let dir_name = b"evil";
+        let h = fnv1a_64(dir_name);
+        let mut meta_items: Vec<(BTreeKey, Vec<u8>)> = vec![
+            (
+                BTreeKey::new(ROOT_INO, META_ITEM_INODE, 0),
+                MetaInodeItem {
+                    mode: 0o040755,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 2,
+                    rdev: 0,
+                    fs_flags: 0,
+                    size: 0,
+                    atime: ts,
+                    mtime: ts,
+                    ctime: ts,
+                    inline_flags: 0,
+                    dir_next_seq: 1,
+                    extent_count_hint: 0,
+                }
+                .encode(),
+            ),
+            (
+                BTreeKey::new(ROOT_INO, META_ITEM_DIR_HASH, h),
+                encode_dir_hash_bucket(&[MetaDirHashEntry {
+                    child_ino: 2,
+                    d_type: 8,
+                    dir_seq: 0,
+                    name: dir_name.to_vec(),
+                }])
+                .unwrap(),
+            ),
+            (
+                BTreeKey::new(ROOT_INO, META_ITEM_DIR_INDEX, 0),
+                MetaDirIndexItem {
+                    child_ino: 2,
+                    d_type: 8,
+                    name: dir_name.to_vec(),
+                }
+                .encode()
+                .unwrap(),
+            ),
+            (
+                BTreeKey::new(2, META_ITEM_INODE, 0),
+                MetaInodeItem {
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 1,
+                    rdev: 0,
+                    fs_flags: INODE_F_VERITY,
+                    size: 8192,
+                    atime: ts,
+                    mtime: ts,
+                    ctime: ts,
+                    inline_flags: INODE_FLAG_HAS_VERITY,
+                    dir_next_seq: 0,
+                    extent_count_hint: 1,
+                }
+                .encode(),
+            ),
+            (
+                BTreeKey::new(2, META_ITEM_EXTENT, 0),
+                MetaExtentItem {
+                    logical_len: 8192,
+                    phys_block: data_phys,
+                    phys_blocks: 2,
+                    birth_gen: 2,
+                }
+                .encode(),
+            ),
+            (
+                BTreeKey::new(2, META_ITEM_VERITY_ROOT, 0),
+                vr_bytes.to_vec(),
+            ),
+        ];
+        if let Some(vr_ext) = vr_ext_opt {
+            meta_items.push((
+                BTreeKey::new(2, META_ITEM_VERITY_EXTENT, 0),
+                vr_ext.encode(),
+            ));
+        }
+        meta_items.sort_by_key(|(k, _)| *k);
+
+        let (meta_root, meta_h, meta_nodes, snap_root, snap_h, snap_nodes) = {
+            let mut alloc_blk = || -> granfs_core::FsResult<u64> {
+                let b = next_blk;
+                next_blk += 1;
+                Ok(b)
+            };
+            let (mr, mh, mn) =
+                bulk_load_nodes(meta_items, NODE_TYPE_META, 2, sb.uuid, &mut alloc_blk).unwrap();
+            let (sr, sh, sn) =
+                bulk_load_nodes(Vec::new(), NODE_TYPE_SNAP, 2, sb.uuid, &mut alloc_blk).unwrap();
+            (mr, mh, mn, sr, sh, sn)
+        };
+        let alloc_reserve = next_blk + 4;
+        let ag_size = sb.ag_size_blocks;
+        let mut alloc_items: Vec<(BTreeKey, Vec<u8>)> = Vec::new();
+        for ag in 0..sb.num_alloc_groups {
+            let ag_s = sb.data_start_block + ag as u64 * ag_size;
+            let ag_e = (ag_s + ag_size).min(sb.total_blocks);
+            let ag_len = ag_e.saturating_sub(ag_s);
+            alloc_items.push((
+                BTreeKey::new(ag as u64, ALLOC_ITEM_AG_DESC, 0),
+                AllocAgDescItem {
+                    start_block: ag_s,
+                    total_blocks: ag_len,
+                }
+                .encode(),
+            ));
+            let fs = ag_s.max(alloc_reserve);
+            if fs < ag_e {
+                alloc_items.push((
+                    BTreeKey::new(ag as u64, ALLOC_ITEM_FREE_RUN, fs),
+                    (ag_e - fs).to_le_bytes().to_vec(),
+                ));
+            }
+        }
+        alloc_items.sort_by_key(|(k, _)| *k);
+        let mut alloc_blk2 = || -> granfs_core::FsResult<u64> {
+            let b = next_blk;
+            next_blk += 1;
+            Ok(b)
+        };
+        let (alloc_root, alloc_h, alloc_nodes) =
+            bulk_load_nodes(alloc_items, NODE_TYPE_ALLOC, 2, sb.uuid, &mut alloc_blk2).unwrap();
+        assert!(next_blk <= alloc_reserve);
+
+        for (b, buf) in meta_nodes
+            .iter()
+            .chain(snap_nodes.iter())
+            .chain(alloc_nodes.iter())
+        {
+            dev.write_blocks(*b, buf).unwrap();
+        }
+        sb.generation = 2;
+        sb.next_ino = 3;
+        sb.live_inode_count = 2;
+        sb.meta_root_block = meta_root;
+        sb.meta_tree_height = meta_h;
+        sb.snap_root_block = snap_root;
+        sb.snap_tree_height = snap_h;
+        sb.alloc_root_block = alloc_root;
+        sb.alloc_tree_height = alloc_h;
+        let sbb: [u8; BLOCK_SIZE_USIZE] = sb.encode();
+        dev.write_blocks(0, &sbb).unwrap();
+        dev.write_blocks(1, &sbb).unwrap();
+    }
+    println!("Generated 4 mountable hostile verity fuzz images (fuzz15..fuzz18).");
+}
 
 #[repr(C)]
 struct FstrimRange {
@@ -96,6 +568,759 @@ fn check(rc: libc::c_int, msg: &str) {
 fn main() {
     let args = Args::parse();
     let base = Path::new(&args.dir);
+
+    if args.mode == "make_verity_fuzz" {
+        make_verity_fuzz_images(base);
+        return;
+    }
+
+    if args.mode == "tamper_verity_hash" {
+        let leaf_hash = granfs_core::verity::blake3_keyed(
+            &granfs_core::verity::VERITY_KEY_LEAF,
+            &[0x7Cu8; 4096],
+        );
+        let mut pat = Vec::with_capacity(512);
+        for _ in 0..16 {
+            pat.extend_from_slice(&leaf_hash);
+        }
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(base)
+            .unwrap();
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).unwrap();
+        let start = 8 * 1024 * 1024usize;
+        let idx = data[start..]
+            .windows(pat.len())
+            .position(|w| w == pat.as_slice())
+            .map(|p| start + p)
+            .expect("could not locate Level-0 Merkle hash block for 0x7C victim");
+        // Verify this isn't inside the MetaTree item (it must be 4K-aligned).
+        let mut blk_off = idx;
+        if blk_off % 4096 != 0 {
+            let mut found = None;
+            let mut cur = idx + 1;
+            while cur + pat.len() <= data.len() {
+                if let Some(p) = data[cur..]
+                    .windows(pat.len())
+                    .position(|w| w == pat.as_slice())
+                {
+                    let cand = cur + p;
+                    if cand % 4096 == 0 {
+                        found = Some(cand);
+                        break;
+                    }
+                    cur = cand + 1;
+                } else {
+                    break;
+                }
+            }
+            blk_off = found.expect("could not locate 4K-aligned Level-0 Merkle hash block");
+        }
+        let orig = data[blk_off];
+        f.seek(SeekFrom::Start(blk_off as u64)).unwrap();
+        f.write_all(&[orig ^ 0x01]).unwrap();
+        f.sync_all().unwrap();
+        println!(
+            "Flipped 1 bit in Level-0 Merkle hash block at {blk_off} ({orig:#x} -> {:#x})",
+            orig ^ 0x01
+        );
+        return;
+    }
+
+    if args.mode == "verity_live" {
+        std::fs::create_dir_all(base).expect("mkdir verity base");
+        let inline_p = base.join("v_inline.bin");
+        let exact4k_p = base.join("v_4k.bin");
+        let multi_p = base.join("v_2m.bin");
+
+        let inline_data: Vec<u8> = (0..1000usize).map(|i| (i * 37 + 11) as u8).collect();
+        let exact4k_data: Vec<u8> = (0..4096usize).map(|i| (i * 19 + 7) as u8).collect();
+        let multi_data: Vec<u8> = (0..(2 * 1024 * 1024usize))
+            .map(|i| ((i >> 12).wrapping_mul(13) ^ (i & 0xFF)) as u8)
+            .collect();
+        std::fs::write(&inline_p, &inline_data).unwrap();
+        std::fs::write(&exact4k_p, &exact4k_data).unwrap();
+        std::fs::write(&multi_p, &multi_data).unwrap();
+
+        // Reject enable when open for write (-ETXTBSY)
+        let rw_hold = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&inline_p)
+            .unwrap();
+        let mut eb = GranfsVerityEnableArgs {
+            version: 1,
+            hash_alg: 1,
+            block_size: 4096,
+            flags: 0,
+            data_size: 0,
+            hash_blocks: 0,
+            root_hash: [0; 32],
+        };
+        let rc_busy =
+            unsafe { libc::ioctl(rw_hold.as_raw_fd(), GRANFS_IOC_ENABLE_VERITY, &mut eb) };
+        let busy_err = std::io::Error::last_os_error().raw_os_error();
+        assert!(
+            rc_busy < 0 && busy_err == Some(libc::ETXTBSY),
+            "expected ETXTBSY, got {busy_err:?}"
+        );
+        drop(rw_hold);
+
+        // Reject enable on directory (-EISDIR)
+        let dir_f = File::open(base).unwrap();
+        let rc_dir = unsafe { libc::ioctl(dir_f.as_raw_fd(), GRANFS_IOC_ENABLE_VERITY, &mut eb) };
+        assert!(rc_dir < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EISDIR));
+
+        // Reject enable on ephemeral child (-EINVAL)
+        let eph_dir = base.join("eph_verity_test");
+        std::fs::create_dir_all(&eph_dir).unwrap();
+        let ceph = cstr(eph_dir.to_str().unwrap());
+        check(
+            unsafe {
+                libc::setxattr(
+                    ceph.as_ptr(),
+                    c"user.granfs.ephemeral".as_ptr(),
+                    b"1".as_ptr().cast(),
+                    1,
+                    0,
+                )
+            },
+            "setxattr ephemeral",
+        );
+        let eph_file = eph_dir.join("e.bin");
+        std::fs::write(&eph_file, b"ephemeral").unwrap();
+        let ef = File::open(&eph_file).unwrap();
+        let rc_eph = unsafe { libc::ioctl(ef.as_raw_fd(), GRANFS_IOC_ENABLE_VERITY, &mut eb) };
+        assert!(rc_eph < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL));
+        drop(ef);
+        let _ = std::fs::remove_dir_all(&eph_dir);
+
+        for (label, p, expected_levels) in [
+            ("inline", &inline_p, 0u32),
+            ("4k", &exact4k_p, 0u32),
+            ("2m", &multi_p, 2u32),
+        ] {
+            let exp_vr = granfs_core::verity::compute_verity_root_for_file(p).unwrap();
+            let f = File::open(p).unwrap();
+            let en = enable_verity(&f);
+            assert_eq!(
+                en.root_hash, exp_vr.root_hash,
+                "enable root mismatch on {label}"
+            );
+            let ms = measure_verity(&f);
+            assert_eq!(
+                ms.root_hash, exp_vr.root_hash,
+                "measure root mismatch on {label}"
+            );
+            assert_eq!(ms.levels, expected_levels, "levels mismatch on {label}");
+            let mut fl: libc::c_long = 0;
+            check(
+                unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_GETFLAGS, &mut fl) },
+                "GETFLAGS",
+            );
+            assert_ne!(fl & FS_VERITY_FL, 0, "FS_VERITY_FL missing on {label}");
+
+            // statx STATX_ATTR_VERITY
+            let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+            let cp = cstr(p.to_str().unwrap());
+            check(
+                unsafe {
+                    libc::statx(
+                        libc::AT_FDCWD,
+                        cp.as_ptr(),
+                        0,
+                        libc::STATX_BASIC_STATS,
+                        &mut stx,
+                    )
+                },
+                "statx",
+            );
+            assert_ne!(
+                stx.stx_attributes & STATX_ATTR_VERITY,
+                0,
+                "STATX_ATTR_VERITY missing on {label}"
+            );
+
+            // Re-enable -> EEXIST
+            let rc_dup = unsafe { libc::ioctl(f.as_raw_fd(), GRANFS_IOC_ENABLE_VERITY, &mut eb) };
+            assert!(
+                rc_dup < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST)
+            );
+
+            // Toggle FS_VERITY_FL off -> EOPNOTSUPP
+            let bad_fl = fl & !FS_VERITY_FL;
+            let rc_fl = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS, &bad_fl) };
+            assert!(
+                rc_fl < 0,
+                "FS_IOC_SETFLAGS toggling verity must fail on {label}"
+            );
+
+            // Deny writes / truncate / fallocate / mmap PROT_WRITE MAP_SHARED
+            assert!(
+                OpenOptions::new().write(true).open(p).is_err(),
+                "O_WRONLY must fail on {label}"
+            );
+            assert!(
+                OpenOptions::new().read(true).write(true).open(p).is_err(),
+                "O_RDWR must fail on {label}"
+            );
+            assert!(
+                OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(p)
+                    .is_err(),
+                "O_TRUNC must fail on {label}"
+            );
+            assert!(
+                unsafe { libc::truncate(cp.as_ptr(), 4) } < 0,
+                "truncate must fail on {label}"
+            );
+            assert!(
+                unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, 8192) } < 0,
+                "fallocate must fail on {label}"
+            );
+            let mptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_eq!(
+                mptr,
+                libc::MAP_FAILED,
+                "mmap PROT_WRITE MAP_SHARED must fail on {label}"
+            );
+
+            // Read-only PROT_READ mmap must still succeed without promoting inline file!
+            let rptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(
+                rptr,
+                libc::MAP_FAILED,
+                "mmap PROT_READ must succeed on {label}"
+            );
+            unsafe { libc::munmap(rptr, 4096) };
+            assert_eq!(std::fs::read(p).unwrap().len(), exp_vr.data_size as usize);
+        }
+
+        // Deny FICLONE into sealed dst
+        let unsealed_src = base.join("unsealed_src.bin");
+        std::fs::write(&unsealed_src, vec![0x33u8; 8192]).unwrap();
+        let src_f = File::open(&unsealed_src).unwrap();
+        let dst_verity = File::open(&multi_p).unwrap();
+        let rc_dst = unsafe { libc::ioctl(dst_verity.as_raw_fd(), FICLONE, src_f.as_raw_fd()) };
+        assert!(rc_dst < 0, "FICLONE into verity dst must fail");
+        drop(src_f);
+
+        // Allow FICLONE as src (multi-block sealed file -> writable copy)
+        let cloned_out = base.join("cloned_from_verity.bin");
+        let out_f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&cloned_out)
+            .unwrap();
+        let rc_src = unsafe { libc::ioctl(out_f.as_raw_fd(), FICLONE, dst_verity.as_raw_fd()) };
+        assert!(
+            rc_src == 0,
+            "FICLONE from verity src failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(std::fs::read(&cloned_out).unwrap(), multi_data);
+        let _ = std::fs::remove_file(&cloned_out);
+        let _ = std::fs::remove_file(&unsealed_src);
+
+        // Allow link, rename, and unlink while open fd keeps reading verified data
+        let linked = base.join("v_inline_link.bin");
+        let renamed = base.join("v_inline_renamed.bin");
+        std::fs::hard_link(&inline_p, &linked).unwrap();
+        std::fs::rename(&linked, &renamed).unwrap();
+        let keep_open = File::open(&renamed).unwrap();
+        std::fs::remove_file(&renamed).unwrap();
+        let mut rbuf = Vec::new();
+        (&keep_open).read_to_end(&mut rbuf).unwrap();
+        assert_eq!(rbuf, inline_data, "open fd read after unlink failed");
+        drop(keep_open);
+        drop(dst_verity);
+
+        // Stage two distinct sealed victim files for offline 1-bit tamper tests
+        let vd = base.join("verity_victim_data.bin");
+        let vh = base.join("verity_victim_hash.bin");
+        std::fs::write(&vd, vec![0x6Bu8; 64 * 1024]).unwrap();
+        std::fs::write(&vh, vec![0x7Cu8; 64 * 1024]).unwrap();
+        let f_vd = File::open(&vd).unwrap();
+        let f_vh = File::open(&vh).unwrap();
+        let _ = enable_verity(&f_vd);
+        let _ = enable_verity(&f_vh);
+        force_sync_ckpt(base);
+        println!(
+            "[OK] verity_live passed (inline, 4K, 2M, write-denials, link/rename/unlink, reflink-src)"
+        );
+        return;
+    }
+
+    if args.mode == "verity_tamper" {
+        let vd = base.join("verity_victim_data.bin");
+        let vh = base.join("verity_victim_hash.bin");
+        for (label, p) in [("data_bitflip", &vd), ("hash_bitflip", &vh)] {
+            // Buffered read -> EIO
+            let err =
+                std::fs::read(p).expect_err(&format!("expected EIO on buffered read ({label})"));
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::EIO),
+                "wrong errno on buffered read ({label}): {err}"
+            );
+            // O_DIRECT read -> EIO
+            assert_direct_read_eio(p);
+            // mmap PROT_READ -> SIGBUS
+            assert_mmap_read_sigbus(p);
+            println!(
+                "[OK] verity_tamper caught {label} across buffered/O_DIRECT/mmap under checksum=off"
+            );
+        }
+        // Untouched sealed files must still read & measure cleanly under checksum=off
+        for name in ["v_inline.bin", "v_4k.bin", "v_2m.bin"] {
+            let p = base.join(name);
+            let f = File::open(&p).unwrap();
+            let _ = measure_verity(&f);
+            let _ = std::fs::read(&p).unwrap();
+        }
+        println!("[OK] verity_tamper untouched sealed files verified cleanly under checksum=off");
+        return;
+    }
+
+    if args.mode == "tx_live" {
+        let d = base.join("tx_target");
+        let sib = base.join("tx_sibling");
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&sib);
+        std::fs::create_dir_all(d.join("empty_sub")).unwrap();
+        std::fs::create_dir_all(d.join("merge_sub")).unwrap();
+        std::fs::create_dir_all(&sib).unwrap();
+
+        std::fs::write(d.join("keep.txt"), b"keep").unwrap();
+        let old_rep = vec![0x11u8; 64 * 1024];
+        std::fs::write(d.join("replace_me.bin"), &old_rep).unwrap();
+        let old_del = b"old_deleted_payload".to_vec();
+        std::fs::write(d.join("del_me.txt"), &old_del).unwrap();
+        std::fs::write(d.join("merge_sub/old.txt"), b"merge_old").unwrap();
+        let src_clone: Vec<u8> = (0..(128 * 1024usize)).map(|i| (i * 29 + 5) as u8).collect();
+        std::fs::write(d.join("src_clone.bin"), &src_clone).unwrap();
+        force_sync_ckpt(base);
+
+        // Hold open FDs for H7 preservation across commit
+        let mut h7_rep = File::open(d.join("replace_me.bin")).unwrap();
+        let mut h7_del = File::open(d.join("del_me.txt")).unwrap();
+
+        // Populate negative dentry for `new_from_tx.bin` BEFORE TX commit!
+        assert!(!d.join("new_from_tx.bin").exists());
+
+        let d_file = File::open(&d).unwrap();
+        let (tx_fd, _tx_id) = tx_begin(&d_file);
+
+        // Stage create + write (> 64 KiB) + ENABLE_VERITY
+        let new_payload: Vec<u8> = (0..(96 * 1024usize)).map(|i| (i * 17 + 3) as u8).collect();
+        {
+            let mut nf = openat_file(
+                tx_fd,
+                "new_from_tx.bin",
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            nf.write_all(&new_payload).unwrap();
+            drop(nf);
+            let nfro = openat_file(tx_fd, "new_from_tx.bin", libc::O_RDONLY, 0);
+            let _ = enable_verity(&nfro);
+        }
+        // Stage replace_me.bin
+        let new_rep = vec![0x99u8; 64 * 1024];
+        {
+            let mut rf = openat_file(
+                tx_fd,
+                "replace_me.bin",
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            rf.write_all(&new_rep).unwrap();
+        }
+        // Stage overlay subdir + brand-new subdir
+        check(
+            unsafe { libc::mkdirat(tx_fd, c"merge_sub".as_ptr(), 0o755) },
+            "mkdirat merge_sub",
+        );
+        {
+            let mut mf = openat_file(
+                tx_fd,
+                "merge_sub/added.txt",
+                libc::O_CREAT | libc::O_RDWR,
+                0o644,
+            );
+            mf.write_all(b"merge_new").unwrap();
+        }
+        check(
+            unsafe { libc::mkdirat(tx_fd, c"brand_new_sub".as_ptr(), 0o755) },
+            "mkdirat brand_new_sub",
+        );
+        {
+            let mut bf = openat_file(
+                tx_fd,
+                "brand_new_sub/nested.txt",
+                libc::O_CREAT | libc::O_RDWR,
+                0o644,
+            );
+            bf.write_all(b"nested_ok").unwrap();
+        }
+        // Stage FICLONERANGE from live `src_clone.bin` into tx_fd
+        {
+            let src_f = File::open(d.join("src_clone.bin")).unwrap();
+            let cf = openat_file(
+                tx_fd,
+                "cloned_in_tx.bin",
+                libc::O_CREAT | libc::O_RDWR,
+                0o644,
+            );
+            let fcr = FileCloneRange {
+                src_fd: src_f.as_raw_fd() as i64,
+                src_offset: 0,
+                src_length: src_clone.len() as u64,
+                dest_offset: 0,
+            };
+            check(
+                unsafe { libc::ioctl(cf.as_raw_fd(), FICLONERANGE, &fcr) },
+                "FICLONERANGE live->TX",
+            );
+        }
+        // Stage whiteouts
+        tx_unlink(tx_fd, "del_me.txt", 0);
+        tx_unlink(tx_fd, "empty_sub", TX_UNLINK_RMDIR);
+
+        // Verify total invisibility BEFORE commit
+        assert!(
+            !d.join("new_from_tx.bin").exists(),
+            "uncommitted file leaked before TX_COMMIT!"
+        );
+        assert_eq!(std::fs::read(d.join("replace_me.bin")).unwrap(), old_rep);
+        assert!(d.join("del_me.txt").exists());
+        assert!(d.join("empty_sub").exists());
+        assert!(!d.join("merge_sub/added.txt").exists());
+
+        // Commit atomically in 1 checkpoint + SB flip!
+        let cinfo = tx_commit_raw(tx_fd).expect("TX_COMMIT failed");
+        assert!(cinfo.committed_inodes >= 5);
+        unsafe { libc::close(tx_fd) };
+
+        // Verify instant visibility (incl. negative dentry invalidation!) & verity seal
+        let got_new =
+            std::fs::read(d.join("new_from_tx.bin")).expect("new_from_tx missing after commit");
+        assert_eq!(got_new, new_payload);
+        let nf_chk = File::open(d.join("new_from_tx.bin")).unwrap();
+        let _ = measure_verity(&nf_chk);
+        assert_eq!(std::fs::read(d.join("replace_me.bin")).unwrap(), new_rep);
+        assert!(!d.join("del_me.txt").exists());
+        assert!(!d.join("empty_sub").exists());
+        assert_eq!(
+            std::fs::read(d.join("merge_sub/old.txt")).unwrap(),
+            b"merge_old"
+        );
+        assert_eq!(
+            std::fs::read(d.join("merge_sub/added.txt")).unwrap(),
+            b"merge_new"
+        );
+        assert_eq!(
+            std::fs::read(d.join("brand_new_sub/nested.txt")).unwrap(),
+            b"nested_ok"
+        );
+        assert_eq!(
+            std::fs::read(d.join("cloned_in_tx.bin")).unwrap(),
+            src_clone
+        );
+
+        // Verify H7 open-FD preservation across replace & whiteout
+        let mut h7_rep_buf = Vec::new();
+        h7_rep.read_to_end(&mut h7_rep_buf).unwrap();
+        assert_eq!(h7_rep_buf, old_rep, "H7 replaced fd corrupted");
+        let mut h7_del_buf = Vec::new();
+        h7_del.read_to_end(&mut h7_del_buf).unwrap();
+        assert_eq!(h7_del_buf, old_del, "H7 whiteout fd corrupted");
+        drop(h7_rep);
+        drop(h7_del);
+        force_sync_ckpt(base);
+
+        // Mandatory tx_pins live-source unlink edge case (keep sources in `base`, outside `d`,
+        // so unlinking the live source does not trip optimistic conflict detection on `d`):
+        // Subcase A: Abort after unlinking live reflink source -> zero leaked blocks
+        force_sync_ckpt(base);
+        let bfree_a0 = statfs_bfree(base);
+        let pin_a_data = vec![0xA5u8; 256 * 1024];
+        std::fs::write(base.join("src_pin_a.bin"), &pin_a_data).unwrap();
+        force_sync_ckpt(base);
+        let (tx_a, _) = tx_begin(&d_file);
+        {
+            let sf = File::open(base.join("src_pin_a.bin")).unwrap();
+            let cf = openat_file(tx_a, "clone_a.bin", libc::O_CREAT | libc::O_RDWR, 0o644);
+            let fcr = FileCloneRange {
+                src_fd: sf.as_raw_fd() as i64,
+                src_offset: 0,
+                src_length: pin_a_data.len() as u64,
+                dest_offset: 0,
+            };
+            check(
+                unsafe { libc::ioctl(cf.as_raw_fd(), FICLONERANGE, &fcr) },
+                "FICLONERANGE pin A",
+            );
+        }
+        std::fs::remove_file(base.join("src_pin_a.bin")).unwrap();
+        force_sync_ckpt(base);
+        {
+            let mut cf = openat_file(tx_a, "clone_a.bin", libc::O_RDONLY, 0);
+            let mut got = Vec::new();
+            cf.read_to_end(&mut got).unwrap();
+            assert_eq!(
+                got, pin_a_data,
+                "tx_pin A staged clone unreadable after live unlink"
+            );
+        }
+        tx_abort(tx_a);
+        unsafe { libc::close(tx_a) };
+        force_sync_ckpt(base);
+        let bfree_a1 = statfs_bfree(base);
+        assert_eq!(
+            bfree_a0, bfree_a1,
+            "tx_pins live-unlink ABORT leaked blocks: {bfree_a0} vs {bfree_a1}"
+        );
+
+        // Subcase B: Commit after unlinking live reflink source -> staged clone stays readable
+        let pin_b_data = vec![0xB6u8; 256 * 1024];
+        std::fs::write(base.join("src_pin_b.bin"), &pin_b_data).unwrap();
+        force_sync_ckpt(base);
+        let (tx_b, _) = tx_begin(&d_file);
+        {
+            let sf = File::open(base.join("src_pin_b.bin")).unwrap();
+            let cf = openat_file(tx_b, "clone_b.bin", libc::O_CREAT | libc::O_RDWR, 0o644);
+            let fcr = FileCloneRange {
+                src_fd: sf.as_raw_fd() as i64,
+                src_offset: 0,
+                src_length: pin_b_data.len() as u64,
+                dest_offset: 0,
+            };
+            check(
+                unsafe { libc::ioctl(cf.as_raw_fd(), FICLONERANGE, &fcr) },
+                "FICLONERANGE pin B",
+            );
+        }
+        std::fs::remove_file(base.join("src_pin_b.bin")).unwrap();
+        force_sync_ckpt(base);
+        tx_commit_raw(tx_b).expect("tx_pins live-unlink COMMIT failed");
+        unsafe { libc::close(tx_b) };
+        assert_eq!(
+            std::fs::read(d.join("clone_b.bin")).unwrap(),
+            pin_b_data,
+            "clone_b corrupted after commit"
+        );
+
+        // Conflict detection: sibling dir mutation must NOT conflict; target dir mutation MUST return EAGAIN
+        let (tx_sib, _) = tx_begin(&d_file);
+        std::fs::write(sib.join("unrelated.txt"), b"ok").unwrap();
+        {
+            let mut f = openat_file(tx_sib, "after_sib.txt", libc::O_CREAT | libc::O_RDWR, 0o644);
+            f.write_all(b"sib_ok").unwrap();
+        }
+        tx_commit_raw(tx_sib).expect("sibling dir mutation caused false TX conflict!");
+        unsafe { libc::close(tx_sib) };
+
+        let (tx_cf, _) = tx_begin(&d_file);
+        {
+            let mut f = openat_file(
+                tx_cf,
+                "conflict_loser.txt",
+                libc::O_CREAT | libc::O_RDWR,
+                0o644,
+            );
+            f.write_all(b"nope").unwrap();
+        }
+        std::fs::write(d.join("concurrent_live.txt"), b"win").unwrap();
+        let cerr = tx_commit_raw(tx_cf).expect_err("expected EAGAIN conflict on mutated D");
+        assert_eq!(cerr, libc::EAGAIN, "expected EAGAIN, got errno {cerr}");
+        tx_abort(tx_cf);
+        unsafe { libc::close(tx_cf) };
+        assert!(!d.join("conflict_loser.txt").exists());
+
+        // Zero-leak TX_ABORT + SIGKILL reclamation
+        force_sync_ckpt(base);
+        let bfree_z0 = statfs_bfree(base);
+        let (tx_ab, _) = tx_begin(&d_file);
+        {
+            let mut f = openat_file(tx_ab, "aborted_2m.bin", libc::O_CREAT | libc::O_RDWR, 0o644);
+            f.write_all(&vec![0x55u8; 2 * 1024 * 1024]).unwrap();
+        }
+        tx_abort(tx_ab);
+        unsafe { libc::close(tx_ab) };
+        force_sync_ckpt(base);
+        let bfree_z1 = statfs_bfree(base);
+        assert_eq!(
+            bfree_z0, bfree_z1,
+            "TX_ABORT leaked blocks: {bfree_z0} vs {bfree_z1}"
+        );
+
+        // SIGKILL child holding open TX with 2 MiB + ENABLE_VERITY
+        let mut pfd = [0i32; 2];
+        check(unsafe { libc::pipe(pfd.as_mut_ptr()) }, "pipe");
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::close(pfd[0]) };
+            let df = File::open(&d).unwrap();
+            let (tfd, _) = tx_begin(&df);
+            {
+                let mut f = openat_file(tfd, "killed_2m.bin", libc::O_CREAT | libc::O_RDWR, 0o644);
+                f.write_all(&vec![0x66u8; 2 * 1024 * 1024]).unwrap();
+            }
+            let fro = openat_file(tfd, "killed_2m.bin", libc::O_RDONLY, 0);
+            let _ = enable_verity(&fro);
+            drop(fro);
+            let b = [1u8];
+            unsafe { libc::write(pfd[1], b.as_ptr().cast(), 1) };
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        unsafe { libc::close(pfd[1]) };
+        let mut ready = [0u8; 1];
+        assert_eq!(
+            unsafe { libc::read(pfd[0], ready.as_mut_ptr().cast(), 1) },
+            1
+        );
+        unsafe { libc::close(pfd[0]) };
+        check(unsafe { libc::kill(pid, libc::SIGKILL) }, "kill SIGKILL");
+        let mut st = 0i32;
+        check(unsafe { libc::waitpid(pid, &mut st, 0) }, "waitpid killed");
+        force_sync_ckpt(base);
+        let bfree_z2 = statfs_bfree(base);
+        assert_eq!(
+            bfree_z0, bfree_z2,
+            "SIGKILL TX cleanup leaked blocks: {bfree_z0} vs {bfree_z2}"
+        );
+
+        println!(
+            "[OK] tx_live passed (multi-file commit, neg-dentry, verity, H7, tx_pins abort+commit, EAGAIN, abort+SIGKILL zero-leak)"
+        );
+        return;
+    }
+
+    if args.mode == "tx_crash_open" {
+        let d = base.join("tx_crash_dir");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("live.txt"), b"DURABLE_LIVE_OK").unwrap();
+        force_sync_ckpt(base);
+        let df = File::open(&d).unwrap();
+        let (tx_fd, _) = tx_begin(&df);
+        let mut f = openat_file(
+            tx_fd,
+            "uncommitted.bin",
+            libc::O_CREAT | libc::O_RDWR,
+            0o644,
+        );
+        f.write_all(&vec![0xCCu8; 1024 * 1024]).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        // Trigger concurrent durable checkpoint WHILE TX is open!
+        force_sync_ckpt(base);
+        println!("[OK] tx_crash_open staged 1 MiB + concurrent checkpoint while TX open");
+        let _ = std::io::stdout().flush();
+        // Trigger abrupt power-off directly while `tx_fd` is STILL open!
+        let _ = std::fs::write("/proc/sys/kernel/sysrq", b"1");
+        let _ = std::fs::write("/proc/sysrq-trigger", b"o");
+        unsafe { libc::sleep(5) };
+        let _ = tx_fd;
+        let _ = df;
+        return;
+    }
+
+    if args.mode == "verity_bench" {
+        use std::time::Instant;
+        let p = base.join("vbench_64m.bin");
+        let sz = 64 * 1024 * 1024usize;
+        let mut chunk = vec![0u8; 1024 * 1024];
+        for (i, b) in chunk.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) ^ (i >> 8)) as u8;
+        }
+        {
+            let mut f = File::create(&p).unwrap();
+            for _ in 0..64 {
+                f.write_all(&chunk).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+        let drop_c = || {
+            unsafe { libc::sync() };
+            let _ = std::fs::write("/proc/sys/vm/drop_caches", b"3");
+        };
+        let measure_seq_and_rand = |p: &Path| -> (f64, f64) {
+            drop_c();
+            let t0 = Instant::now();
+            let mut f = File::open(p).unwrap();
+            let mut buf = vec![0u8; 1024 * 1024];
+            let mut tot = 0usize;
+            loop {
+                let n = f.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                tot += n;
+            }
+            assert_eq!(tot, sz);
+            let seq_mbs = (sz as f64 / (1024.0 * 1024.0)) / t0.elapsed().as_secs_f64();
+
+            drop_c();
+            let mut f2 = File::open(p).unwrap();
+            let mut r4 = [0u8; 4096];
+            let mut x = 0x1234_5678_9ABC_DEF0u64;
+            let ops = 2000usize;
+            let t1 = Instant::now();
+            for _ in 0..ops {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let off = (x % ((sz / 4096) as u64)) * 4096;
+                f2.seek(SeekFrom::Start(off)).unwrap();
+                f2.read_exact(&mut r4).unwrap();
+            }
+            let rand_iops = (ops as f64) / t1.elapsed().as_secs_f64();
+            (seq_mbs, rand_iops)
+        };
+        let (base_seq, base_rand) = measure_seq_and_rand(&p);
+        let f = File::open(&p).unwrap();
+        let t_en = Instant::now();
+        let _ = enable_verity(&f);
+        let en_ms = t_en.elapsed().as_secs_f64() * 1000.0;
+        let t_ms = Instant::now();
+        let _ = measure_verity(&f);
+        let meas_us = t_ms.elapsed().as_secs_f64() * 1_000_000.0;
+        drop(f);
+        let (ver_seq, ver_rand) = measure_seq_and_rand(&p);
+        let _ = std::fs::remove_file(&p);
+        println!(
+            "VERITY_BENCH|plain_seq_mbs={base_seq:.1}|verity_seq_mbs={ver_seq:.1}|plain_rand4k_iops={base_rand:.0}|verity_rand4k_iops={ver_rand:.0}|enable_ms={en_ms:.1}|measure_us={meas_us:.1}"
+        );
+        return;
+    }
 
     if args.mode == "post_grow" {
         let root_fd = File::open("/").expect("open /");
@@ -1023,6 +2248,7 @@ fn main() {
         let fresh = base.join("fresh_falloc.bin");
         let mut f = OpenOptions::new()
             .create(true)
+            .truncate(true)
             .read(true)
             .write(true)
             .open(&fresh)
@@ -1152,6 +2378,7 @@ fn main() {
         let p = base.join("h3_trunc.bin");
         let f = OpenOptions::new()
             .create(true)
+            .truncate(true)
             .read(true)
             .write(true)
             .open(&p)
@@ -1248,6 +2475,7 @@ fn main() {
         let p = base.join("m3_punch.bin");
         let f = OpenOptions::new()
             .create(true)
+            .truncate(true)
             .read(true)
             .write(true)
             .open(&p)
@@ -1332,6 +2560,7 @@ fn main() {
         let p = base.join("h7_orphan.bin");
         let mut f = OpenOptions::new()
             .create(true)
+            .truncate(true)
             .read(true)
             .write(true)
             .open(&p)

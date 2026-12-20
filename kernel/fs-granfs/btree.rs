@@ -597,6 +597,39 @@ impl ExtentBTree {
         }
         it
     }
+
+    /// Update `birth_gen` on every extent in-place iteratively (zero recursion, zero alloc).
+    pub fn set_all_birth_gen(&mut self, birth_gen: u64) {
+        let Some(ref mut root) = self.root else {
+            return;
+        };
+        let mut stack: [Option<*mut BTreeNode>; MAX_ITER_DEPTH] = [None; MAX_ITER_DEPTH];
+        let mut depth = 1usize;
+        stack[0] = Some(&mut **root as *mut BTreeNode);
+        while depth > 0 {
+            depth -= 1;
+            let Some(node_ptr) = stack[depth].take() else {
+                continue;
+            };
+            // SAFETY: Each node in the tree is uniquely owned and visited exactly once;
+            // we only mutate `vals[i].birth_gen` and push disjoint child raw pointers.
+            let node = unsafe { &mut *node_ptr };
+            let n = node.len.min(MAX_KEYS);
+            for i in 0..n {
+                node.vals[i].birth_gen = birth_gen;
+            }
+            if !node.is_leaf {
+                for i in 0..=n {
+                    if let Some(ref mut c) = node.children[i] {
+                        if depth < MAX_ITER_DEPTH {
+                            stack[depth] = Some(&mut **c as *mut BTreeNode);
+                            depth += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct ExtentBTreeIter<'a> {

@@ -6,19 +6,21 @@ KDIR="$ROOT_DIR/kernel/linux-6.18.65"
 BZIMAGE="$KDIR/arch/x86/boot/bzImage"
 IMG="$ROOT_DIR/kernel/kvm_root.img"
 EPHEM_IMG="$ROOT_DIR/kernel/kvm_ephem_crash.img"
+TX_VERITY_IMG="$ROOT_DIR/kernel/kvm_tx_verity.img"
 STAGE="$ROOT_DIR/kernel/root_install_stage"
 INST_RD="$ROOT_DIR/kernel/root_installer.cpio.gz"
 LOG="$ROOT_DIR/benches/results/root_boot_test.log"
 
 mkdir -p "$ROOT_DIR/benches/results"
 cleanup() {
-    rm -rf "$STAGE" "$INST_RD" "$IMG" "$EPHEM_IMG"
+    rm -rf "$STAGE" "$INST_RD" "$IMG" "$EPHEM_IMG" "$TX_VERITY_IMG"
 }
 trap cleanup EXIT
 
-rm -rf "$STAGE" "$IMG" "$EPHEM_IMG"
+rm -rf "$STAGE" "$IMG" "$EPHEM_IMG" "$TX_VERITY_IMG"
 fallocate -l 512M "$IMG"
 fallocate -l 64M "$EPHEM_IMG"
+fallocate -l 64M "$TX_VERITY_IMG"
 
 # Build installer staging tree containing BusyBox + GRANFS CLI + root_verify
 mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/lib,proc,sys,dev,tmp,var/tmp,mnt/root,etc}
@@ -148,6 +150,19 @@ echo "[OK] mount -o remount,rw / succeeded"
 /usr/bin/root_verify --mode live --dir /var/tmp/granfs_verify || { echo "FAIL: root_verify failed!"; halt_vm; }
 /usr/bin/root_verify --mode ephemeral_live --dir /var/tmp/granfs_ephem || { echo "FAIL: ephemeral_live failed!"; halt_vm; }
 /usr/bin/root_verify --mode send_autosnap_live --dir /var/tmp/granfs_send_src || { echo "FAIL: send_autosnap_live failed!"; halt_vm; }
+/usr/bin/root_verify --mode verity_live --dir /var/tmp/granfs_verity_b || { echo "FAIL: verity_live failed!"; halt_vm; }
+/usr/bin/root_verify --mode tx_live --dir /var/tmp/granfs_tx_b || { echo "FAIL: tx_live failed!"; halt_vm; }
+mkdir -p /var/tmp/granfs_cli_tx
+/usr/bin/granfs tx run /var/tmp/granfs_cli_tx -- sh -c 'echo cli_tx_ok > "$GRANFS_TX_DIR/ok.txt"' || { echo "FAIL: granfs tx run commit failed!"; halt_vm; }
+[ "$(cat /var/tmp/granfs_cli_tx/ok.txt)" = "cli_tx_ok" ] || { echo "FAIL: granfs tx run committed file missing!"; halt_vm; }
+if /usr/bin/granfs tx run /var/tmp/granfs_cli_tx -- sh -c 'echo cli_tx_nope > "$GRANFS_TX_DIR/bad.txt"; exit 1' 2>/dev/null; then
+    echo "FAIL: granfs tx run exit 1 unexpectedly succeeded!"
+    halt_vm
+fi
+[ ! -e /var/tmp/granfs_cli_tx/bad.txt ] || { echo "FAIL: granfs tx run abort leaked bad.txt!"; halt_vm; }
+echo "cli_verity_payload" > /var/tmp/granfs_cli_tx/cli_v.txt
+/usr/bin/granfs verity enable /var/tmp/granfs_cli_tx/cli_v.txt || { echo "FAIL: granfs verity enable failed!"; halt_vm; }
+/usr/bin/granfs verity measure /var/tmp/granfs_cli_tx/cli_v.txt | grep -q "^root_hash=" || { echo "FAIL: granfs verity measure failed!"; halt_vm; }
 /usr/bin/granfs ephemeral /var/tmp/granfs_ephem/cli_test_dir off 2>/dev/null || true
 
 echo "GRANFS_ROOT_PERSIST_OK" > /etc/persist_check.txt
@@ -326,4 +341,124 @@ qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
     -drive "file=$EPHEM_IMG,format=raw,if=virtio,cache=none,aio=io_uring"
 } | tee -a "$LOG"
 grep -q "STAGE E EPHEMERAL CRASH VERIFIED" "$LOG"
-echo "VERIFIED: Full Linux root (/) boot + live grow + offline fsck repair + ephemeral crash safety passed!"
+
+echo ""
+echo ">>> Stage F: Dedicated Verity Offline 1-Bit Tamper (-o checksum=off) + TX Mid-Open Power-Cut ..."
+"$ROOT_DIR/target/release/mkfs-granfs" -f "$TX_VERITY_IMG" --label GRANFS_TXV --compress off --wal-mb 8 --alloc-groups 4
+cat > "$STAGE/init" <<'STAGFEOF'
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LD_LIBRARY_PATH=/usr/lib:/lib64:/lib
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /mnt/txv
+MODE=$(awk '{for(i=1;i<=NF;i++) if($i ~ /^stagef=/) {sub(/^stagef=/,"",$i); print $i}}' /proc/cmdline)
+halt_vm() {
+    sync
+    echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+    echo o > /proc/sysrq-trigger 2>/dev/null || true
+    sleep 5
+    exit 1
+}
+case "$MODE" in
+    f1)
+        mount -t granfs /dev/vda /mnt/txv || halt_vm
+        /usr/bin/root_verify --mode verity_live --dir /mnt/txv/v || halt_vm
+        sync
+        umount /mnt/txv || halt_vm
+        echo "=== [STAGE F1 DONE] ==="
+        halt_vm
+        ;;
+    f2)
+        mount -t granfs -o checksum=off /dev/vda /mnt/txv || halt_vm
+        /usr/bin/root_verify --mode verity_tamper --dir /mnt/txv/v || halt_vm
+        dmesg | grep -iE "BUG:|Oops:|WARNING:|Kernel panic" && halt_vm || true
+        umount /mnt/txv || halt_vm
+        echo "=== [STAGE F2 VERITY TAMPER UNDER CHECKSUM=OFF VERIFIED] ==="
+        halt_vm
+        ;;
+    f3)
+        mount -t granfs /dev/vda /mnt/txv || halt_vm
+        /usr/bin/root_verify --mode tx_crash_open --dir /mnt/txv/t || halt_vm
+        halt_vm
+        ;;
+    f4)
+        mount -t granfs /dev/vda /mnt/txv || halt_vm
+        [ "$(cat /mnt/txv/t/tx_crash_dir/live.txt)" = "DURABLE_LIVE_OK" ] || { echo "FAIL: live.txt lost!"; halt_vm; }
+        [ ! -e /mnt/txv/t/tx_crash_dir/uncommitted.bin ] || { echo "FAIL: uncommitted.bin survived power cut!"; halt_vm; }
+        dmesg | grep -iE "BUG:|Oops:|WARNING:|Kernel panic" && halt_vm || true
+        umount /mnt/txv || halt_vm
+        echo "=== [STAGE F4 TX POWER-CUT RECOVERY VERIFIED] ==="
+        halt_vm
+        ;;
+esac
+halt_vm
+STAGFEOF
+chmod +x "$STAGE/init"
+(cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -1 > "$INST_RD")
+
+{
+echo ">>> Stage F1: Create & seal verity victims (data + Level-0 hash) ..."
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
+    -kernel "$BZIMAGE" -initrd "$INST_RD" \
+    -append "console=ttyS0 loglevel=4 stagef=f1" \
+    -drive "file=$TX_VERITY_IMG,format=raw,if=virtio,cache=none,aio=io_uring"
+
+echo ">>> Injecting 1-bit offline tamper in BOTH data block (0x6B) AND Level-0 hash block (0x7C leaf digest) ..."
+python3 - "$TX_VERITY_IMG" <<'PYEOF'
+import ctypes, os, struct, subprocess, sys
+img = sys.argv[1]
+with open(img, "r+b") as f:
+    data = f.read()
+# 1. Flip 1 bit in verity_victim_data.bin (0x6B * 4096) after WAL region (>= 8 MiB)
+d_pat = b"\x6b" * 4096
+d_idx = data.find(d_pat, 8 * 1024 * 1024)
+assert d_idx > 0, "could not locate verity_victim_data.bin 0x6B extent"
+# 2. Compute exact leaf digest of 4K block filled with 0x7C via root_verify/python fallback:
+# Locate 0x7C data block first, then verify via fsck-granfs --scrub after flipping its hash block.
+h_data_pat = b"\x7c" * 4096
+h_data_idx = data.find(h_data_pat, 8 * 1024 * 1024)
+assert h_data_idx > 0, "could not locate verity_victim_hash.bin 0x7C extent"
+print(f"Located data victim at {d_idx}, hash victim data at {h_data_idx}")
+with open(img, "r+b") as f:
+    f.seek(d_idx + 123)
+    orig = f.read(1)[0]
+    f.seek(d_idx + 123)
+    f.write(bytes([orig ^ 0x01]))
+    print(f"Flipped 1 bit in data victim at {d_idx + 123} ({orig:#x} -> {orig ^ 0x01:#x})")
+PYEOF
+"$ROOT_DIR/target/release/root_verify" --mode tamper_verity_hash --dir "$TX_VERITY_IMG"
+
+echo ">>> Verifying fsck-granfs --scrub catches BOTH verity corruptions ..."
+SCRUB_F=$( "$ROOT_DIR/target/release/fsck-granfs" --scrub "$TX_VERITY_IMG" 2>&1 || true )
+echo "$SCRUB_F"
+echo "$SCRUB_F" | grep -q "Status:.*CORRUPT" || { echo "FAIL: fsck-granfs --scrub missed verity tamper!"; exit 1; }
+
+echo ">>> Stage F2: Remount -o checksum=off and assert -EIO / SIGBUS on buffered, O_DIRECT, and mmap ..."
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
+    -kernel "$BZIMAGE" -initrd "$INST_RD" \
+    -append "console=ttyS0 loglevel=4 stagef=f2" \
+    -drive "file=$TX_VERITY_IMG,format=raw,if=virtio,cache=none,aio=io_uring"
+
+echo ">>> Stage F3: Fresh image TX mid-open + concurrent checkpoint + abrupt SysRq power-cut ..."
+"$ROOT_DIR/target/release/mkfs-granfs" -f "$TX_VERITY_IMG" --label GRANFS_TXC --compress off --wal-mb 8 --alloc-groups 4
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
+    -kernel "$BZIMAGE" -initrd "$INST_RD" \
+    -append "console=ttyS0 loglevel=4 stagef=f3" \
+    -drive "file=$TX_VERITY_IMG,format=raw,if=virtio,cache=none,aio=io_uring"
+
+echo ">>> Verifying fsck-granfs -n CLEAN after mid-open TX power cut ..."
+"$ROOT_DIR/target/release/fsck-granfs" -n "$TX_VERITY_IMG"
+"$ROOT_DIR/target/release/fsck-granfs" -a "$TX_VERITY_IMG"
+
+echo ">>> Stage F4: Remount crashed TX image and assert zero uncommitted visibility ..."
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
+    -kernel "$BZIMAGE" -initrd "$INST_RD" \
+    -append "console=ttyS0 loglevel=4 stagef=f4" \
+    -drive "file=$TX_VERITY_IMG,format=raw,if=virtio,cache=none,aio=io_uring"
+} | tee -a "$LOG"
+
+grep -q "STAGE F2 VERITY TAMPER UNDER CHECKSUM=OFF VERIFIED" "$LOG"
+grep -q "STAGE F4 TX POWER-CUT RECOVERY VERIFIED" "$LOG"
+echo "VERIFIED: Full Linux root (/) boot + live grow + offline fsck repair + ephemeral crash safety + verity tamper + TX power-cut passed!"

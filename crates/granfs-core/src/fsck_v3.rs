@@ -3,20 +3,21 @@
 
 use crate::btree_v3::{
     ALLOC_ITEM_AG_DESC, ALLOC_ITEM_FREE_RUN, ALLOC_ITEM_SHARED_REF, AllocAgDescItem,
-    AllocSharedRefItem, BTreeKey, BTreeOp, INODE_FLAG_HAS_CRCS, INODE_FLAG_HAS_XATTRS,
-    INODE_FLAG_INLINE, META_ITEM_BLOCK_CRC, META_ITEM_DIR_HASH, META_ITEM_DIR_INDEX,
-    META_ITEM_EXTENT, META_ITEM_INLINE_DATA, META_ITEM_INODE, META_ITEM_ORPHAN,
-    META_ITEM_SYMLINK_CHUNK, META_ITEM_XATTR_CHUNK, MetaDirHashEntry, MetaDirIndexItem,
-    MetaExtentItem, MetaInodeItem, ORPHAN_OBJ_ID, SNAP_ITEM_DROP, SNAP_ITEM_LIVE,
-    SYMLINK_CHUNK_MAX, SnapDropItem, SnapLiveItem, XATTR_CHUNK_MAX, apply_sorted_ops_cow,
-    bulk_load_nodes, collect_meta_forest_refs, decode_block_crc_chunk, decode_dir_hash_bucket,
-    encode_block_crc_chunk, encode_dir_hash_bucket, fnv1a_64, read_all_items_checked,
+    AllocSharedRefItem, BTreeKey, BTreeOp, INODE_FLAG_HAS_CRCS, INODE_FLAG_HAS_VERITY,
+    INODE_FLAG_HAS_XATTRS, INODE_FLAG_INLINE, META_ITEM_BLOCK_CRC, META_ITEM_DIR_HASH,
+    META_ITEM_DIR_INDEX, META_ITEM_EXTENT, META_ITEM_INLINE_DATA, META_ITEM_INODE,
+    META_ITEM_ORPHAN, META_ITEM_SYMLINK_CHUNK, META_ITEM_VERITY_EXTENT, META_ITEM_VERITY_ROOT,
+    META_ITEM_XATTR_CHUNK, MetaDirHashEntry, MetaDirIndexItem, MetaExtentItem, MetaInodeItem,
+    ORPHAN_OBJ_ID, SNAP_ITEM_DROP, SNAP_ITEM_LIVE, SYMLINK_CHUNK_MAX, SnapDropItem, SnapLiveItem,
+    XATTR_CHUNK_MAX, apply_sorted_ops_cow, bulk_load_nodes, collect_meta_forest_refs,
+    decode_block_crc_chunk, decode_dir_hash_bucket, encode_block_crc_chunk, encode_dir_hash_bucket,
+    fnv1a_64, read_all_items_checked,
 };
 use crate::error::{FsError, FsResult};
 use crate::format::{
     BLOCK_SIZE, BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, BinReader, BinWriter, GRANFS_MAGIC,
-    GRANFS_VERSION_V3, INLINE_MAX_SIZE, MAX_WAL_BLOCKS, NODE_TYPE_ALLOC, NODE_TYPE_META,
-    NODE_TYPE_SNAP, ROOT_INO, Superblock,
+    GRANFS_VERSION_V3, INLINE_MAX_SIZE, INODE_F_VERITY, MAX_WAL_BLOCKS, NODE_TYPE_ALLOC,
+    NODE_TYPE_META, NODE_TYPE_SNAP, ROOT_INO, Superblock,
 };
 use crate::fs::{MAX_REAL_INO, MkfsOptions};
 use crate::fsck_common::{
@@ -26,6 +27,10 @@ use crate::fsck_common::{
 use crate::kernel_fsck::{
     KExtent, KInode, KSnapshot, apply_wal_record, check_kernel_cow_collisions, nonzero_crc,
     sanitize_kernel_extents, splice_kextent, validate_wal_record,
+};
+use crate::verity::{
+    MerkleGeometry, MetaVerityRootItem, VERITY_BLOCK_SIZE, VERITY_BLOCK_SIZE_U64, VERITY_FANOUT,
+    VERITY_HASH_SIZE, VERITY_KEY_LEAF, VERITY_KEY_NODE, blake3_keyed, zero_data_leaf_hash,
 };
 use granfs_io::{BlockDevice, WriteSliceOp};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -129,6 +134,9 @@ pub(crate) fn encode_kinode_to_meta_items(
     if !ki.block_crcs.is_empty() {
         inline_flags |= INODE_FLAG_HAS_CRCS;
     }
+    if ki.verity_root.is_some() {
+        inline_flags |= INODE_FLAG_HAS_VERITY;
+    }
 
     let is_dir = (ki.mode & libc::S_IFMT) == libc::S_IFDIR;
     let dir_next_seq = if is_dir { ki.entries.len() as u64 } else { 0 };
@@ -231,6 +239,25 @@ pub(crate) fn encode_kinode_to_meta_items(
 
     if !ki.xattrs.is_empty() {
         encode_xattr_items(ki.ino, &ki.xattrs, out)?;
+    }
+
+    if let Some(vr) = ki.verity_root {
+        out.push((
+            BTreeKey::new(ki.ino, META_ITEM_VERITY_ROOT, 0),
+            vr.encode().to_vec(),
+        ));
+        for ext in &ki.verity_extents {
+            out.push((
+                BTreeKey::new(ki.ino, META_ITEM_VERITY_EXTENT, ext.logical_offset),
+                MetaExtentItem {
+                    logical_len: ext.logical_len,
+                    phys_block: ext.phys_block,
+                    phys_blocks: ext.phys_blocks,
+                    birth_gen: ext.birth_gen,
+                }
+                .encode(),
+            ));
+        }
     }
 
     Ok(())
@@ -424,11 +451,11 @@ struct RefIntervalMap {
 
 impl RefIntervalMap {
     fn split_at(&mut self, pos: u64) {
-        if let Some((&s, &(len, rc))) = self.runs.range(..pos).next_back() {
-            if s + len > pos {
-                self.runs.insert(s, (pos - s, rc));
-                self.runs.insert(pos, (s + len - pos, rc));
-            }
+        if let Some((&s, &(len, rc))) = self.runs.range(..pos).next_back()
+            && s + len > pos
+        {
+            self.runs.insert(s, (pos - s, rc));
+            self.runs.insert(pos, (s + len - pos, rc));
         }
     }
 
@@ -491,11 +518,12 @@ impl RefIntervalMap {
         }
         let mut merged: Vec<(u64, u64, u32)> = Vec::with_capacity(segs.len());
         for (s, l, rc) in segs {
-            if let Some(last) = merged.last_mut() {
-                if last.0 + last.1 == s && last.2 == rc {
-                    last.1 += l;
-                    continue;
-                }
+            if let Some(last) = merged.last_mut()
+                && last.0 + last.1 == s
+                && last.2 == rc
+            {
+                last.1 += l;
+                continue;
             }
             merged.push((s, l, rc));
         }
@@ -510,10 +538,10 @@ impl RefIntervalMap {
         let mut free = Vec::new();
         let mut cursor = ag_start;
 
-        if let Some((&s, &(l, _))) = self.runs.range(..ag_start).next_back() {
-            if s + l > ag_start {
-                cursor = (s + l).min(ag_end);
-            }
+        if let Some((&s, &(l, _))) = self.runs.range(..ag_start).next_back()
+            && s + l > ag_start
+        {
+            cursor = (s + l).min(ag_end);
         }
         for (&s, &(l, _)) in self.runs.range(ag_start..ag_end) {
             if s > cursor {
@@ -531,12 +559,13 @@ impl RefIntervalMap {
     fn shared_runs_in(&self, ag_start: u64, ag_len: u64) -> Vec<(u64, u64, u32)> {
         let ag_end = ag_start + ag_len;
         let mut shared = Vec::new();
-        if let Some((&s, &(l, rc))) = self.runs.range(..ag_start).next_back() {
-            if rc >= 2 && s + l > ag_start {
-                let end = (s + l).min(ag_end);
-                if end > ag_start {
-                    shared.push((ag_start, end - ag_start, rc));
-                }
+        if let Some((&s, &(l, rc))) = self.runs.range(..ag_start).next_back()
+            && rc >= 2
+            && s + l > ag_start
+        {
+            let end = (s + l).min(ag_end);
+            if end > ag_start {
+                shared.push((ag_start, end - ag_start, rc));
             }
         }
         for (&s, &(l, rc)) in self.runs.range(ag_start..ag_end) {
@@ -730,12 +759,11 @@ pub fn resize_offline_v3(
             break;
         }
     }
-    if pool_run.is_none() {
-        if let Some(er) = extend_run {
-            if er.2 > min_pool {
-                pool_run = Some(er);
-            }
-        }
+    if pool_run.is_none()
+        && let Some(er) = extend_run
+        && er.2 > min_pool
+    {
+        pool_run = Some(er);
     }
     if pool_run.is_none() {
         for (ag_id, runs) in free_runs_by_ag.iter().enumerate() {
@@ -772,12 +800,12 @@ pub fn resize_offline_v3(
         0
     };
     let insert_coalesced = |runs: &mut BTreeMap<u64, u64>, mut start: u64, mut len: u64| {
-        if let Some((&ps, &pl)) = runs.range(..start).next_back() {
-            if ps + pl == start {
-                runs.remove(&ps);
-                start = ps;
-                len += pl;
-            }
+        if let Some((&ps, &pl)) = runs.range(..start).next_back()
+            && ps + pl == start
+        {
+            runs.remove(&ps);
+            start = ps;
+            len += pl;
         }
         let end = start + len;
         if let Some(&nl) = runs.get(&end) {
@@ -901,6 +929,7 @@ fn decode_meta_tree_into_inodes(
     let mut orphans: BTreeSet<u64> = BTreeSet::new();
     let mut dir_hash_seen: BTreeMap<u64, BTreeMap<Vec<u8>, (u64, u8)>> = BTreeMap::new();
     let mut dir_index_seen: BTreeMap<u64, BTreeMap<Vec<u8>, (u64, u8)>> = BTreeMap::new();
+    #[allow(clippy::type_complexity)]
     let mut xattr_builders: BTreeMap<(u64, u64), (Vec<u8>, u32, Vec<u8>)> = BTreeMap::new();
     let mut symlink_chunks: BTreeMap<u64, BTreeMap<u64, Vec<u8>>> = BTreeMap::new();
 
@@ -1000,6 +1029,28 @@ fn decode_meta_tree_into_inodes(
                     issues.push(format!("orphan xattr continuation chunk for inode {ino}"));
                 }
             }
+            META_ITEM_VERITY_ROOT => {
+                let vr = MetaVerityRootItem::decode(&v)?;
+                if let Some(ki) = inodes.get_mut(&ino) {
+                    ki.verity_root = Some(vr);
+                } else {
+                    issues.push(format!("orphan ITEM_VERITY_ROOT for missing inode {ino}"));
+                }
+            }
+            META_ITEM_VERITY_EXTENT => {
+                let ext = MetaExtentItem::decode(&v)?;
+                if let Some(ki) = inodes.get_mut(&ino) {
+                    ki.verity_extents.push(KExtent {
+                        logical_offset: k.item_key,
+                        logical_len: ext.logical_len,
+                        phys_block: ext.phys_block,
+                        phys_blocks: ext.phys_blocks,
+                        birth_gen: ext.birth_gen,
+                    });
+                } else {
+                    issues.push(format!("orphan ITEM_VERITY_EXTENT for missing inode {ino}"));
+                }
+            }
             other => {
                 issues.push(format!("unknown MetaTree item_type {other} for ino {ino}"));
             }
@@ -1021,10 +1072,10 @@ fn decode_meta_tree_into_inodes(
             issues.push(format!("xattr value truncated for inode {ino}"));
             buf.truncate(total_len as usize);
         }
-        if let Some(ki) = inodes.get_mut(&ino) {
-            if ki.xattrs.len() < MAX_XATTRS_PER_INODE {
-                ki.xattrs.push((name, buf));
-            }
+        if let Some(ki) = inodes.get_mut(&ino)
+            && ki.xattrs.len() < MAX_XATTRS_PER_INODE
+        {
+            ki.xattrs.push((name, buf));
         }
     }
 
@@ -1562,6 +1613,63 @@ pub fn fsck_v3_volume(
                 }
             }
         }
+        if (ki.fs_flags & INODE_F_VERITY) != 0 || ki.verity_root.is_some() {
+            match ki.verity_root {
+                None => {
+                    issues.push(format!(
+                        "inode {ino} has INODE_F_VERITY set without ITEM_VERITY_ROOT"
+                    ));
+                    uncorrected_errors
+                        .push(format!("inode {ino} missing ITEM_VERITY_ROOT metadata"));
+                }
+                Some(vr) => {
+                    if (ki.fs_flags & INODE_F_VERITY) == 0 {
+                        issues.push(format!(
+                            "inode {ino} has ITEM_VERITY_ROOT without INODE_F_VERITY flag"
+                        ));
+                        if apply_fixes {
+                            ki.fs_flags |= INODE_F_VERITY;
+                            needs_commit = true;
+                        }
+                    }
+                    if vr.data_size != ki.size {
+                        uncorrected_errors.push(format!(
+                            "inode {ino} verity data_size {} != inode size {}",
+                            vr.data_size, ki.size
+                        ));
+                    }
+                    let mut dummy_crcs = BTreeMap::new();
+                    let (fixed_vexts, vext_issues) = sanitize_kernel_extents(
+                        ino,
+                        &ki.verity_extents,
+                        &mut dummy_crcs,
+                        sb.data_start_block,
+                        sb.total_blocks,
+                        false,
+                    );
+                    if !vext_issues.is_empty() {
+                        for vi in vext_issues {
+                            uncorrected_errors.push(format!("verity extent error: {vi}"));
+                        }
+                    }
+                    let exp_bytes = vr.hash_block_count.saturating_mul(VERITY_BLOCK_SIZE_U64);
+                    let mut covered = 0u64;
+                    let mut vcov_ok = true;
+                    for ext in &fixed_vexts {
+                        if ext.logical_offset != covered {
+                            vcov_ok = false;
+                            break;
+                        }
+                        covered = covered.saturating_add(ext.logical_len);
+                    }
+                    if !vcov_ok || covered != exp_bytes {
+                        uncorrected_errors.push(format!(
+                            "inode {ino} verity extents cover {covered} bytes (expected {exp_bytes})"
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     if check_kernel_cow_collisions(
@@ -1587,7 +1695,7 @@ pub fn fsck_v3_volume(
         }
     }
 
-    // Scrub surviving data extents if `--scrub` was requested.
+    // Scrub surviving data extents and full BLAKE3 verity Merkle trees if `--scrub` was requested.
     let mut total_extents = 0usize;
     let mut extents_scrubbed = 0usize;
     let scrub_inos: Vec<u64> = inodes.keys().copied().collect();
@@ -1595,7 +1703,16 @@ pub fn fsck_v3_volume(
         let Some(ki) = inodes.get_mut(&ino) else {
             continue;
         };
-        if (ki.mode & libc::S_IFMT) != libc::S_IFREG || ki.is_inline {
+        if (ki.mode & libc::S_IFMT) != libc::S_IFREG {
+            continue;
+        }
+        if opts.scrub_data
+            && let Some(vr) = ki.verity_root
+            && let Err(msg) = scrub_verity_inode(dev, &sb, ki, vr)
+        {
+            uncorrected_errors.push(format!("inode {ino} {msg}"));
+        }
+        if ki.is_inline {
             continue;
         }
         let exts = ki.extents.clone();
@@ -1618,30 +1735,25 @@ pub fn fsck_v3_volume(
                     let data = dev.read_blocks(ext.phys_block + blk_off, take as usize)?;
                     for b in 0..take {
                         let lblk = start_blk + blk_off + b;
-                        if let Some(&expected) = ki.block_crcs.get(&lblk) {
-                            if expected != 0 {
-                                let off = (b as usize) * BLOCK_SIZE_USIZE;
-                                let slice = &data[off..off + BLOCK_SIZE_USIZE];
-                                let actual = nonzero_crc(crc32c::crc32c(slice));
-                                if actual != expected {
-                                    if opts.zero_corrupt_data && opts.mode == FsckMode::YesRepair {
-                                        let lo = lblk * BLOCK_SIZE_U64;
-                                        splice_kextent(
-                                            &mut ki.extents,
-                                            lo,
-                                            lo + BLOCK_SIZE_U64,
-                                            None,
-                                        );
-                                        ki.block_crcs.remove(&lblk);
-                                        issues.push(format!(
-                                            "zeroed/punched corrupt block {lblk} in inode {ino}"
-                                        ));
-                                        needs_commit = true;
-                                    } else {
-                                        uncorrected_errors.push(format!(
+                        if let Some(&expected) = ki.block_crcs.get(&lblk)
+                            && expected != 0
+                        {
+                            let off = (b as usize) * BLOCK_SIZE_USIZE;
+                            let slice = &data[off..off + BLOCK_SIZE_USIZE];
+                            let actual = nonzero_crc(crc32c::crc32c(slice));
+                            if actual != expected {
+                                if opts.zero_corrupt_data && opts.mode == FsckMode::YesRepair {
+                                    let lo = lblk * BLOCK_SIZE_U64;
+                                    splice_kextent(&mut ki.extents, lo, lo + BLOCK_SIZE_U64, None);
+                                    ki.block_crcs.remove(&lblk);
+                                    issues.push(format!(
+                                        "zeroed/punched corrupt block {lblk} in inode {ino}"
+                                    ));
+                                    needs_commit = true;
+                                } else {
+                                    uncorrected_errors.push(format!(
                                             "inode {ino} bit-rot at blk {lblk}: expected {expected:#x}, got {actual:#x}"
                                         ));
-                                    }
                                 }
                             }
                         }
@@ -1674,6 +1786,10 @@ pub fn fsck_v3_volume(
                     occupied_for_alloc.add_ref(ext.phys_block, ext.phys_blocks, 1);
                     final_refs.add_ref(ext.phys_block, ext.phys_blocks, 1);
                 }
+            }
+            for ext in &ki.verity_extents {
+                occupied_for_alloc.add_ref(ext.phys_block, ext.phys_blocks, 1);
+                final_refs.add_ref(ext.phys_block, ext.phys_blocks, 1);
             }
         }
         if !snapshots.is_empty() {
@@ -1921,4 +2037,118 @@ pub fn fsck_v3_volume(
         repairs,
         errors: uncorrected_errors,
     })
+}
+
+fn scrub_verity_inode(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    ki: &KInode,
+    vr: MetaVerityRootItem,
+) -> Result<(), String> {
+    if vr.data_size != ki.size {
+        return Err(format!(
+            "verity data_size mismatch ({} != {})",
+            vr.data_size, ki.size
+        ));
+    }
+    if vr.data_size == 0 {
+        if vr.merkle_root_hash != [0u8; 32] {
+            return Err("verity empty file has non-zero merkle_root_hash".into());
+        }
+        return Ok(());
+    }
+    let find_phys = |exts: &[KExtent], log_blk: u64| -> Option<u64> {
+        let loff = log_blk.checked_mul(VERITY_BLOCK_SIZE_U64)?;
+        for ext in exts {
+            let end = ext.logical_offset.checked_add(ext.logical_len)?;
+            if loff >= ext.logical_offset && loff < end {
+                let rel = (loff - ext.logical_offset) / VERITY_BLOCK_SIZE_U64;
+                let p = ext.phys_block.checked_add(rel)?;
+                if p >= sb.data_start_block && p < sb.total_blocks {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    };
+
+    if vr.levels == 0 {
+        let mut blk4k = [0u8; VERITY_BLOCK_SIZE];
+        if ki.is_inline {
+            let n = ki.inline_data.len().min(VERITY_BLOCK_SIZE);
+            blk4k[..n].copy_from_slice(&ki.inline_data[..n]);
+        } else if let Some(pblk) = find_phys(&ki.extents, 0) {
+            let raw = dev
+                .read_blocks(pblk, 1)
+                .map_err(|e| format!("verity read error: {e}"))?;
+            blk4k.copy_from_slice(&raw[..VERITY_BLOCK_SIZE]);
+        }
+        let actual = blake3_keyed(&VERITY_KEY_LEAF, &blk4k);
+        if actual != vr.merkle_root_hash {
+            return Err("verity inline BLAKE3 digest mismatch".into());
+        }
+        return Ok(());
+    }
+
+    let geom = MerkleGeometry::compute(vr.data_size)
+        .ok_or_else(|| "verity geometry overflow".to_string())?;
+    let mut hash_blks: Vec<[u8; VERITY_BLOCK_SIZE]> =
+        Vec::with_capacity(vr.hash_block_count as usize);
+    for lb in 0..vr.hash_block_count {
+        let pblk = find_phys(&ki.verity_extents, lb)
+            .ok_or_else(|| format!("verity Merkle block {lb} unmapped or out of bounds"))?;
+        let raw = dev
+            .read_blocks(pblk, 1)
+            .map_err(|e| format!("verity Merkle block {lb} read error: {e}"))?;
+        let mut arr = [0u8; VERITY_BLOCK_SIZE];
+        arr.copy_from_slice(&raw[..VERITY_BLOCK_SIZE]);
+        hash_blks.push(arr);
+    }
+
+    // Verify top block against merkle_root_hash.
+    let top_idx = (vr.hash_block_count - 1) as usize;
+    let top_digest = blake3_keyed(&VERITY_KEY_NODE, &hash_blks[top_idx]);
+    if top_digest != vr.merkle_root_hash {
+        return Err("verity Merkle root block digest mismatch".into());
+    }
+
+    // Verify internal Merkle levels top-down.
+    for lvl in (1..geom.levels as usize).rev() {
+        let parent_off = geom.level_offsets[lvl] as usize;
+        let child_off = geom.level_offsets[lvl - 1] as usize;
+        let child_cnt = geom.level_counts[lvl - 1] as usize;
+        for ci in 0..child_cnt {
+            let p_blk = parent_off + ci / (VERITY_FANOUT as usize);
+            let slot = ci % (VERITY_FANOUT as usize);
+            let exp = &hash_blks[p_blk][slot * VERITY_HASH_SIZE..(slot + 1) * VERITY_HASH_SIZE];
+            let actual = blake3_keyed(&VERITY_KEY_NODE, &hash_blks[child_off + ci]);
+            if actual.as_slice() != exp {
+                return Err(format!(
+                    "verity Merkle level {} block {ci} digest mismatch",
+                    lvl - 1
+                ));
+            }
+        }
+    }
+
+    // Verify every 4 KiB data block against Level-0 Merkle hashes.
+    let zero_leaf = zero_data_leaf_hash();
+    let num_data_blocks = vr.data_size.div_ceil(VERITY_BLOCK_SIZE_U64);
+    for bi in 0..num_data_blocks {
+        let l0_blk = (geom.level_offsets[0] + bi / VERITY_FANOUT) as usize;
+        let slot = (bi % VERITY_FANOUT) as usize;
+        let exp = &hash_blks[l0_blk][slot * VERITY_HASH_SIZE..(slot + 1) * VERITY_HASH_SIZE];
+        let actual = if let Some(pblk) = find_phys(&ki.extents, bi) {
+            let raw = dev
+                .read_blocks(pblk, 1)
+                .map_err(|e| format!("verity data block {bi} read error: {e}"))?;
+            blake3_keyed(&VERITY_KEY_LEAF, &raw[..VERITY_BLOCK_SIZE])
+        } else {
+            zero_leaf
+        };
+        if actual.as_slice() != exp {
+            return Err(format!("verity data block {bi} BLAKE3 mismatch"));
+        }
+    }
+    Ok(())
 }

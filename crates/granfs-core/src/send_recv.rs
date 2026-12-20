@@ -5,17 +5,21 @@
 use crate::Timestamp;
 use crate::btree_v3::{
     DecodedNode, META_ITEM_BLOCK_CRC, META_ITEM_DIR_INDEX, META_ITEM_EXTENT, META_ITEM_INLINE_DATA,
-    META_ITEM_INODE, META_ITEM_SYMLINK_CHUNK, META_ITEM_XATTR_CHUNK, MetaDirIndexItem,
-    MetaExtentItem, MetaInodeItem, NodeExpectation, SnapLiveItem, decode_block_crc_chunk,
-    read_all_items_checked, read_verified_node,
+    META_ITEM_INODE, META_ITEM_SYMLINK_CHUNK, META_ITEM_VERITY_ROOT, META_ITEM_XATTR_CHUNK,
+    MetaDirIndexItem, MetaExtentItem, MetaInodeItem, NodeExpectation, SnapLiveItem,
+    decode_block_crc_chunk, read_all_items_checked, read_verified_node,
 };
 use crate::compress::decompress_extent;
 use crate::error::{FsError, FsResult};
 use crate::format::{
-    BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, ChecksumMode, NODE_TYPE_META, NODE_TYPE_SNAP, ROOT_INO,
-    Superblock,
+    BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, ChecksumMode, INODE_F_VERITY, NODE_TYPE_META, NODE_TYPE_SNAP,
+    ROOT_INO, Superblock,
 };
 use crate::fs::MAX_REAL_INO;
+use crate::verity::{
+    MetaVerityRootItem, VERITY_BLOCK_SIZE, VERITY_HASH_ALG_BLAKE3, VERITY_ROOT_ENCODED_LEN,
+    VERITY_VERSION, compute_verity_root_for_file,
+};
 use crc32c::{crc32c, crc32c_append};
 use granfs_io::{BlockDevice, IoError};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,10 +45,7 @@ fn io_err(e: std::io::Error) -> FsError {
 
 #[inline]
 fn io_msg(msg: &str) -> FsError {
-    FsError::Io(IoError::Os(std::io::Error::new(
-        std::io::ErrorKind::Other,
-        msg,
-    )))
+    FsError::Io(IoError::Os(std::io::Error::other(msg)))
 }
 
 fn validate_name(name: &[u8]) -> FsResult<()> {
@@ -77,7 +78,34 @@ const REC_DIR_LINK: u8 = 7;
 const REC_DIR_UNLINK: u8 = 8;
 const REC_DELETE_INODE: u8 = 9;
 const REC_PUNCH_HOLE: u8 = 10;
+const REC_VERITY_ROOT: u8 = 11;
 const REC_END: u8 = 255;
+
+const GRANFS_SUPER_MAGIC: i64 = 0x4752_414E;
+const GRANFS_IOC_ENABLE_VERITY: libc::Ioctl = 0xC040_4705u32 as libc::Ioctl;
+const GRANFS_IOC_MEASURE_VERITY: libc::Ioctl = 0x8040_4706u32 as libc::Ioctl;
+
+#[repr(C)]
+struct VerityEnableArgs {
+    version: u32,
+    hash_alg: u32,
+    block_size: u32,
+    flags: u32,
+    data_size: u64,
+    hash_blocks: u64,
+    root_hash: [u8; 32],
+}
+
+#[repr(C)]
+struct VerityMeasureArgs {
+    version: u32,
+    hash_alg: u32,
+    block_size: u32,
+    levels: u32,
+    data_size: u64,
+    hash_blocks: u64,
+    root_hash: [u8; 32],
+}
 
 /// Internal kernel-only flag bit masked out cleanly during send/recv.
 const INODE_F_EPHEMERAL: u32 = 1 << 24;
@@ -134,6 +162,7 @@ pub struct InodeSnapshotBundle {
     pub dir_entries: BTreeMap<Vec<u8>, (u64, u8)>,
     pub symlink: Option<Vec<u8>>,
     pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    pub verity_root: Option<MetaVerityRootItem>,
 }
 
 /// Unified metadata & data source implemented by both offline disk images and live kernel ioctls.
@@ -635,6 +664,12 @@ fn decode_inode_bundle_from_raw(
             META_ITEM_SYMLINK_CHUNK => {
                 syms.push((k.item_key, v.clone()));
             }
+            META_ITEM_VERITY_ROOT => {
+                if k.item_key != 0 {
+                    return Err(FsError::Corrupt("invalid META_ITEM_VERITY_ROOT key".into()));
+                }
+                bundle.verity_root = Some(MetaVerityRootItem::decode(v)?);
+            }
             META_ITEM_XATTR_CHUNK => {
                 let base = k.item_key >> 8;
                 let chunk_idx = k.item_key & 0xFF;
@@ -1110,9 +1145,9 @@ pub fn encode_send_stream<S: SnapshotMetaSource, W: Write>(
         let Some(attr) = tgt_b.attr else {
             continue;
         };
-        let is_dir = (attr.mode & libc::S_IFMT as u32) == libc::S_IFDIR as u32;
-        let is_lnk = (attr.mode & libc::S_IFMT as u32) == libc::S_IFLNK as u32;
-        let is_reg = (attr.mode & libc::S_IFMT as u32) == libc::S_IFREG as u32;
+        let is_dir = (attr.mode & libc::S_IFMT) == libc::S_IFDIR;
+        let is_lnk = (attr.mode & libc::S_IFMT) == libc::S_IFLNK;
+        let is_reg = (attr.mode & libc::S_IFMT) == libc::S_IFREG;
 
         // 1. Inode metadata
         let mut mp = Vec::with_capacity(77);
@@ -1122,7 +1157,9 @@ pub fn encode_send_stream<S: SnapshotMetaSource, W: Write>(
         mp.extend_from_slice(&attr.gid.to_le_bytes());
         mp.extend_from_slice(&attr.nlink.to_le_bytes());
         mp.extend_from_slice(&attr.rdev.to_le_bytes());
-        mp.extend_from_slice(&(attr.fs_flags & !INODE_F_EPHEMERAL).to_le_bytes());
+        mp.extend_from_slice(
+            &(attr.fs_flags & !(INODE_F_EPHEMERAL | INODE_F_VERITY)).to_le_bytes(),
+        );
         mp.extend_from_slice(&attr.size.to_le_bytes());
         mp.extend_from_slice(&attr.atime.sec.to_le_bytes());
         mp.extend_from_slice(&attr.atime.nsec.to_le_bytes());
@@ -1272,6 +1309,18 @@ pub fn encode_send_stream<S: SnapshotMetaSource, W: Write>(
                     }
                 }
             }
+            if let Some(vr) = tgt_b.verity_root {
+                let mut vp = Vec::with_capacity(8 + VERITY_ROOT_ENCODED_LEN);
+                vp.extend_from_slice(&ent.ino.to_le_bytes());
+                vp.extend_from_slice(&vr.encode());
+                write_record(
+                    &mut bw,
+                    REC_VERITY_ROOT,
+                    &vp,
+                    &mut running_crc,
+                    &mut records_sent,
+                )?;
+            }
         }
 
         // 5. Directory link deltas
@@ -1412,6 +1461,10 @@ enum VerifiedRecord {
         ino: u64,
         offset: u64,
         len: u64,
+    },
+    VerityRoot {
+        ino: u64,
+        root: MetaVerityRootItem,
     },
 }
 
@@ -1623,7 +1676,7 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> FsResult<bool> {
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn apply_inode_content(
     ino: u64,
     path: &Path,
@@ -1645,10 +1698,10 @@ fn apply_inode_content(
         .get(&ino)
         .map(|m| m.mode)
         .or_else(|| ino_modes.get(&ino).copied())
-        .unwrap_or(libc::S_IFREG as u32 | 0o644);
-    let fmt = mode & libc::S_IFMT as u32;
+        .unwrap_or(libc::S_IFREG | 0o644);
+    let fmt = mode & libc::S_IFMT;
 
-    if fmt == libc::S_IFLNK as u32 {
+    if fmt == libc::S_IFLNK {
         if let Some(target) = symlinks.get(&ino) {
             if path.symlink_metadata().is_ok() {
                 let _ = std::fs::remove_file(path);
@@ -1660,16 +1713,15 @@ fn apply_inode_content(
         return Ok(());
     }
 
-    if fmt == libc::S_IFIFO as u32 || fmt == libc::S_IFCHR as u32 || fmt == libc::S_IFBLK as u32 {
-        if !path.exists()
-            && let Some(m) = metas.get(&ino)
-            && let Ok(cp) = std::ffi::CString::new(path.to_string_lossy().as_bytes())
-        {
-            unsafe { libc::mknod(cp.as_ptr(), m.mode, m.rdev as libc::dev_t) };
-        }
+    if (fmt == libc::S_IFIFO || fmt == libc::S_IFCHR || fmt == libc::S_IFBLK)
+        && !path.exists()
+        && let Some(m) = metas.get(&ino)
+        && let Ok(cp) = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+    {
+        unsafe { libc::mknod(cp.as_ptr(), m.mode, m.rdev as libc::dev_t) };
     }
 
-    if fmt == libc::S_IFREG as u32 {
+    if fmt == libc::S_IFREG {
         if let Some(src_stage) = staged_ino_paths.remove(&ino) {
             if path.exists() || path.symlink_metadata().is_ok() {
                 let _ = std::fs::remove_file(path);
@@ -1756,63 +1808,62 @@ fn apply_inode_content(
         }
     }
 
-    if let Some(m) = metas.get(&ino) {
-        if let Ok(cp) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
-            if unsafe { libc::geteuid() } == 0 {
-                unsafe {
-                    libc::lchown(cp.as_ptr(), m.uid, m.gid);
-                }
-            }
-            if fmt != libc::S_IFLNK as u32 {
-                let perm = std::fs::Permissions::from_mode(m.mode & 0o7777);
-                let _ = std::fs::set_permissions(path, perm);
-            }
-            let times = [
-                libc::timespec {
-                    tv_sec: m.atime.sec,
-                    tv_nsec: m.atime.nsec as libc::c_long,
-                },
-                libc::timespec {
-                    tv_sec: m.mtime.sec,
-                    tv_nsec: m.mtime.nsec as libc::c_long,
-                },
-            ];
+    if let Some(m) = metas.get(&ino)
+        && let Ok(cp) = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+    {
+        if unsafe { libc::geteuid() } == 0 {
             unsafe {
-                libc::utimensat(
-                    libc::AT_FDCWD,
-                    cp.as_ptr(),
-                    times.as_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                );
+                libc::lchown(cp.as_ptr(), m.uid, m.gid);
             }
-            if xattr_clears.contains(&ino) || xattr_sets.contains_key(&ino) {
-                if xattr_clears.contains(&ino) {
-                    let mut lbuf = vec![0u8; 4096];
-                    let lsz = unsafe {
-                        libc::llistxattr(cp.as_ptr(), lbuf.as_mut_ptr().cast(), lbuf.len())
-                    };
-                    if lsz > 0 {
-                        for xn in lbuf[..lsz as usize].split(|&b| b == 0) {
-                            if !xn.is_empty()
-                                && let Ok(cxn) = std::ffi::CString::new(xn)
-                            {
-                                unsafe { libc::lremovexattr(cp.as_ptr(), cxn.as_ptr()) };
-                            }
+        }
+        if fmt != libc::S_IFLNK {
+            let perm = std::fs::Permissions::from_mode(m.mode & 0o7777);
+            let _ = std::fs::set_permissions(path, perm);
+        }
+        let times = [
+            libc::timespec {
+                tv_sec: m.atime.sec,
+                tv_nsec: m.atime.nsec as libc::c_long,
+            },
+            libc::timespec {
+                tv_sec: m.mtime.sec,
+                tv_nsec: m.mtime.nsec as libc::c_long,
+            },
+        ];
+        unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                cp.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            );
+        }
+        if xattr_clears.contains(&ino) || xattr_sets.contains_key(&ino) {
+            if xattr_clears.contains(&ino) {
+                let mut lbuf = vec![0u8; 4096];
+                let lsz =
+                    unsafe { libc::llistxattr(cp.as_ptr(), lbuf.as_mut_ptr().cast(), lbuf.len()) };
+                if lsz > 0 {
+                    for xn in lbuf[..lsz as usize].split(|&b| b == 0) {
+                        if !xn.is_empty()
+                            && let Ok(cxn) = std::ffi::CString::new(xn)
+                        {
+                            unsafe { libc::lremovexattr(cp.as_ptr(), cxn.as_ptr()) };
                         }
                     }
                 }
-                if let Some(xs) = xattr_sets.get(&ino) {
-                    for (xn, xv) in xs {
-                        if let Ok(cxn) = std::ffi::CString::new(xn.as_slice()) {
-                            unsafe {
-                                libc::lsetxattr(
-                                    cp.as_ptr(),
-                                    cxn.as_ptr(),
-                                    xv.as_ptr().cast(),
-                                    xv.len(),
-                                    0,
-                                );
-                            }
+            }
+            if let Some(xs) = xattr_sets.get(&ino) {
+                for (xn, xv) in xs {
+                    if let Ok(cxn) = std::ffi::CString::new(xn.as_slice()) {
+                        unsafe {
+                            libc::lsetxattr(
+                                cp.as_ptr(),
+                                cxn.as_ptr(),
+                                xv.as_ptr().cast(),
+                                xv.len(),
+                                0,
+                            );
                         }
                     }
                 }
@@ -2064,6 +2115,14 @@ pub fn recv_stream<R: Read>(
                     len: u64::from_le_bytes(payload[16..24].try_into().unwrap()),
                 });
             }
+            REC_VERITY_ROOT => {
+                if payload.len() != 8 + VERITY_ROOT_ENCODED_LEN {
+                    return Err(FsError::Corrupt("invalid REC_VERITY_ROOT length".into()));
+                }
+                let ino = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let root = MetaVerityRootItem::decode(&payload[8..])?;
+                records.push(VerifiedRecord::VerityRoot { ino, root });
+            }
             other => {
                 return Err(FsError::Corrupt(format!(
                     "unknown GSND record type {other}"
@@ -2108,9 +2167,11 @@ pub fn recv_stream<R: Read>(
     let mut ext_writes: BTreeMap<u64, Vec<(u64, u64, usize)>> = BTreeMap::new();
     let mut hole_punches: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
     let mut xattr_clears: BTreeSet<u64> = BTreeSet::new();
+    #[allow(clippy::type_complexity)]
     let mut xattr_sets: BTreeMap<u64, Vec<(Vec<u8>, Vec<u8>)>> = BTreeMap::new();
     let mut unlinks: Vec<(u64, String)> = Vec::new();
     let mut links: Vec<(u64, u64, u8, String)> = Vec::new();
+    let mut verity_roots: BTreeMap<u64, MetaVerityRootItem> = BTreeMap::new();
 
     for rec in &records {
         match rec {
@@ -2165,6 +2226,9 @@ pub fn recv_stream<R: Read>(
             VerifiedRecord::PunchHole { ino, offset, len } => {
                 hole_punches.entry(*ino).or_default().push((*offset, *len));
             }
+            VerifiedRecord::VerityRoot { ino, root } => {
+                verity_roots.insert(*ino, *root);
+            }
         }
     }
 
@@ -2191,8 +2255,10 @@ pub fn recv_stream<R: Read>(
 
     // Stash any surviving inodes whose old paths are removed OR overwritten, so renames/swaps never lose data
     let old_parents = {
-        let mut tmp = RecvStateMap::default();
-        tmp.dir_entries = old_dir_entries.clone();
+        let tmp = RecvStateMap {
+            dir_entries: old_dir_entries.clone(),
+            ..Default::default()
+        };
         tmp.build_parent_index()
     };
     let new_parents = state.build_parent_index();
@@ -2205,7 +2271,7 @@ pub fn recv_stream<R: Read>(
         for (p_ino, name) in old_links {
             let link_kept = new_parents
                 .get(ino)
-                .map_or(false, |s| s.contains(&(*p_ino, name.clone())));
+                .is_some_and(|s| s.contains(&(*p_ino, name.clone())));
             if link_kept {
                 continue;
             }
@@ -2331,6 +2397,86 @@ pub fn recv_stream<R: Read>(
     // Clean temporary staging directory if created
     if stage_dir.exists() {
         let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+
+    // Re-seal & verify received verity files after all writes/xattrs/handles have completed
+    if !verity_roots.is_empty() {
+        use std::os::unix::io::AsRawFd;
+        let dir_file = File::open(target_dir).map_err(io_err)?;
+        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+        let on_granfs = unsafe { libc::fstatfs(dir_file.as_raw_fd(), &mut sfs) } == 0
+            && sfs.f_type == GRANFS_SUPER_MAGIC;
+        let resolved = RecvStateMap::resolve_rel_paths(target_dir, &state.dir_entries);
+        for (ino, expected) in &verity_roots {
+            if deleted_inos.contains(ino) {
+                continue;
+            }
+            let Some(fpath) = resolved.get(ino).and_then(|v| v.first()) else {
+                return Err(FsError::Corrupt(format!(
+                    "missing path for REC_VERITY_ROOT inode {ino}"
+                )));
+            };
+            if on_granfs {
+                let f = File::open(fpath).map_err(io_err)?;
+                let mut eargs = VerityEnableArgs {
+                    version: VERITY_VERSION as u32,
+                    hash_alg: VERITY_HASH_ALG_BLAKE3 as u32,
+                    block_size: VERITY_BLOCK_SIZE as u32,
+                    flags: 0,
+                    data_size: 0,
+                    hash_blocks: 0,
+                    root_hash: [0u8; 32],
+                };
+                let rc = unsafe {
+                    libc::ioctl(
+                        f.as_raw_fd(),
+                        GRANFS_IOC_ENABLE_VERITY,
+                        &mut eargs as *mut VerityEnableArgs,
+                    )
+                };
+                let actual_hash = if rc == 0 {
+                    eargs.root_hash
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EEXIST) {
+                        let mut margs = VerityMeasureArgs {
+                            version: 0,
+                            hash_alg: 0,
+                            block_size: 0,
+                            levels: 0,
+                            data_size: 0,
+                            hash_blocks: 0,
+                            root_hash: [0u8; 32],
+                        };
+                        let mrc = unsafe {
+                            libc::ioctl(
+                                f.as_raw_fd(),
+                                GRANFS_IOC_MEASURE_VERITY,
+                                &mut margs as *mut VerityMeasureArgs,
+                            )
+                        };
+                        if mrc < 0 {
+                            return Err(io_err(std::io::Error::last_os_error()));
+                        }
+                        margs.root_hash
+                    } else {
+                        return Err(io_err(err));
+                    }
+                };
+                if actual_hash != expected.root_hash {
+                    return Err(FsError::Corrupt(format!(
+                        "verity root_hash mismatch on received inode {ino}"
+                    )));
+                }
+            } else {
+                let computed = compute_verity_root_for_file(fpath)?;
+                if computed.root_hash != expected.root_hash {
+                    return Err(FsError::Corrupt(format!(
+                        "verity root_hash mismatch on received inode {ino}"
+                    )));
+                }
+            }
+        }
     }
 
     // Persist updated out-of-tree .gmap state atomically

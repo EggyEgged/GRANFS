@@ -124,7 +124,7 @@ pub fn load_checkpoint(dev: &BlockDevice, sb: &Superblock) -> FsResult<Checkpoin
     let num_blocks = align_up(byte_len as usize, BLOCK_SIZE_USIZE) / BLOCK_SIZE_USIZE;
     let buf = dev.read_blocks(block, num_blocks)?;
 
-    if &buf[0..4] != CHECKPOINT_MAGIC {
+    if buf[0..4] != CHECKPOINT_MAGIC {
         return Err(FsError::Corrupt("invalid checkpoint magic".into()));
     }
     let expected_csum = u32::from_le_bytes(buf[4..8].try_into().unwrap());

@@ -2,9 +2,11 @@
 //! 64-way sharded bounded LRU metadata block cache (`MetaCache`) with
 //! zero-trust `GBT3` verify-on-read and Linux 6.18 dynamic shrinker reclaim.
 
+use crate::blake3::{blake3_keyed_le4k, VERITY_KEY_NODE};
 use crate::format::{
     heap_sort_by, hw_crc32c_node, NofsGuard, BLOCK_SIZE_U64, BLOCK_SIZE_USIZE, BTREE_CHILD_LEN,
     BTREE_LEAF_SLOT_LEN, BTREE_NODE_HEADER_LEN, GBT3_MAGIC, MAX_BTREE_HEIGHT,
+    NODE_TYPE_VERITY_HASH,
 };
 use core::cell::UnsafeCell;
 use core::ptr;
@@ -230,6 +232,7 @@ struct MetaEntry {
     generation: u64,
     node_type: u8,
     level: u8,
+    verity_digest: [u8; 32],
     refcount: AtomicU32,
     lru_prev: *mut MetaEntry,
     lru_next: *mut MetaEntry,
@@ -237,20 +240,28 @@ struct MetaEntry {
     data: KBox<[u8; BLOCK_SIZE_USIZE]>,
 }
 
-/// Pinned guard keeping a cached 4 KiB `GBT3` node alive while reading.
+/// Pinned guard keeping a cached 4 KiB `GBT3` or verity hash block alive while reading.
 pub struct MetaBlockGuard {
     entry: *const MetaEntry,
+    owned: Option<KBox<[u8; BLOCK_SIZE_USIZE]>>,
 }
 
 impl MetaBlockGuard {
     #[inline]
     pub fn as_bytes(&self) -> &[u8; BLOCK_SIZE_USIZE] {
+        if let Some(ref b) = self.owned {
+            return b;
+        }
         // SAFETY: `entry` has `refcount >= 1`, so no shrinker/evictor may free it until Drop.
         unsafe { &(*self.entry).data }
     }
 
     #[inline]
     pub fn generation(&self) -> u64 {
+        if self.entry.is_null() {
+            return 0;
+        }
+        // SAFETY: `entry` is non-null and pinned with `refcount >= 1`.
         unsafe { (*self.entry).generation }
     }
 }
@@ -258,8 +269,11 @@ impl MetaBlockGuard {
 impl Drop for MetaBlockGuard {
     #[inline]
     fn drop(&mut self) {
-        unsafe {
-            (*self.entry).refcount.fetch_sub(1, Ordering::Release);
+        if !self.entry.is_null() {
+            // SAFETY: `entry` was pinned with `refcount >= 1` when creating this guard.
+            unsafe {
+                (*self.entry).refcount.fetch_sub(1, Ordering::Release);
+            }
         }
     }
 }
@@ -567,6 +581,7 @@ impl MetaCache {
                 generation,
                 node_type,
                 level,
+                verity_digest: [0u8; 32],
                 refcount: AtomicU32::new(0),
                 lru_prev: ptr::null_mut(),
                 lru_next: ptr::null_mut(),
@@ -636,7 +651,10 @@ impl MetaCache {
                     MetaCacheShard::link_head(inner, e);
                     bindings::granfs_mutex_unlock(shard.lock.get());
                     self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(MetaBlockGuard { entry: e });
+                    return Ok(MetaBlockGuard {
+                        entry: e,
+                        owned: None,
+                    });
                 }
                 if (*e).refcount.load(Ordering::Acquire) == 0 {
                     MetaCacheShard::unlink_lru(inner, e);
@@ -671,6 +689,7 @@ impl MetaCache {
                 generation: actual_gen,
                 node_type: exp.node_type,
                 level: exp.expected_level,
+                verity_digest: [0u8; 32],
                 refcount: AtomicU32::new(1),
                 lru_prev: ptr::null_mut(),
                 lru_next: ptr::null_mut(),
@@ -695,7 +714,10 @@ impl MetaCache {
                     MetaCacheShard::link_head(inner, race);
                     bindings::granfs_mutex_unlock(shard.lock.get());
                     drop(KBox::from_raw(new_ptr));
-                    return Ok(MetaBlockGuard { entry: race });
+                    return Ok(MetaBlockGuard {
+                        entry: race,
+                        owned: None,
+                    });
                 }
                 if (*race).refcount.load(Ordering::Acquire) == 0 {
                     MetaCacheShard::unlink_lru(inner, race);
@@ -720,7 +742,145 @@ impl MetaCache {
             bindings::granfs_mutex_unlock(shard.lock.get());
         }
 
-        Ok(MetaBlockGuard { entry: new_ptr })
+        Ok(MetaBlockGuard {
+            entry: new_ptr,
+            owned: None,
+        })
+    }
+
+    /// Fetch and BLAKE3-verify a 4 KiB verity Merkle hash block (`NODE_TYPE_VERITY_HASH`).
+    /// Never holds shard lock across block I/O or BLAKE3 hashing; never caches mismatched blocks.
+    pub fn read_verified_verity_block(
+        &self,
+        bdev: *mut bindings::block_device,
+        ctx: &VerifyCtx,
+        phys_block: u64,
+        merkle_level: u8,
+        expected_hash: &[u8; 32],
+    ) -> Result<MetaBlockGuard> {
+        if phys_block < ctx.data_start_block || phys_block >= ctx.total_blocks {
+            return Err(EIO);
+        }
+        let shard = self.shard(phys_block);
+        // SAFETY: shard mutex guards `shard.inner` LRU/hash buckets during fast hit check.
+        unsafe {
+            bindings::granfs_mutex_lock(shard.lock.get());
+            let inner = &mut *shard.inner.get();
+            let e = MetaCacheShard::find_entry(inner, phys_block);
+            if !e.is_null() {
+                if (*e).node_type == NODE_TYPE_VERITY_HASH
+                    && (*e).level == merkle_level
+                    && (*e).verity_digest == *expected_hash
+                {
+                    (*e).refcount.fetch_add(1, Ordering::Acquire);
+                    MetaCacheShard::unlink_lru(inner, e);
+                    MetaCacheShard::link_head(inner, e);
+                    bindings::granfs_mutex_unlock(shard.lock.get());
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(MetaBlockGuard {
+                        entry: e,
+                        owned: None,
+                    });
+                }
+                if (*e).refcount.load(Ordering::Acquire) == 0 {
+                    MetaCacheShard::unlink_lru(inner, e);
+                    MetaCacheShard::unlink_hash(inner, e);
+                    drop(KBox::from_raw(e));
+                    shard.count.fetch_sub(1, Ordering::Relaxed);
+                    self.total_entries.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            bindings::granfs_mutex_unlock(shard.lock.get());
+        }
+
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let _nofs = NofsGuard::new();
+        let mut buf = alloc_meta_block_buf()?;
+        let byte_off = phys_block.checked_mul(BLOCK_SIZE_U64).ok_or(EIO)?;
+        // SAFETY: `bdev` is valid for this mount and `buf` holds `BLOCK_SIZE_USIZE` writable bytes.
+        let rc = unsafe {
+            bindings::granfs_bdev_read(bdev, byte_off, buf.as_mut_ptr().cast(), BLOCK_SIZE_USIZE)
+        };
+        if rc < 0 {
+            return Err(Error::from_errno(rc));
+        }
+
+        let actual = blake3_keyed_le4k(&VERITY_KEY_NODE, buf.as_slice());
+        if actual != *expected_hash {
+            return Err(EIO);
+        }
+
+        let new_entry = KBox::new(
+            MetaEntry {
+                phys_block,
+                generation: 0,
+                node_type: NODE_TYPE_VERITY_HASH,
+                level: merkle_level,
+                verity_digest: *expected_hash,
+                refcount: AtomicU32::new(1),
+                lru_prev: ptr::null_mut(),
+                lru_next: ptr::null_mut(),
+                hash_next: ptr::null_mut(),
+                data: buf,
+            },
+            GFP_KERNEL,
+        )?;
+        let new_ptr = KBox::into_raw(new_entry);
+
+        // SAFETY: shard mutex guards hash/LRU list insertion and eviction of unreferenced entries.
+        unsafe {
+            bindings::granfs_mutex_lock(shard.lock.get());
+            let inner = &mut *shard.inner.get();
+            let race = MetaCacheShard::find_entry(inner, phys_block);
+            if !race.is_null() {
+                if (*race).node_type == NODE_TYPE_VERITY_HASH
+                    && (*race).level == merkle_level
+                    && (*race).verity_digest == *expected_hash
+                {
+                    (*race).refcount.fetch_add(1, Ordering::Acquire);
+                    MetaCacheShard::unlink_lru(inner, race);
+                    MetaCacheShard::link_head(inner, race);
+                    bindings::granfs_mutex_unlock(shard.lock.get());
+                    drop(KBox::from_raw(new_ptr));
+                    return Ok(MetaBlockGuard {
+                        entry: race,
+                        owned: None,
+                    });
+                }
+                if (*race).refcount.load(Ordering::Acquire) == 0 {
+                    MetaCacheShard::unlink_lru(inner, race);
+                    MetaCacheShard::unlink_hash(inner, race);
+                    drop(KBox::from_raw(race));
+                    shard.count.fetch_sub(1, Ordering::Relaxed);
+                    self.total_entries.fetch_sub(1, Ordering::Relaxed);
+                } else {
+                    bindings::granfs_mutex_unlock(shard.lock.get());
+                    let owned_box = KBox::from_raw(new_ptr);
+                    return Ok(MetaBlockGuard {
+                        entry: ptr::null(),
+                        owned: Some(KBox::into_inner(owned_box).data),
+                    });
+                }
+            }
+            let b = MetaCacheShard::bucket_idx(phys_block);
+            (*new_ptr).hash_next = inner.buckets[b];
+            inner.buckets[b] = new_ptr;
+            MetaCacheShard::link_head(inner, new_ptr);
+            let sc = shard.count.fetch_add(1, Ordering::Relaxed) + 1;
+            self.total_entries.fetch_add(1, Ordering::Relaxed);
+            if sc > self.max_per_shard {
+                let freed = shard.evict_tail_locked(sc - self.max_per_shard);
+                if freed > 0 {
+                    self.total_entries.fetch_sub(freed, Ordering::Relaxed);
+                }
+            }
+            bindings::granfs_mutex_unlock(shard.lock.get());
+        }
+
+        Ok(MetaBlockGuard {
+            entry: new_ptr,
+            owned: None,
+        })
     }
 }
 
