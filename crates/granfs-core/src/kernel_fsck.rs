@@ -66,6 +66,7 @@ pub(crate) struct KInode {
     pub(crate) xattrs: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) verity_root: Option<crate::verity::MetaVerityRootItem>,
     pub(crate) verity_extents: Vec<KExtent>,
+    pub(crate) hot_pack: Option<crate::btree_v3::MetaHotPackItem>,
 }
 
 impl KInode {
@@ -100,6 +101,7 @@ impl KInode {
             xattrs: Vec::new(),
             verity_root: None,
             verity_extents: Vec::new(),
+            hot_pack: None,
         }
     }
 
@@ -1264,6 +1266,7 @@ fn decode_kernel_inode(r: &mut BinReader<'_>, is_v2: bool) -> FsResult<KInode> {
         xattrs,
         verity_root: None,
         verity_extents: Vec::new(),
+        hot_pack: None,
     })
 }
 

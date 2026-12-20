@@ -25,7 +25,8 @@ pub const META_ITEM_XATTR_CHUNK: u8 = 8;
 pub const META_ITEM_ORPHAN: u8 = 9;
 pub const META_ITEM_VERITY_ROOT: u8 = 10;
 pub const META_ITEM_VERITY_EXTENT: u8 = 11;
-pub const META_ITEM_MAX_PER_INODE: u8 = META_ITEM_VERITY_EXTENT;
+pub const META_ITEM_HOT_PACK: u8 = 12;
+pub const META_ITEM_MAX_PER_INODE: u8 = META_ITEM_HOT_PACK;
 pub const ORPHAN_OBJ_ID: u64 = u64::MAX;
 
 // ---- AllocTree Item Types ----
@@ -41,6 +42,11 @@ pub const INODE_FLAG_INLINE: u8 = 1 << 0;
 pub const INODE_FLAG_HAS_XATTRS: u8 = 1 << 1;
 pub const INODE_FLAG_HAS_CRCS: u8 = 1 << 2;
 pub const INODE_FLAG_HAS_VERITY: u8 = 1 << 3;
+pub const INODE_FLAG_HAS_HOT_PACK: u8 = 1 << 4;
+
+pub const EXTENT_F_HOT_PACK: u8 = 1 << 0;
+pub const HOT_PACK_VERSION: u8 = 1;
+pub const MAX_HOT_PACK_BLOCKS: u32 = 4096;
 
 pub const SYMLINK_CHUNK_MAX: usize = 3584;
 pub const XATTR_CHUNK_MAX: usize = 3584;
@@ -169,6 +175,101 @@ impl MetaInodeItem {
             inline_flags,
             dir_next_seq,
             extent_count_hint,
+        })
+    }
+}
+
+/// 32-byte little-endian `META_ITEM_HOT_PACK` descriptor (`item_type = 12`, `item_key = 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetaHotPackItem {
+    pub version: u8,
+    pub flags: u8,
+    pub pad: u16,
+    pub pack_blocks: u32,
+    pub pack_id: u64,
+    pub pack_phys_start: u64,
+    pub reserved: u64,
+}
+
+impl MetaHotPackItem {
+    pub const ENCODED_LEN: usize = 32;
+
+    pub const fn new(pack_id: u64, pack_phys_start: u64, pack_blocks: u32) -> Self {
+        Self {
+            version: HOT_PACK_VERSION,
+            flags: EXTENT_F_HOT_PACK,
+            pad: 0,
+            pack_blocks,
+            pack_id,
+            pack_phys_start,
+            reserved: 0,
+        }
+    }
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0] = self.version;
+        out[1] = self.flags;
+        out[2..4].copy_from_slice(&self.pad.to_le_bytes());
+        out[4..8].copy_from_slice(&self.pack_blocks.to_le_bytes());
+        out[8..16].copy_from_slice(&self.pack_id.to_le_bytes());
+        out[16..24].copy_from_slice(&self.pack_phys_start.to_le_bytes());
+        out[24..32].copy_from_slice(&self.reserved.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8], data_start_block: u64, total_blocks: u64) -> FsResult<Self> {
+        if raw.len() != Self::ENCODED_LEN {
+            return Err(FsError::Corrupt(format!(
+                "invalid MetaHotPackItem length {} (expected 32)",
+                raw.len()
+            )));
+        }
+        let mut r = BinReader::new(raw);
+        let version = r.read_u8()?;
+        let flags = r.read_u8()?;
+        let pad = r.read_u16()?;
+        let pack_blocks = r.read_u32()?;
+        let pack_id = r.read_u64()?;
+        let pack_phys_start = r.read_u64()?;
+        let reserved = r.read_u64()?;
+        if version != HOT_PACK_VERSION {
+            return Err(FsError::Corrupt(format!(
+                "invalid hot-pack version {version}"
+            )));
+        }
+        if flags != EXTENT_F_HOT_PACK {
+            return Err(FsError::Corrupt(format!(
+                "invalid hot-pack flags {flags:#x}"
+            )));
+        }
+        if pad != 0 || reserved != 0 {
+            return Err(FsError::Corrupt("non-zero hot-pack reserved bytes".into()));
+        }
+        if pack_id == 0 {
+            return Err(FsError::Corrupt("zero hot-pack pack_id".into()));
+        }
+        if pack_blocks == 0 || pack_blocks > MAX_HOT_PACK_BLOCKS {
+            return Err(FsError::Corrupt(format!(
+                "invalid hot-pack pack_blocks {pack_blocks}"
+            )));
+        }
+        let end = pack_phys_start
+            .checked_add(pack_blocks as u64)
+            .ok_or_else(|| FsError::Corrupt("hot-pack physical range overflow".into()))?;
+        if pack_phys_start < data_start_block || end > total_blocks {
+            return Err(FsError::Corrupt(format!(
+                "hot-pack range [{pack_phys_start}..{end}) outside data bounds [{data_start_block}..{total_blocks})"
+            )));
+        }
+        Ok(Self {
+            version,
+            flags,
+            pad,
+            pack_blocks,
+            pack_id,
+            pack_phys_start,
+            reserved,
         })
     }
 }

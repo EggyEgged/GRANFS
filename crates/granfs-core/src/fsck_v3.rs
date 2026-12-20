@@ -3,15 +3,16 @@
 
 use crate::btree_v3::{
     ALLOC_ITEM_AG_DESC, ALLOC_ITEM_FREE_RUN, ALLOC_ITEM_SHARED_REF, AllocAgDescItem,
-    AllocSharedRefItem, BTreeKey, BTreeOp, INODE_FLAG_HAS_CRCS, INODE_FLAG_HAS_VERITY,
-    INODE_FLAG_HAS_XATTRS, INODE_FLAG_INLINE, META_ITEM_BLOCK_CRC, META_ITEM_DIR_HASH,
-    META_ITEM_DIR_INDEX, META_ITEM_EXTENT, META_ITEM_INLINE_DATA, META_ITEM_INODE,
-    META_ITEM_ORPHAN, META_ITEM_SYMLINK_CHUNK, META_ITEM_VERITY_EXTENT, META_ITEM_VERITY_ROOT,
-    META_ITEM_XATTR_CHUNK, MetaDirHashEntry, MetaDirIndexItem, MetaExtentItem, MetaInodeItem,
-    ORPHAN_OBJ_ID, SNAP_ITEM_DROP, SNAP_ITEM_LIVE, SYMLINK_CHUNK_MAX, SnapDropItem, SnapLiveItem,
-    XATTR_CHUNK_MAX, apply_sorted_ops_cow, bulk_load_nodes, collect_meta_forest_refs,
-    decode_block_crc_chunk, decode_dir_hash_bucket, encode_block_crc_chunk, encode_dir_hash_bucket,
-    fnv1a_64, read_all_items_checked,
+    AllocSharedRefItem, BTreeKey, BTreeOp, INODE_FLAG_HAS_CRCS, INODE_FLAG_HAS_HOT_PACK,
+    INODE_FLAG_HAS_VERITY, INODE_FLAG_HAS_XATTRS, INODE_FLAG_INLINE, META_ITEM_BLOCK_CRC,
+    META_ITEM_DIR_HASH, META_ITEM_DIR_INDEX, META_ITEM_EXTENT, META_ITEM_HOT_PACK,
+    META_ITEM_INLINE_DATA, META_ITEM_INODE, META_ITEM_ORPHAN, META_ITEM_SYMLINK_CHUNK,
+    META_ITEM_VERITY_EXTENT, META_ITEM_VERITY_ROOT, META_ITEM_XATTR_CHUNK, MetaDirHashEntry,
+    MetaDirIndexItem, MetaExtentItem, MetaHotPackItem, MetaInodeItem, ORPHAN_OBJ_ID,
+    SNAP_ITEM_DROP, SNAP_ITEM_LIVE, SYMLINK_CHUNK_MAX, SnapDropItem, SnapLiveItem, XATTR_CHUNK_MAX,
+    apply_sorted_ops_cow, bulk_load_nodes, collect_meta_forest_refs, decode_block_crc_chunk,
+    decode_dir_hash_bucket, encode_block_crc_chunk, encode_dir_hash_bucket, fnv1a_64,
+    read_all_items_checked,
 };
 use crate::error::{FsError, FsResult};
 use crate::format::{
@@ -137,6 +138,9 @@ pub(crate) fn encode_kinode_to_meta_items(
     if ki.verity_root.is_some() {
         inline_flags |= INODE_FLAG_HAS_VERITY;
     }
+    if ki.hot_pack.is_some() {
+        inline_flags |= INODE_FLAG_HAS_HOT_PACK;
+    }
 
     let is_dir = (ki.mode & libc::S_IFMT) == libc::S_IFDIR;
     let dir_next_seq = if is_dir { ki.entries.len() as u64 } else { 0 };
@@ -258,6 +262,13 @@ pub(crate) fn encode_kinode_to_meta_items(
                 .encode(),
             ));
         }
+    }
+
+    if let Some(hp) = ki.hot_pack {
+        out.push((
+            BTreeKey::new(ki.ino, META_ITEM_HOT_PACK, 0),
+            hp.encode().to_vec(),
+        ));
     }
 
     Ok(())
@@ -919,14 +930,18 @@ struct LoadedV3State {
     snap_nodes: BTreeMap<u64, u32>,
     has_snap_drops: bool,
     dir_hash_mismatch: bool,
+    tree_issues: Vec<String>,
 }
 
 fn decode_meta_tree_into_inodes(
     items: Vec<(BTreeKey, Vec<u8>)>,
+    data_start_block: u64,
+    total_blocks: u64,
     issues: &mut Vec<String>,
 ) -> FsResult<(BTreeMap<u64, KInode>, BTreeSet<u64>, bool)> {
     let mut inodes: BTreeMap<u64, KInode> = BTreeMap::new();
     let mut orphans: BTreeSet<u64> = BTreeSet::new();
+    let mut hot_pack_flagged: BTreeSet<u64> = BTreeSet::new();
     let mut dir_hash_seen: BTreeMap<u64, BTreeMap<Vec<u8>, (u64, u8)>> = BTreeMap::new();
     let mut dir_index_seen: BTreeMap<u64, BTreeMap<Vec<u8>, (u64, u8)>> = BTreeMap::new();
     #[allow(clippy::type_complexity)]
@@ -950,6 +965,9 @@ fn decode_meta_tree_into_inodes(
                 ki.mtime = item.mtime;
                 ki.ctime = item.ctime;
                 ki.is_inline = (item.inline_flags & INODE_FLAG_INLINE) != 0;
+                if (item.inline_flags & INODE_FLAG_HAS_HOT_PACK) != 0 {
+                    hot_pack_flagged.insert(ino);
+                }
                 inodes.insert(ino, ki);
             }
             META_ITEM_INLINE_DATA => {
@@ -1051,6 +1069,38 @@ fn decode_meta_tree_into_inodes(
                     issues.push(format!("orphan ITEM_VERITY_EXTENT for missing inode {ino}"));
                 }
             }
+            META_ITEM_HOT_PACK => {
+                if k.item_key != 0 {
+                    issues.push(format!(
+                        "inode {ino} ITEM_HOT_PACK has non-zero item_key {}",
+                        k.item_key
+                    ));
+                } else if let Some(ki) = inodes.get_mut(&ino) {
+                    if (ki.mode & libc::S_IFMT) != libc::S_IFREG || ki.is_inline {
+                        issues.push(format!(
+                            "inode {ino} has ITEM_HOT_PACK on non-regular or inline inode"
+                        ));
+                        ki.hot_pack = None;
+                    } else {
+                        match MetaHotPackItem::decode(&v, data_start_block, total_blocks) {
+                            Ok(hp) => {
+                                ki.hot_pack = Some(hp);
+                                if !hot_pack_flagged.contains(&ino) {
+                                    issues.push(format!(
+                                        "inode {ino} has ITEM_HOT_PACK without INODE_FLAG_HAS_HOT_PACK"
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                issues.push(format!("inode {ino} corrupt ITEM_HOT_PACK: {e}"));
+                                ki.hot_pack = None;
+                            }
+                        }
+                    }
+                } else {
+                    issues.push(format!("orphan ITEM_HOT_PACK for missing inode {ino}"));
+                }
+            }
             other => {
                 issues.push(format!("unknown MetaTree item_type {other} for ino {ino}"));
             }
@@ -1101,6 +1151,14 @@ fn decode_meta_tree_into_inodes(
         }
     }
 
+    for ino in hot_pack_flagged {
+        if inodes.get(&ino).and_then(|ki| ki.hot_pack).is_none() {
+            issues.push(format!(
+                "inode {ino} has INODE_FLAG_HAS_HOT_PACK set without valid ITEM_HOT_PACK"
+            ));
+        }
+    }
+
     Ok((inodes, orphans, dir_hash_mismatch))
 }
 
@@ -1127,11 +1185,15 @@ fn load_v3_trees_for_sb(
         ));
     }
 
-    let (inodes, orphans, dir_hash_mismatch) =
-        match decode_meta_tree_into_inodes(meta_items, &mut tree_issues) {
-            Ok(v) => v,
-            Err(e) => return Ok(Err(format!("MetaTree decode failed: {e}"))),
-        };
+    let (inodes, orphans, dir_hash_mismatch) = match decode_meta_tree_into_inodes(
+        meta_items,
+        sb.data_start_block,
+        sb.total_blocks,
+        &mut tree_issues,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(format!("MetaTree decode failed: {e}"))),
+    };
 
     let mut alloc_nodes = BTreeMap::new();
     let alloc_items = match read_all_items_checked(
@@ -1198,7 +1260,12 @@ fn load_v3_trees_for_sb(
                     }
                 };
                 let mut s_dummy_issues = Vec::new();
-                if let Err(e) = decode_meta_tree_into_inodes(s_items, &mut s_dummy_issues) {
+                if let Err(e) = decode_meta_tree_into_inodes(
+                    s_items,
+                    sb.data_start_block,
+                    sb.total_blocks,
+                    &mut s_dummy_issues,
+                ) {
                     return Ok(Err(format!("snapshot MetaTree decode failed: {e}")));
                 }
                 let sid = if k.obj_id != 0 { k.obj_id } else { k.item_key };
@@ -1225,8 +1292,6 @@ fn load_v3_trees_for_sb(
             return Ok(Err(format!("SnapTree block {blk} overlaps MetaTree")));
         }
     }
-    let _ = tree_issues;
-
     Ok(Ok(LoadedV3State {
         inodes,
         orphans,
@@ -1237,6 +1302,7 @@ fn load_v3_trees_for_sb(
         snap_nodes,
         has_snap_drops,
         dir_hash_mismatch,
+        tree_issues,
     }))
 }
 
@@ -1318,6 +1384,10 @@ pub fn fsck_v3_volume(
     }
     if loaded.dir_hash_mismatch {
         issues.push("directory DIR_HASH / DIR_INDEX mismatch".into());
+        needs_commit = true;
+    }
+    if !loaded.tree_issues.is_empty() {
+        issues.extend(loaded.tree_issues);
         needs_commit = true;
     }
     if !loaded.orphans.is_empty() {

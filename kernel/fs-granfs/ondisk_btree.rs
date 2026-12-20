@@ -37,7 +37,8 @@ pub const META_ITEM_XATTR_CHUNK: u8 = 8;
 pub const META_ITEM_ORPHAN: u8 = 9;
 pub const META_ITEM_VERITY_ROOT: u8 = 10;
 pub const META_ITEM_VERITY_EXTENT: u8 = 11;
-pub const META_ITEM_MAX_PER_INODE: u8 = META_ITEM_VERITY_EXTENT;
+pub const META_ITEM_HOT_PACK: u8 = 12;
+pub const META_ITEM_MAX_PER_INODE: u8 = META_ITEM_HOT_PACK;
 pub const ORPHAN_OBJ_ID: u64 = u64::MAX;
 
 // ---- AllocTree Item Types ----
@@ -53,6 +54,11 @@ pub const INODE_FLAG_INLINE: u8 = 1 << 0;
 pub const INODE_FLAG_HAS_XATTRS: u8 = 1 << 1;
 pub const INODE_FLAG_HAS_CRCS: u8 = 1 << 2;
 pub const INODE_FLAG_HAS_VERITY: u8 = 1 << 3;
+pub const INODE_FLAG_HAS_HOT_PACK: u8 = 1 << 4;
+
+pub const EXTENT_F_HOT_PACK: u8 = 1 << 0;
+pub const HOT_PACK_VERSION: u8 = 1;
+pub const MAX_HOT_PACK_BLOCKS: u32 = 4096;
 
 pub const SYMLINK_CHUNK_MAX: usize = 3584;
 pub const XATTR_CHUNK_MAX: usize = 3584;
@@ -172,6 +178,91 @@ impl MetaExtentItem {
             phys_block: r.read_u64()?,
             phys_blocks: r.read_u64()?,
             birth_gen: r.read_u64()?,
+        })
+    }
+}
+
+/// 32-byte little-endian `META_ITEM_HOT_PACK` descriptor (`item_type = 12`, `item_key = 0`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MetaHotPackItem {
+    pub version: u8,
+    pub flags: u8,
+    pub pad: u16,
+    pub pack_blocks: u32,
+    pub pack_id: u64,
+    pub pack_phys_start: u64,
+    pub reserved: u64,
+}
+
+impl MetaHotPackItem {
+    pub const ENCODED_LEN: usize = 32;
+
+    pub const fn new(pack_id: u64, pack_phys_start: u64, pack_blocks: u32) -> Self {
+        Self {
+            version: HOT_PACK_VERSION,
+            flags: EXTENT_F_HOT_PACK,
+            pad: 0,
+            pack_blocks,
+            pack_id,
+            pack_phys_start,
+            reserved: 0,
+        }
+    }
+
+    pub fn encode_fixed(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0] = self.version;
+        out[1] = self.flags;
+        out[2..4].copy_from_slice(&self.pad.to_le_bytes());
+        out[4..8].copy_from_slice(&self.pack_blocks.to_le_bytes());
+        out[8..16].copy_from_slice(&self.pack_id.to_le_bytes());
+        out[16..24].copy_from_slice(&self.pack_phys_start.to_le_bytes());
+        out[24..32].copy_from_slice(&self.reserved.to_le_bytes());
+        out
+    }
+
+    pub fn encode(&self) -> Result<KVec<u8>> {
+        let arr = self.encode_fixed();
+        clone_kvec(&arr)
+    }
+
+    pub fn decode(raw: &[u8], data_start_block: u64, total_blocks: u64) -> Result<Self> {
+        if raw.len() != Self::ENCODED_LEN {
+            return Err(EIO);
+        }
+        let mut r = BinReader::new(raw);
+        let version = r.read_u8()?;
+        let flags = r.read_u8()?;
+        let pad = r.read_u16()?;
+        let pack_blocks = r.read_u32()?;
+        let pack_id = r.read_u64()?;
+        let pack_phys_start = r.read_u64()?;
+        let reserved = r.read_u64()?;
+        if version != HOT_PACK_VERSION
+            || flags != EXTENT_F_HOT_PACK
+            || pad != 0
+            || reserved != 0
+            || pack_id == 0
+            || pack_blocks == 0
+            || pack_blocks > MAX_HOT_PACK_BLOCKS
+            || pack_phys_start < data_start_block
+        {
+            return Err(EIO);
+        }
+        let end = pack_phys_start
+            .checked_add(pack_blocks as u64)
+            .ok_or(EIO)?;
+        if end > total_blocks {
+            return Err(EIO);
+        }
+        Ok(Self {
+            version,
+            flags,
+            pad,
+            pack_blocks,
+            pack_id,
+            pack_phys_start,
+            reserved,
         })
     }
 }
@@ -880,6 +971,7 @@ fn build_leaf_node(
     })
 }
 
+#[inline(never)]
 pub fn write_nodes_plugged(
     bdev: *mut bindings::block_device,
     cache: &MetaCache,
@@ -1185,6 +1277,7 @@ pub fn reclaim_dropped_snapshot_tree(
 }
 
 /// Apply sorted/unsorted `CowOp`s onto a `GBT3` tree via CoW shadow-paging.
+#[inline(never)]
 pub fn apply_ops_cow<A>(
     cache: &MetaCache,
     bdev: *mut bindings::block_device,
@@ -1323,64 +1416,57 @@ where
         }
     };
 
-    if children.is_empty() {
-        let blk = match alloc_block() {
-            Ok(b) => b,
-            Err(e) => {
-                rollback_cow_alloc_log(allocator, alloc_log.as_slice());
-                return Err(e);
+    let finish_res: Result<(u64, u8)> = (|| {
+        if children.is_empty() {
+            let blk = alloc_block()?;
+            let empty_items: KVec<(BTreeKey, KVec<u8>)> = KVec::new();
+            nodes.push(
+                build_leaf_node(node_type, new_gen, blk, ctx.uuid, &empty_items)?,
+                GFP_KERNEL,
+            )?;
+            return Ok((blk, 1));
+        }
+
+        let mut cur_height = tree_height;
+        while children.len() > 1 {
+            if cur_height >= MAX_BTREE_HEIGHT {
+                return Err(ENOSPC);
             }
-        };
-        let empty_items: KVec<(BTreeKey, KVec<u8>)> = KVec::new();
-        nodes.push(build_leaf_node(node_type, new_gen, blk, ctx.uuid, &empty_items)?, GFP_KERNEL)?;
-        return Ok(CowMutateResult {
-            new_root_block: blk,
-            new_height: 1,
+            let mut next_children: KVVec<ChildPtr> = KVVec::new();
+            for chunk in children.as_slice().chunks(MAX_INTERNAL_CHILDREN) {
+                let blk = alloc_block()?;
+                nodes.push(
+                    build_internal_node(node_type, cur_height, new_gen, blk, ctx.uuid, chunk)?,
+                    GFP_KERNEL,
+                )?;
+                next_children.push(
+                    ChildPtr {
+                        min_key: chunk[0].min_key,
+                        child_block: blk,
+                        child_gen: new_gen,
+                    },
+                    GFP_KERNEL,
+                )?;
+            }
+            children = next_children;
+            cur_height += 1;
+        }
+
+        Ok((children[0].child_block, cur_height))
+    })();
+    match finish_res {
+        Ok((new_root_block, new_height)) => Ok(CowMutateResult {
+            new_root_block,
+            new_height,
             nodes,
             superseded_blocks,
             alloc_log,
-        });
-    }
-
-    let mut cur_height = tree_height;
-    while children.len() > 1 {
-        if cur_height >= MAX_BTREE_HEIGHT {
+        }),
+        Err(e) => {
             rollback_cow_alloc_log(allocator, alloc_log.as_slice());
-            return Err(ENOSPC);
+            Err(e)
         }
-        let mut next_children: KVVec<ChildPtr> = KVVec::new();
-        for chunk in children.as_slice().chunks(MAX_INTERNAL_CHILDREN) {
-            let blk = match alloc_block() {
-                Ok(b) => b,
-                Err(e) => {
-                    rollback_cow_alloc_log(allocator, alloc_log.as_slice());
-                    return Err(e);
-                }
-            };
-            nodes.push(
-                build_internal_node(node_type, cur_height, new_gen, blk, ctx.uuid, chunk)?,
-                GFP_KERNEL,
-            )?;
-            next_children.push(
-                ChildPtr {
-                    min_key: chunk[0].min_key,
-                    child_block: blk,
-                    child_gen: new_gen,
-                },
-                GFP_KERNEL,
-            )?;
-        }
-        children = next_children;
-        cur_height += 1;
     }
-
-    Ok(CowMutateResult {
-        new_root_block: children[0].child_block,
-        new_height: cur_height,
-        nodes,
-        superseded_blocks,
-        alloc_log,
-    })
 }
 
 fn emit_leaves<A>(
@@ -1791,6 +1877,7 @@ pub struct AllocCommitResult {
 /// Apply dirty AG snapshots + optional grow AG descriptors to `AllocTree` using a
 /// single tail-reserved pool (falling back to multi-chunk / isolated blocks under heavy
 /// fragmentation). Does not push `superseded_blocks` to deferred frees until caller commits SB.
+#[inline(never)]
 pub fn prepare_alloc_tree_commit(
     cache: &MetaCache,
     bdev: *mut bindings::block_device,
@@ -1836,6 +1923,8 @@ pub fn prepare_alloc_tree_commit(
             return Err(e);
         }
     };
+
+    coalesce_pool_chunks(&mut pool_chunks);
 
     // Refresh any AG touched between collect and tail_reserve_chunks.
     let extra_ags = allocator.collect_commit_ags(wal_seq)?;
@@ -1889,8 +1978,9 @@ pub fn prepare_alloc_tree_commit(
     let mut prev_old_alloc: KVVec<u64> = KVVec::new();
     let mut final_res: Option<CowMutateResult> = None;
     let mut final_cursors: KVec<u64> = KVec::new();
+    let mut fully_exact = false;
 
-    for _iter in 0..6 {
+    for _iter in 0..32 {
         let mut work_ags: KVec<crate::allocator::DirtyAgSnapshot> =
             KVec::with_capacity(dirty_ags.len(), GFP_KERNEL)?;
         for d in dirty_ags.iter() {
@@ -1913,6 +2003,8 @@ pub fn prepare_alloc_tree_commit(
             let ag_id = allocator.ag_index_of(old_blk) as u64;
             if !dirty_ags.iter().any(|d| d.ag_id == ag_id) {
                 let fresh = allocator.collect_commit_ag(ag_id as usize, wal_seq)?;
+                let fresh_start = fresh.start_block;
+                let fresh_total = fresh.total_blocks;
                 let mut fr2 = KVec::with_capacity(fresh.free_runs.len(), GFP_KERNEL)?;
                 fr2.extend_from_slice(fresh.free_runs.as_slice(), GFP_KERNEL)?;
                 let mut sr2 = KVec::with_capacity(fresh.shared_runs.len(), GFP_KERNEL)?;
@@ -1921,8 +2013,8 @@ pub fn prepare_alloc_tree_commit(
                 work_ags.push(
                     crate::allocator::DirtyAgSnapshot {
                         ag_id,
-                        start_block: dirty_ags.last().unwrap().start_block,
-                        total_blocks: dirty_ags.last().unwrap().total_blocks,
+                        start_block: fresh_start,
+                        total_blocks: fresh_total,
                         free_runs: fr2,
                         shared_runs: sr2,
                     },
@@ -2008,6 +2100,50 @@ pub fn prepare_alloc_tree_commit(
 
         let mut r = match res {
             Ok(r) => r,
+            Err(e) if e == ENOSPC => {
+                let more = match allocator.tail_reserve_chunks(8) {
+                    Ok(c) => c,
+                    Err(e2) => {
+                        release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                        return Err(e2);
+                    }
+                };
+                for mc in more.into_iter() {
+                    if let Err(pe) = pool_chunks.push(mc, GFP_KERNEL) {
+                        let _ = allocator.release_pool_tail(mc.0, mc.1, mc.2);
+                        release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                        return Err(pe.into());
+                    }
+                    let mag = mc.0;
+                    if !new_ags_info.iter().any(|&(nid, _, _)| nid == mag as u64) {
+                        let mut fresh = match allocator.collect_commit_ag(mag, wal_seq) {
+                            Ok(f) => f,
+                            Err(ce) => {
+                                release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                                return Err(ce);
+                            }
+                        };
+                        if let Some((last_ag_id, ext_s, ext_l)) = extend_last_ag {
+                            if mag as u64 == last_ag_id {
+                                fresh.total_blocks += ext_l;
+                                if let Err(pe) = fresh.free_runs.push((ext_s, ext_l), GFP_KERNEL) {
+                                    release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                                    return Err(pe.into());
+                                }
+                                ExtentAllocator::coalesce_runs(&mut fresh.free_runs);
+                            }
+                        }
+                        if let Some(pos) = dirty_ags.iter().position(|d| d.ag_id == mag as u64) {
+                            dirty_ags[pos] = fresh;
+                        } else if let Err(pe) = dirty_ags.push(fresh, GFP_KERNEL) {
+                            release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                            return Err(pe.into());
+                        }
+                    }
+                }
+                coalesce_pool_chunks(&mut pool_chunks);
+                continue;
+            }
             Err(e) => {
                 release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
                 return Err(e);
@@ -2018,55 +2154,93 @@ pub fn prepare_alloc_tree_commit(
         let converged = r.superseded_blocks.as_slice() == prev_old_alloc.as_slice();
         prev_old_alloc = r.superseded_blocks;
         r.superseded_blocks = KVVec::new();
-        final_cursors = cursors;
-        final_res = Some(r);
         if converged {
-            // If any completely-unused tail chunk borders a coalesced ephemeral/free run at
-            // `c_start + c_len`, return it to `dirty_ags` and re-run once so `AllocTree`
-            // stays maximally coalesced (`fsck_v3` invariant).
-            let mut dropped_any = false;
-            if let Some(ref res_ref) = final_res {
-                let mut j = pool_chunks.len();
-                while j > 0 {
-                    j -= 1;
-                    let (ag, c_start, c_len, is_tail) = pool_chunks[j];
-                    if final_cursors[j] == c_len
-                        && (!is_tail || nodes_have_free_run_at(&res_ref.nodes, ag as u64, c_start + c_len))
-                    {
-                        let _ = allocator.release_pool_tail(ag, c_start, c_len);
-                        if let Some(pos) = dirty_ags.iter().position(|d| d.ag_id == ag as u64) {
-                            dirty_ags[pos].free_runs.push((c_start, c_len), GFP_KERNEL)?;
-                            ExtentAllocator::coalesce_runs(&mut dirty_ags[pos].free_runs);
-                        } else {
-                            let mut fresh = allocator.collect_commit_ag(ag, wal_seq)?;
-                            fresh.free_runs.push((c_start, c_len), GFP_KERNEL)?;
-                            ExtentAllocator::coalesce_runs(&mut fresh.free_runs);
-                            dirty_ags.push(fresh, GFP_KERNEL)?;
-                        }
-                        let _ = pool_chunks.remove(j);
-                        dropped_any = true;
+            // Return any unused pool slice that cannot be cleanly patched into the written
+            // `AllocTree` leaves (missing predecessor anchor or adjacent free/ephemeral run).
+            let mut returned_any = false;
+            let mut j = pool_chunks.len();
+            while j > 0 {
+                j -= 1;
+                let (ag, c_start, c_len, _is_tail) = pool_chunks[j];
+                let unused = cursors[j];
+                if unused == 0 {
+                    continue;
+                }
+                let can_patch = nodes_have_pred_free_run(&r.nodes, ag as u64, c_start)
+                    && !nodes_have_free_run_at(&r.nodes, ag as u64, c_start.saturating_add(unused));
+                if !can_patch {
+                    if let Err(re) = allocator.release_pool_tail(ag, c_start, unused) {
+                        release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                        return Err(re);
                     }
+                    if let Some(pos) = dirty_ags.iter().position(|d| d.ag_id == ag as u64) {
+                        if let Err(pe) = dirty_ags[pos].free_runs.push((c_start, unused), GFP_KERNEL)
+                        {
+                            release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                            return Err(pe.into());
+                        }
+                        ExtentAllocator::coalesce_runs(&mut dirty_ags[pos].free_runs);
+                    } else {
+                        let mut fresh = match allocator.collect_commit_ag(ag, wal_seq) {
+                            Ok(f) => f,
+                            Err(ce) => {
+                                release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                                return Err(ce);
+                            }
+                        };
+                        if let Err(pe) = fresh.free_runs.push((c_start, unused), GFP_KERNEL) {
+                            release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                            return Err(pe.into());
+                        }
+                        ExtentAllocator::coalesce_runs(&mut fresh.free_runs);
+                        if let Err(pe) = dirty_ags.push(fresh, GFP_KERNEL) {
+                            release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                            return Err(pe.into());
+                        }
+                    }
+                    if unused == c_len {
+                        let _ = pool_chunks.remove(j);
+                    } else {
+                        pool_chunks[j] = (ag, c_start.saturating_add(unused), c_len - unused, false);
+                    }
+                    returned_any = true;
                 }
             }
-            if !dropped_any {
+            if !returned_any {
+                final_cursors = cursors;
+                final_res = Some(r);
+                fully_exact = true;
                 break;
             }
         }
+        final_cursors = cursors;
+        final_res = Some(r);
     }
 
-    let mut res = final_res.ok_or(EIO)?;
+    if !fully_exact {
+        release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+        return Err(ENOSPC);
+    }
+
+    let mut res = match final_res {
+        Some(r) => r,
+        None => {
+            release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+            return Err(EIO);
+        }
+    };
     let mut unused_chunks: KVec<(usize, u64, u64, bool)> = KVec::new();
-    for (j, &(ag, c_start, _, is_tail)) in pool_chunks.iter().enumerate() {
+    for (j, &(ag, c_start, _, _is_tail)) in pool_chunks.iter().enumerate() {
         let unused = final_cursors[j];
         if unused > 0 {
-            let patched = if is_tail
-                && !nodes_have_free_run_at(&res.nodes, ag as u64, c_start + unused)
-            {
-                patch_pool_free_run_in_nodes(&mut res.nodes, ag as u64, c_start, unused)
-            } else {
-                false
-            };
-            unused_chunks.push((ag, c_start, unused, patched), GFP_KERNEL)?;
+            if !patch_pool_free_run_in_nodes(&mut res.nodes, ag as u64, c_start, unused) {
+                release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                return Err(EIO);
+            }
+            if let Err(pe) = unused_chunks.push((ag, c_start, unused, true), GFP_KERNEL) {
+                release_all_pool(pool_chunks.as_slice(), dirty_ags.as_slice());
+                return Err(pe.into());
+            }
         }
     }
 
@@ -2078,6 +2252,68 @@ pub fn prepare_alloc_tree_commit(
         unused_chunks,
         superseded_blocks: prev_old_alloc,
     })
+}
+
+fn coalesce_pool_chunks(chunks: &mut KVec<(usize, u64, u64, bool)>) {
+    if chunks.len() <= 1 {
+        return;
+    }
+    crate::format::heap_sort_by(chunks.as_mut_slice(), |a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut w = 0usize;
+    for i in 0..chunks.len() {
+        let (ag, s, l, t) = chunks[i];
+        if l == 0 {
+            continue;
+        }
+        if w > 0 && chunks[w - 1].0 == ag {
+            let prev_end = chunks[w - 1].1.saturating_add(chunks[w - 1].2);
+            if prev_end >= s {
+                let new_end = prev_end.max(s.saturating_add(l));
+                chunks[w - 1].2 = new_end.saturating_sub(chunks[w - 1].1);
+                continue;
+            }
+        }
+        chunks[w] = (ag, s, l, t);
+        w += 1;
+    }
+    chunks.truncate(w);
+}
+
+fn nodes_have_pred_free_run(nodes: &[WrittenNode], ag_id: u64, pool_start: u64) -> bool {
+    let target = BTreeKey::new(ag_id, ALLOC_ITEM_FREE_RUN, pool_start);
+    for node in nodes.iter() {
+        if node.level != 0 || node.node_type != NODE_TYPE_ALLOC {
+            continue;
+        }
+        let cnt = node_item_count(&node.buf);
+        let pos = match leaf_binary_search(&node.buf, cnt, target) {
+            Ok(i) | Err(i) => i,
+        };
+        if pos > 0 {
+            let off = BTREE_NODE_HEADER_LEN + (pos - 1) * BTREE_LEAF_SLOT_LEN;
+            let k = BTreeKey::decode(&node.buf[off..off + 17]);
+            if k.obj_id == ag_id && k.item_type == ALLOC_ITEM_FREE_RUN {
+                let val_off = u16::from_le_bytes([node.buf[off + 17], node.buf[off + 18]]) as usize;
+                let val_len = u16::from_le_bytes([node.buf[off + 19], node.buf[off + 20]]) as usize;
+                if val_len == 8 && val_off.saturating_add(8) <= BLOCK_SIZE_USIZE {
+                    let cur_len = u64::from_le_bytes([
+                        node.buf[val_off],
+                        node.buf[val_off + 1],
+                        node.buf[val_off + 2],
+                        node.buf[val_off + 3],
+                        node.buf[val_off + 4],
+                        node.buf[val_off + 5],
+                        node.buf[val_off + 6],
+                        node.buf[val_off + 7],
+                    ]);
+                    if k.item_key.checked_add(cur_len) == Some(pool_start) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn nodes_have_free_run_at(nodes: &[WrittenNode], ag_id: u64, start_blk: u64) -> bool {
@@ -2100,18 +2336,22 @@ fn patch_pool_free_run_in_nodes(
     pool_start: u64,
     unused: u64,
 ) -> bool {
+    let target = BTreeKey::new(pool_ag, ALLOC_ITEM_FREE_RUN, pool_start);
     for node in nodes.iter_mut() {
         if node.level != 0 || node.node_type != NODE_TYPE_ALLOC {
             continue;
         }
         let cnt = node_item_count(&node.buf);
-        for i in 0..cnt {
-            let off = BTREE_NODE_HEADER_LEN + i * BTREE_LEAF_SLOT_LEN;
+        let pos = match leaf_binary_search(&node.buf, cnt, target) {
+            Ok(i) | Err(i) => i,
+        };
+        if pos > 0 {
+            let off = BTREE_NODE_HEADER_LEN + (pos - 1) * BTREE_LEAF_SLOT_LEN;
             let k = BTreeKey::decode(&node.buf[off..off + 17]);
             if k.obj_id == pool_ag && k.item_type == ALLOC_ITEM_FREE_RUN {
                 let val_off = u16::from_le_bytes([node.buf[off + 17], node.buf[off + 18]]) as usize;
                 let val_len = u16::from_le_bytes([node.buf[off + 19], node.buf[off + 20]]) as usize;
-                if val_len == 8 {
+                if val_len == 8 && val_off.saturating_add(8) <= BLOCK_SIZE_USIZE {
                     let cur_len = u64::from_le_bytes([
                         node.buf[val_off],
                         node.buf[val_off + 1],
@@ -2122,8 +2362,10 @@ fn patch_pool_free_run_in_nodes(
                         node.buf[val_off + 6],
                         node.buf[val_off + 7],
                     ]);
-                    if k.item_key + cur_len == pool_start {
-                        let new_len = cur_len + unused;
+                    if k.item_key.checked_add(cur_len) == Some(pool_start) {
+                        let Some(new_len) = cur_len.checked_add(unused) else {
+                            return false;
+                        };
                         node.buf[val_off..val_off + 8].copy_from_slice(&new_len.to_le_bytes());
                         let crc = hw_crc32c_node(&node.buf);
                         node.buf[12..16].copy_from_slice(&crc.to_le_bytes());

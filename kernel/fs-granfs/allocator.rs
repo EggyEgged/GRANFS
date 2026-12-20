@@ -8,7 +8,7 @@ use crate::format::{NofsGuard, BLOCK_SIZE_U64};
 use crate::wal::KernelWal;
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use kernel::alloc::KVec;
 use kernel::bindings;
 use kernel::prelude::*;
@@ -456,7 +456,7 @@ impl AllocGroupInner {
             let span = ov_e - ov_s;
             if let Some((off_res, len_res)) = free_pair {
                 let was_dirty = self.dirty;
-                self.free_range_raw_with_res(ov_s, span, off_res, len_res);
+                let _ = self.free_range_raw_with_res(ov_s, span, off_res, len_res);
                 self.dirty = was_dirty;
             } else {
                 self.dirty = true;
@@ -529,7 +529,7 @@ impl AllocGroupInner {
 
             let freed = ov_e - ov_s;
             let was_dirty = self.dirty;
-            self.free_range_raw_with_res(ov_s, freed, off_res, len_res);
+            let _ = self.free_range_raw_with_res(ov_s, freed, off_res, len_res);
             self.dirty = was_dirty;
             self.ephemeral_blocks = self.ephemeral_blocks.saturating_sub(freed);
             total_freed += freed;
@@ -662,56 +662,143 @@ impl AllocGroupInner {
         Ok(removed_deferred)
     }
 
+    fn alloc_one_excluding(&mut self, skip_blks: &[u64]) -> Result<Option<u64>> {
+        if self.free_blocks == 0 {
+            return Ok(None);
+        }
+        let mut cur_opt = self.free_by_len.cursor_lower_bound(&(1, 0));
+        let mut picked: Option<(u64, u64)> = None;
+        while let Some(cur) = cur_opt {
+            let &(ext_len, ext_start) = cur.current().0;
+            if ext_len == 1 && skip_blks.iter().any(|&s| s == ext_start) {
+                cur_opt = cur.move_next();
+                continue;
+            }
+            picked = Some((ext_len, ext_start));
+            break;
+        }
+        let Some((ext_len, ext_start)) = picked else {
+            return Ok(None);
+        };
+
+        let len_node = self.free_by_len.remove_node(&(ext_len, ext_start));
+        let off_node = self.free_by_offset.remove_node(&ext_start);
+        if ext_len > 1 {
+            let rem_start = ext_start + 1;
+            let rem_len = ext_len - 1;
+            if let Some(n) = off_node {
+                let _ = self
+                    .free_by_offset
+                    .insert(n.into_reservation().into_node(rem_start, rem_len));
+            } else {
+                let _nofs = NofsGuard::new();
+                self.free_by_offset
+                    .try_create_and_insert(rem_start, rem_len, GFP_KERNEL)?;
+            }
+            if let Some(n) = len_node {
+                let _ = self
+                    .free_by_len
+                    .insert(n.into_reservation().into_node((rem_len, rem_start), ()));
+            } else {
+                let _nofs = NofsGuard::new();
+                self.free_by_len
+                    .try_create_and_insert((rem_len, rem_start), (), GFP_KERNEL)?;
+            }
+        }
+
+        self.free_blocks = self.free_blocks.saturating_sub(1);
+        self.dirty = true;
+        Ok(Some(ext_start))
+    }
+
     fn free_range_raw_with_res(
         &mut self,
         mut start: u64,
-        mut len: u64,
+        len: u64,
         mut off_res: RBTreeNodeReservation<u64, u64>,
         mut len_res: RBTreeNodeReservation<(u64, u64), ()>,
-    ) {
+    ) -> u64 {
         if len == 0 {
-            return;
+            return 0;
         }
-        self.free_blocks += len;
-        self.dirty = true;
+        static OVERLAP_WARNED: AtomicBool = AtomicBool::new(false);
+        let mut end = start.saturating_add(len);
+        let mut existing_covered = 0u64;
 
         if let Some((prev_start, prev_len)) = rb_find_lt(&mut self.free_by_offset, start) {
-            if prev_start + prev_len == start {
+            let prev_end = prev_start.saturating_add(prev_len);
+            if prev_end >= start {
+                if prev_end > start && !OVERLAP_WARNED.swap(true, Ordering::Relaxed) {
+                    pr_warn!(
+                        "granfs: free_range_raw_with_res overlap with prev [{}, {}) vs [{}, {})\n",
+                        prev_start,
+                        prev_end,
+                        start,
+                        end
+                    );
+                }
                 if let Some(n) = self.free_by_offset.remove_node(&prev_start) {
                     off_res = n.into_reservation();
                 }
                 if let Some(n) = self.free_by_len.remove_node(&(prev_len, prev_start)) {
                     len_res = n.into_reservation();
                 }
+                existing_covered = existing_covered.saturating_add(prev_len);
                 start = prev_start;
-                len += prev_len;
+                end = end.max(prev_end);
             }
         }
 
-        let end = start + len;
-        if let Some(&next_len) = self.free_by_offset.get(&end) {
-            if let Some(n) = self.free_by_offset.remove_node(&end) {
+        while let Some((next_start, next_len)) = self
+            .free_by_offset
+            .cursor_lower_bound(&start)
+            .map(|c| (*c.current().0, *c.current().1))
+        {
+            if next_start > end {
+                break;
+            }
+            let next_end = next_start.saturating_add(next_len);
+            if next_start < end && !OVERLAP_WARNED.swap(true, Ordering::Relaxed) {
+                pr_warn!(
+                    "granfs: free_range_raw_with_res overlap with next [{}, {}) vs [{}, {})\n",
+                    next_start,
+                    next_end,
+                    start,
+                    end
+                );
+            }
+            if let Some(n) = self.free_by_offset.remove_node(&next_start) {
                 off_res = n.into_reservation();
             }
-            if let Some(n) = self.free_by_len.remove_node(&(next_len, end)) {
+            if let Some(n) = self.free_by_len.remove_node(&(next_len, next_start)) {
                 len_res = n.into_reservation();
             }
-            len += next_len;
+            existing_covered = existing_covered.saturating_add(next_len);
+            end = end.max(next_end);
         }
 
-        let _ = self.free_by_offset.insert(off_res.into_node(start, len));
-        let _ = self.free_by_len.insert(len_res.into_node((len, start), ()));
+        let merged_len = end.saturating_sub(start);
+        let net_added = merged_len.saturating_sub(existing_covered);
+        self.free_blocks = self.free_blocks.saturating_add(net_added);
+        self.dirty = true;
+
+        let _ = self
+            .free_by_offset
+            .insert(off_res.into_node(start, merged_len));
+        let _ = self
+            .free_by_len
+            .insert(len_res.into_node((merged_len, start), ()));
+        net_added
     }
 
-    fn insert_free_run_direct(&mut self, start: u64, len: u64) -> Result {
+    fn insert_free_run_direct(&mut self, start: u64, len: u64) -> Result<u64> {
         if len == 0 {
-            return Ok(());
+            return Ok(0);
         }
         let _nofs = NofsGuard::new();
         let off_res = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?;
         let len_res = RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL)?;
-        self.free_range_raw_with_res(start, len, off_res, len_res);
-        Ok(())
+        Ok(self.free_range_raw_with_res(start, len, off_res, len_res))
     }
 
     /// Remove any overlap of `[start .. start + count)` from `free_by_offset` and return the
@@ -964,8 +1051,7 @@ impl AllocGroupInner {
                 let fl = ps - cursor;
                 let off_r = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?;
                 let len_r = RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL)?;
-                self.free_range_raw_with_res(cursor, fl, off_r, len_r);
-                freed += fl;
+                freed = freed.saturating_add(self.free_range_raw_with_res(cursor, fl, off_r, len_r));
             }
             self.insert_tx_run_coalesced(ps, plen)?;
             moved += plen;
@@ -975,8 +1061,7 @@ impl AllocGroupInner {
             let fl = end - cursor;
             let off_r = RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL)?;
             let len_r = RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL)?;
-            self.free_range_raw_with_res(cursor, fl, off_r, len_r);
-            freed += fl;
+            freed = freed.saturating_add(self.free_range_raw_with_res(cursor, fl, off_r, len_r));
         }
         Ok((freed, moved))
     }
@@ -1188,6 +1273,73 @@ impl AllocGroupInner {
         }
     }
 
+    fn overlaps_free_or_volatile_or_deferred(&mut self, start: u64, end: u64) -> bool {
+        if let Some((rs, rlen)) = rb_find_lt(&mut self.free_by_offset, start) {
+            if rs.saturating_add(rlen) > start {
+                return true;
+            }
+        }
+        if let Some(cur) = self.free_by_offset.cursor_lower_bound(&start) {
+            if *cur.current().0 < end {
+                return true;
+            }
+        }
+        if let Some((rs, rlen)) = rb_find_lt(&mut self.ephemeral_runs, start) {
+            if rs.saturating_add(rlen) > start {
+                return true;
+            }
+        }
+        if let Some(cur) = self.ephemeral_runs.cursor_lower_bound(&start) {
+            if *cur.current().0 < end {
+                return true;
+            }
+        }
+        if let Some((rs, rlen)) = rb_find_lt(&mut self.tx_runs, start) {
+            if rs.saturating_add(rlen) > start {
+                return true;
+            }
+        }
+        if let Some(cur) = self.tx_runs.cursor_lower_bound(&start) {
+            if *cur.current().0 < end {
+                return true;
+            }
+        }
+        for &(_seq, ds, dl) in self.deferred.iter() {
+            if dl > 0 && ds < end && ds.saturating_add(dl) > start {
+                return true;
+            }
+        }
+        if let Some((rs, rr)) = rb_find_lt(&mut self.ref_runs, start) {
+            if rs.saturating_add(rr.len) > start && rr.refcount >= u32::MAX - 1 {
+                return true;
+            }
+        }
+        let mut cur_opt = self.ref_runs.cursor_lower_bound(&start);
+        while let Some(cur) = cur_opt {
+            let (&rs, &rr) = cur.current();
+            if rs >= end {
+                break;
+            }
+            if rr.refcount >= u32::MAX - 1 {
+                return true;
+            }
+            cur_opt = cur.move_next();
+        }
+        false
+    }
+
+    fn try_inc_ref_live_durable_range(&mut self, start: u64, count: u64) -> Result<bool> {
+        if count == 0 {
+            return Ok(true);
+        }
+        let end = start.checked_add(count).ok_or(EINVAL)?;
+        if self.overlaps_free_or_volatile_or_deferred(start, end) {
+            return Ok(false);
+        }
+        self.inc_ref_allocated_range(start, count)?;
+        Ok(true)
+    }
+
     /// Increment refcount of already-allocated `[start .. start + count)`:
     /// implicit `1 -> 2` (inserts into `ref_runs`) or `k -> k + 1`!
     fn inc_ref_allocated_range(&mut self, start: u64, count: u64) -> Result {
@@ -1356,7 +1508,7 @@ impl AllocGroupInner {
                     *moved_to_tx += mv;
                 }
             } else if let Some((off_r, len_r)) = free_res_pairs.pop() {
-                self.free_range_raw_with_res(seg_s, seg_len, off_r, len_r);
+                let _ = self.free_range_raw_with_res(seg_s, seg_len, off_r, len_r);
             }
         }
         self.coalesce_ref_around(start, end);
@@ -1550,15 +1702,15 @@ impl ExtentAllocator {
                 return Err(EINVAL);
             }
             alloc.check_range(f_start, f_len)?;
-            alloc.group(idx).with_lock(|g| -> Result {
+            let added = alloc.group(idx).with_lock(|g| -> Result<u64> {
                 if f_start < g.start_block || f_start + f_len > g.start_block + g.total_blocks {
                     return Err(EINVAL);
                 }
-                g.insert_free_run_direct(f_start, f_len)?;
+                let net = g.insert_free_run_direct(f_start, f_len)?;
                 g.dirty = false;
-                Ok(())
+                Ok(net)
             })?;
-            total_free = total_free.saturating_add(f_len);
+            total_free = total_free.saturating_add(added);
         }
         alloc.free_blocks_total.store(total_free, Ordering::Release);
 
@@ -1732,18 +1884,23 @@ impl ExtentAllocator {
         let end = phys_block + count;
         while cur < end {
             let idx = self.ag_index(cur);
-            let (freed, next_cur) = self.group(idx).with_lock(|g| -> Result<(u64, u64)> {
-                let ag_end = g.start_block + g.total_blocks;
-                let seg_end = end.min(ag_end);
-                if seg_end <= cur {
-                    return Err(EINVAL);
-                }
-                let f = g.free_ephemeral_range(cur, seg_end - cur)?;
-                Ok((f, seg_end))
-            })?;
+            let (freed, removed, next_cur) =
+                self.group(idx).with_lock(|g| -> Result<(u64, u64, u64)> {
+                    let ag_end = g.start_block + g.total_blocks;
+                    let seg_end = end.min(ag_end);
+                    if seg_end <= cur {
+                        return Err(EINVAL);
+                    }
+                    let before = g.free_blocks;
+                    let r = g.free_ephemeral_range(cur, seg_end - cur)?;
+                    Ok((g.free_blocks.saturating_sub(before), r, seg_end))
+                })?;
             if freed > 0 {
                 self.free_blocks_total.fetch_add(freed, Ordering::Relaxed);
-                self.ephemeral_blocks_total.fetch_sub(freed, Ordering::Relaxed);
+            }
+            if removed > 0 {
+                self.ephemeral_blocks_total
+                    .fetch_sub(removed, Ordering::Relaxed);
             }
             cur = next_cur;
         }
@@ -1803,18 +1960,22 @@ impl ExtentAllocator {
         let end = phys_block + count;
         while cur < end {
             let idx = self.ag_index(cur);
-            let (freed, next_cur) = self.group(idx).with_lock(|g| -> Result<(u64, u64)> {
-                let ag_end = g.start_block + g.total_blocks;
-                let seg_end = end.min(ag_end);
-                if seg_end <= cur {
-                    return Err(EINVAL);
-                }
-                let f = g.remove_tx_range(cur, seg_end - cur, true)?;
-                Ok((f, seg_end))
-            })?;
+            let (freed, removed, next_cur) =
+                self.group(idx).with_lock(|g| -> Result<(u64, u64, u64)> {
+                    let ag_end = g.start_block + g.total_blocks;
+                    let seg_end = end.min(ag_end);
+                    if seg_end <= cur {
+                        return Err(EINVAL);
+                    }
+                    let before = g.free_blocks;
+                    let r = g.remove_tx_range(cur, seg_end - cur, true)?;
+                    Ok((g.free_blocks.saturating_sub(before), r, seg_end))
+                })?;
             if freed > 0 {
                 self.free_blocks_total.fetch_add(freed, Ordering::Relaxed);
-                self.tx_blocks_total.fetch_sub(freed, Ordering::Relaxed);
+            }
+            if removed > 0 {
+                self.tx_blocks_total.fetch_sub(removed, Ordering::Relaxed);
             }
             cur = next_cur;
         }
@@ -2078,6 +2239,48 @@ impl ExtentAllocator {
                 break;
             }
         }
+        // Pass 2a: allocate isolated 1-block chunks skipping Pass 1 tail-run anchors.
+        let mut anchors: KVec<(usize, u64)> = KVec::new();
+        for &(cag, cstart, _, is_tail) in chunks.iter() {
+            if is_tail && cstart > 0 {
+                let _ = anchors.push((cag, cstart - 1), GFP_KERNEL);
+            }
+        }
+        let mut skip_buf: KVec<u64> = KVec::new();
+        while rem > 0 {
+            let mut allocated_one = false;
+            for idx in 0..n {
+                if rem == 0 {
+                    break;
+                }
+                skip_buf.clear();
+                for &(a_ag, a_blk) in anchors.iter() {
+                    if a_ag == idx {
+                        let _ = skip_buf.push(a_blk, GFP_KERNEL);
+                    }
+                }
+                if let Some(blk) = self
+                    .group(idx)
+                    .with_lock(|g| g.alloc_one_excluding(skip_buf.as_slice()))?
+                {
+                    self.free_blocks_total.fetch_sub(1, Ordering::Relaxed);
+                    if let Err(e) = chunks.push((idx, blk, 1, false), GFP_KERNEL) {
+                        let _ = self.release_pool_tail(idx, blk, 1);
+                        for &(cag, cstart, clen, _) in chunks.iter() {
+                            let _ = self.release_pool_tail(cag, cstart, clen);
+                        }
+                        return Err(e.into());
+                    }
+                    rem -= 1;
+                    allocated_one = true;
+                }
+            }
+            if !allocated_one {
+                break;
+            }
+        }
+        // Pass 2b: last-resort fallback allowing anchor consumption; merge into existing chunk
+        // with `is_tail = false` so no chunk falsely claims an intact anchor ahead of it.
         while rem > 0 {
             let mut allocated_one = false;
             for idx in 0..n {
@@ -2086,7 +2289,14 @@ impl ExtentAllocator {
                 }
                 if let Some(blk) = self.group(idx).with_lock(|g| g.alloc_contiguous(1))? {
                     self.free_blocks_total.fetch_sub(1, Ordering::Relaxed);
-                    if let Err(e) = chunks.push((idx, blk, 1, false), GFP_KERNEL) {
+                    if let Some(pos) = chunks
+                        .iter()
+                        .position(|&(cag, cstart, _, _)| cag == idx && cstart == blk.saturating_add(1))
+                    {
+                        chunks[pos].1 = blk;
+                        chunks[pos].2 = chunks[pos].2.saturating_add(1);
+                        chunks[pos].3 = false;
+                    } else if let Err(e) = chunks.push((idx, blk, 1, false), GFP_KERNEL) {
                         let _ = self.release_pool_tail(idx, blk, 1);
                         for &(cag, cstart, clen, _) in chunks.iter() {
                             let _ = self.release_pool_tail(cag, cstart, clen);
@@ -2112,13 +2322,15 @@ impl ExtentAllocator {
         if len == 0 {
             return Ok(());
         }
-        self.group(ag_idx).with_lock(|g| -> Result {
+        let added = self.group(ag_idx).with_lock(|g| -> Result<u64> {
             let was_dirty = g.dirty;
-            g.insert_free_run_direct(start, len)?;
+            let net = g.insert_free_run_direct(start, len)?;
             g.dirty = was_dirty;
-            Ok(())
+            Ok(net)
         })?;
-        self.free_blocks_total.fetch_add(len, Ordering::Relaxed);
+        if added > 0 {
+            self.free_blocks_total.fetch_add(added, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -2133,12 +2345,16 @@ impl ExtentAllocator {
             if l == 0 {
                 continue;
             }
-            if w > 0 && runs[w - 1].0 + runs[w - 1].1 == s {
-                runs[w - 1].1 += l;
-            } else {
-                runs[w] = (s, l);
-                w += 1;
+            if w > 0 {
+                let prev_end = runs[w - 1].0.saturating_add(runs[w - 1].1);
+                if prev_end >= s {
+                    let new_end = prev_end.max(s.saturating_add(l));
+                    runs[w - 1].1 = new_end.saturating_sub(runs[w - 1].0);
+                    continue;
+                }
             }
+            runs[w] = (s, l);
+            w += 1;
         }
         runs.truncate(w);
     }
@@ -2256,6 +2472,13 @@ impl ExtentAllocator {
         }
     }
 
+    pub fn mark_all_ags_dirty(&self) {
+        let n = self.active_groups.load(Ordering::Acquire);
+        for idx in 0..n {
+            self.group(idx).with_lock(|g| g.dirty = true);
+        }
+    }
+
     pub fn refcount_of(&self, phys_block: u64) -> u32 {
         if self.check_range(phys_block, 1).is_err() {
             return 0;
@@ -2361,6 +2584,76 @@ impl ExtentAllocator {
         Ok(())
     }
 
+    /// Atomically pin `[phys_block .. phys_block + count)` ONLY if every block in the span is
+    /// live and durable (not free, ephemeral, tx-staged, H1-deferred, or near refcount overflow).
+    pub fn try_inc_ref_live_durable(&self, phys_block: u64, count: u64) -> Result<bool> {
+        if count == 0 {
+            return Ok(true);
+        }
+        self.check_range(phys_block, count)?;
+        let mut cur = phys_block;
+        let end = phys_block.checked_add(count).ok_or(EINVAL)?;
+        let mut pinned_len = 0u64;
+        while cur < end {
+            let idx = self.ag_index(cur);
+            let res = self.group(idx).with_lock(|g| -> Result<(bool, u64)> {
+                let ag_end = g.start_block.saturating_add(g.total_blocks);
+                let seg_end = end.min(ag_end);
+                if seg_end <= cur {
+                    return Err(EINVAL);
+                }
+                let ok = g.try_inc_ref_live_durable_range(cur, seg_end - cur)?;
+                Ok((ok, seg_end))
+            });
+            match res {
+                Ok((true, next_cur)) => {
+                    pinned_len = pinned_len.saturating_add(next_cur.saturating_sub(cur));
+                    cur = next_cur;
+                }
+                Ok((false, _)) => {
+                    if pinned_len > 0 {
+                        let _ = self.dec_ref(phys_block, pinned_len);
+                    }
+                    return Ok(false);
+                }
+                Err(e) => {
+                    if pinned_len > 0 {
+                        let _ = self.dec_ref(phys_block, pinned_len);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn replay_add_extent(&self, phys_block: u64, count: u64) -> Result {
+        if count == 0 {
+            return Ok(());
+        }
+        self.check_range(phys_block, count)?;
+        let mut cur = phys_block;
+        let end = phys_block.checked_add(count).ok_or(EINVAL)?;
+        while cur < end {
+            let idx = self.ag_index(cur);
+            let (delta, next_cur) = self.group(idx).with_lock(|g| -> Result<(u64, u64)> {
+                let ag_end = g.start_block.saturating_add(g.total_blocks);
+                let seg_end = end.min(ag_end);
+                if seg_end <= cur {
+                    return Err(EINVAL);
+                }
+                let before = g.free_blocks;
+                g.replay_add_extent_range(cur, seg_end - cur)?;
+                Ok((before.saturating_sub(g.free_blocks), seg_end))
+            })?;
+            if delta > 0 {
+                self.free_blocks_total.fetch_sub(delta, Ordering::Relaxed);
+            }
+            cur = next_cur;
+        }
+        Ok(())
+    }
+
     pub fn replay_mark_allocated(&self, phys_block: u64, count: u64) -> Result {
         if count == 0 {
             return Ok(());
@@ -2452,6 +2745,7 @@ impl ExtentAllocator {
                     let (freed_cnt, new_gmin) = self.group(idx).with_lock(|g| {
                         let mut freed_cnt = 0u64;
                         let mut moved_cnt = 0u64;
+                        let mut popped_cnt = 0u64;
                         while let Some((seq, start, cnt)) = g.heap_peek() {
                             if seq > durable_seq {
                                 break;
@@ -2462,8 +2756,9 @@ impl ExtentAllocator {
                                     Ok((f, mv)) => {
                                         freed_cnt += f;
                                         moved_cnt += mv;
+                                        popped_cnt += cnt;
                                         // Only discard ranges that are actually freed (not moved to tx_runs).
-                                        if f > 0 && mv == 0 && !discard_bdev.is_null() {
+                                        if f == cnt && mv == 0 && !discard_bdev.is_null() {
                                             let _ = to_discard.push((start, cnt), GFP_KERNEL);
                                         }
                                     }
@@ -2484,13 +2779,14 @@ impl ExtentAllocator {
                                 break;
                             };
                             let _ = g.heap_pop();
-                            g.free_range_raw_with_res(start, cnt, off_res, len_res);
-                            freed_cnt += cnt;
-                            if !discard_bdev.is_null() {
+                            let added = g.free_range_raw_with_res(start, cnt, off_res, len_res);
+                            freed_cnt += added;
+                            popped_cnt += cnt;
+                            if added == cnt && !discard_bdev.is_null() {
                                 let _ = to_discard.push((start, cnt), GFP_KERNEL);
                             }
                         }
-                        if freed_cnt > 0 || moved_cnt > 0 {
+                        if popped_cnt > 0 || freed_cnt > 0 || moved_cnt > 0 {
                             g.dirty = true;
                         }
                         if freed_cnt > 0 {
@@ -2500,9 +2796,9 @@ impl ExtentAllocator {
                         if moved_cnt > 0 {
                             self.tx_blocks_total.fetch_add(moved_cnt, Ordering::Relaxed);
                         }
-                        if freed_cnt + moved_cnt > 0 {
+                        if popped_cnt > 0 {
                             self.deferred_blocks
-                                .fetch_sub(freed_cnt + moved_cnt, Ordering::Release);
+                                .fetch_sub(popped_cnt, Ordering::Release);
                         }
                         let ng = g.heap_peek().map(|(s, _, _)| s).unwrap_or(u64::MAX);
                         (freed_cnt, ng)
@@ -2566,6 +2862,7 @@ impl ExtentAllocator {
                 }
                 let mut freed_cnt = 0u64;
                 let mut moved_cnt = 0u64;
+                let mut popped_cnt = 0u64;
                 let mut kept: KVec<(u64, u64, u64)> = KVec::new();
                 let old_def = core::mem::take(&mut g.deferred);
                 for (seq, start, cnt) in old_def.into_iter() {
@@ -2574,7 +2871,8 @@ impl ExtentAllocator {
                             if let Ok((f, mv)) = g.release_implicit_zero_to_free_or_tx(start, cnt) {
                                 freed_cnt += f;
                                 moved_cnt += mv;
-                                if f > 0 && mv == 0 && !discard_bdev.is_null() {
+                                popped_cnt += cnt;
+                                if f == cnt && mv == 0 && !discard_bdev.is_null() {
                                     let _ = to_discard.push((start, cnt), GFP_KERNEL);
                                 }
                             } else {
@@ -2584,9 +2882,10 @@ impl ExtentAllocator {
                             RBTreeNodeReservation::<u64, u64>::new(GFP_KERNEL),
                             RBTreeNodeReservation::<(u64, u64), ()>::new(GFP_KERNEL),
                         ) {
-                            g.free_range_raw_with_res(start, cnt, off_res, len_res);
-                            freed_cnt += cnt;
-                            if !discard_bdev.is_null() {
+                            let added = g.free_range_raw_with_res(start, cnt, off_res, len_res);
+                            freed_cnt += added;
+                            popped_cnt += cnt;
+                            if added == cnt && !discard_bdev.is_null() {
                                 let _ = to_discard.push((start, cnt), GFP_KERNEL);
                             }
                         } else {
@@ -2606,9 +2905,9 @@ impl ExtentAllocator {
                 if moved_cnt > 0 {
                     self.tx_blocks_total.fetch_add(moved_cnt, Ordering::Relaxed);
                 }
-                if freed_cnt + moved_cnt > 0 {
+                if popped_cnt > 0 {
                     self.deferred_blocks
-                        .fetch_sub(freed_cnt + moved_cnt, Ordering::Release);
+                        .fetch_sub(popped_cnt, Ordering::Release);
                 }
                 let ng = g.heap_peek().map(|(s, _, _)| s).unwrap_or(u64::MAX);
                 (freed_cnt, ng)
@@ -2761,14 +3060,21 @@ impl ExtentAllocator {
 
         self.total_data_blocks
             .store(plan.new_total_data_blocks, Ordering::Release);
-        self.free_blocks_total
-            .fetch_add(plan.added_blocks, Ordering::Release);
+        let ext_planned = plan.extend_last.as_ref().map_or(0, |x| x.1);
+        let new_ags_added = plan.added_blocks.saturating_sub(ext_planned);
+        if new_ags_added > 0 {
+            self.free_blocks_total
+                .fetch_add(new_ags_added, Ordering::Release);
+        }
 
         if let Some((ext_start, ext_len, off_res, len_res)) = plan.extend_last {
-            self.group(plan.old_groups - 1).with_lock(|g| {
+            let added = self.group(plan.old_groups - 1).with_lock(|g| {
                 g.total_blocks += ext_len;
-                g.free_range_raw_with_res(ext_start, ext_len, off_res, len_res);
+                g.free_range_raw_with_res(ext_start, ext_len, off_res, len_res)
             });
+            if added > 0 {
+                self.free_blocks_total.fetch_add(added, Ordering::Release);
+            }
         }
 
         self.active_groups.store(plan.new_groups, Ordering::Release);

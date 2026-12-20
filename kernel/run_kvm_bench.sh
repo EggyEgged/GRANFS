@@ -119,4 +119,11 @@ for suite, rows in suites.items():
         gm2 = math.exp(sum(math.log(x) for x in r_all) / len(r_all))
         print(f"  => Geomean (12 core workloads): {gm1:.2f}x ({(gm1-1)*100:+.1f}%)")
         print(f"  => Geomean (all 13 incl reflink): {gm2:.2f}x ({(gm2-1)*100:+.1f}%)")
+
+print("\n### Phase 4: Opportunistic Dedup-On & Hot-Pack Summary")
+with open(log_path) as f:
+    for line in f:
+        line = line.strip()
+        if line.startswith("DEDUP_BENCH|") or line.startswith("HOTPACK_BENCH|"):
+            print(" ", line)
 PYEOF

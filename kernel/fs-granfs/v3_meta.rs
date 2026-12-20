@@ -12,16 +12,18 @@ use crate::inode::{
     validate_extent, DirDelta, Extent, ExtentList, FastDir, GranfsInode, XattrItem, DIRTY_ATTR,
     DIRTY_CRCS, DIRTY_DELETED, DIRTY_DIR, DIRTY_EXTENTS, DIRTY_INLINE, DIRTY_NEW, DIRTY_ORPHAN,
     DIRTY_SYMLINK, DIRTY_VERITY, DIRTY_XATTR, EPHEM_ROOT, INODE_F_EPHEMERAL, INODE_F_VERITY,
+    DIRTY_HOT_PACK,
 };
 use crate::metacache::{BTreeKey, MetaCache, VerifyCtx};
 use crate::ondisk_btree::{
     decode_block_crc_chunk, decode_dir_hash_bucket, decode_dir_index_item, dir_hash_key,
     encode_block_crc_chunk, encode_dir_hash_bucket, encode_dir_index_item, lookup_item,
     scan_range, CowOp, CowSnapCtx, MetaDirHashEntry, MetaExtentItem, MetaInodeItem,
-    MetaVerityRootItem, INODE_FLAG_HAS_CRCS, INODE_FLAG_HAS_VERITY, INODE_FLAG_HAS_XATTRS,
-    INODE_FLAG_INLINE, META_ITEM_BLOCK_CRC, META_ITEM_DIR_HASH, META_ITEM_DIR_INDEX,
-    META_ITEM_EXTENT, META_ITEM_INLINE_DATA, META_ITEM_INODE, META_ITEM_MAX_PER_INODE,
-    META_ITEM_ORPHAN, META_ITEM_SYMLINK_CHUNK, META_ITEM_VERITY_EXTENT, META_ITEM_VERITY_ROOT,
+    MetaHotPackItem, MetaVerityRootItem, INODE_FLAG_HAS_CRCS, INODE_FLAG_HAS_HOT_PACK,
+    INODE_FLAG_HAS_VERITY, INODE_FLAG_HAS_XATTRS, INODE_FLAG_INLINE, META_ITEM_BLOCK_CRC,
+    META_ITEM_DIR_HASH, META_ITEM_DIR_INDEX, META_ITEM_EXTENT, META_ITEM_HOT_PACK,
+    META_ITEM_INLINE_DATA, META_ITEM_INODE, META_ITEM_MAX_PER_INODE, META_ITEM_ORPHAN,
+    META_ITEM_SYMLINK_CHUNK, META_ITEM_VERITY_EXTENT, META_ITEM_VERITY_ROOT,
     META_ITEM_XATTR_CHUNK, ORPHAN_OBJ_ID, SYMLINK_CHUNK_MAX, XATTR_CHUNK_MAX,
 };
 use core::sync::atomic::Ordering;
@@ -264,6 +266,33 @@ pub fn fault_inode_from_meta_tree(
         verity_root = Some(vr);
     }
 
+    let has_hot_pack = (mi.inline_flags & INODE_FLAG_HAS_HOT_PACK) != 0;
+    let mut hot_pack: Option<MetaHotPackItem> = None;
+    if has_hot_pack {
+        if !is_reg_mode(mi.mode) || is_inline {
+            return Err(EIO);
+        }
+        let Some(raw_hp) = lookup_item(
+            cache,
+            bdev,
+            ctx,
+            tree.root_block,
+            tree.tree_height,
+            NODE_TYPE_META,
+            tree.max_gen,
+            BTreeKey::new(ino, META_ITEM_HOT_PACK, 0),
+        )?
+        else {
+            return Err(EIO);
+        };
+        let hp = MetaHotPackItem::decode(
+            raw_hp.as_slice(),
+            ctx.data_start_block,
+            ctx.total_blocks,
+        )?;
+        hot_pack = Some(hp);
+    }
+
     let is_ephem_root = is_dir && (mi.fs_flags & INODE_F_EPHEMERAL) != 0;
     let dir_empty_init = !is_dir || is_ephem_root || mi.dir_next_seq == 0;
     let ptr = GranfsInode::new_with_rdev(ino, mi.mode, mi.uid, mi.gid, mi.nlink, mi.rdev)?;
@@ -275,6 +304,9 @@ pub fn fault_inode_from_meta_tree(
         (*ptr)
             .is_verity
             .store(verity_root.is_some(), Ordering::Release);
+        (*ptr)
+            .has_hot_pack
+            .store(hot_pack.is_some(), Ordering::Release);
         (*ptr).is_inline_atomic.store(is_inline, Ordering::Release);
         (*ptr).has_shared_extents.store(has_shared, Ordering::Release);
         (*ptr)
@@ -295,6 +327,7 @@ pub fn fault_inode_from_meta_tree(
             m.symlink = symlink;
             m.verity_root = verity_root;
             m.verity_extents = verity_extents;
+            m.hot_pack = hot_pack;
             Ok(())
         })
     };
@@ -980,6 +1013,7 @@ pub struct CapturedDirtyInode {
     pub has_xattrs: bool,
     pub has_crcs: bool,
     pub has_verity: bool,
+    pub has_hot_pack: bool,
     pub dir_next_seq: u64,
     pub extent_count_hint: u32,
     pub inline_data: KVec<u8>,
@@ -991,11 +1025,13 @@ pub struct CapturedDirtyInode {
     pub xattrs: KVec<XattrItem>,
     pub verity_root: Option<MetaVerityRootItem>,
     pub verity_extents: KVec<Extent>,
+    pub hot_pack: Option<MetaHotPackItem>,
 }
 
 /// Snapshot dirty fields from `gi` while `checkpoint_quiesce` write lock is held without clearing
 /// in-RAM dirty state; caller clears dirty bits via `clear_dirty_inode_after_commit` only after
 /// the checkpoint superblock commit succeeds.
+#[inline(never)]
 pub fn capture_dirty_inode(gi: &GranfsInode) -> Result<Option<CapturedDirtyInode>> {
     let _nofs = NofsGuard::new();
     if gi.is_ephemeral_child() || gi.is_tx_staged() {
@@ -1137,6 +1173,11 @@ pub fn capture_dirty_inode(gi: &GranfsInode) -> Result<Option<CapturedDirtyInode
             has_xattrs,
             has_crcs,
             has_verity: cap_verity_root.is_some(),
+            has_hot_pack: if (flags & DIRTY_DELETED) == 0 {
+                m.hot_pack.is_some()
+            } else {
+                false
+            },
             dir_next_seq: if is_ephem_root { 0 } else { m.dir.next_seq },
             extent_count_hint: m.extents.len() as u32,
             inline_data: cap_inline,
@@ -1148,6 +1189,13 @@ pub fn capture_dirty_inode(gi: &GranfsInode) -> Result<Option<CapturedDirtyInode
             xattrs: cap_xattrs,
             verity_root: cap_verity_root,
             verity_extents: cap_verity_extents,
+            hot_pack: if (flags & DIRTY_DELETED) == 0
+                && ((flags & DIRTY_HOT_PACK) != 0 || m.hot_pack.is_some())
+            {
+                m.hot_pack
+            } else {
+                None
+            },
         })
     })?;
 
@@ -1256,6 +1304,7 @@ pub fn capture_staged_inode_for_commit(
             has_xattrs: !cap_xattrs.is_empty(),
             has_crcs,
             has_verity: cap_verity_root.is_some(),
+            has_hot_pack: false,
             dir_next_seq: m.dir.next_seq,
             extent_count_hint: m.extents.len() as u32,
             inline_data: cap_inline,
@@ -1267,6 +1316,7 @@ pub fn capture_staged_inode_for_commit(
             xattrs: cap_xattrs,
             verity_root: cap_verity_root,
             verity_extents: cap_verity_extents,
+            hot_pack: None,
         })
     })?;
     Ok(res)
@@ -1287,6 +1337,7 @@ pub fn clear_dirty_inode_after_commit(gi: &GranfsInode) {
 }
 
 /// Convert a captured dirty inode into sorted/unsorted `CowOp`s against the previous `MetaTree`.
+#[inline(never)]
 pub fn append_captured_inode_ops(
     cache: &MetaCache,
     bdev: *mut bindings::block_device,
@@ -1338,7 +1389,8 @@ pub fn append_captured_inode_ops(
             | DIRTY_CRCS
             | DIRTY_XATTR
             | DIRTY_SYMLINK
-            | DIRTY_VERITY))
+            | DIRTY_VERITY
+            | DIRTY_HOT_PACK))
         != 0
     {
         let mut iflags = 0u8;
@@ -1353,6 +1405,9 @@ pub fn append_captured_inode_ops(
         }
         if cap.has_verity {
             iflags |= INODE_FLAG_HAS_VERITY;
+        }
+        if cap.has_hot_pack {
+            iflags |= INODE_FLAG_HAS_HOT_PACK;
         }
         let mi = MetaInodeItem {
             mode: cap.mode,
@@ -1515,6 +1570,20 @@ pub fn append_captured_inode_ops(
                     GFP_KERNEL,
                 )?;
             }
+        }
+    }
+
+    if (cap.flags & DIRTY_HOT_PACK) != 0 {
+        if let Some(ref hp) = cap.hot_pack {
+            ops.push(
+                CowOp::Upsert(BTreeKey::new(ino, META_ITEM_HOT_PACK, 0), hp.encode()?),
+                GFP_KERNEL,
+            )?;
+        } else {
+            ops.push(
+                CowOp::Delete(BTreeKey::new(ino, META_ITEM_HOT_PACK, 0)),
+                GFP_KERNEL,
+            )?;
         }
     }
 

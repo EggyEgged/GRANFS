@@ -22,6 +22,30 @@ const GRANFS_IOC_MEASURE_VERITY: libc::Ioctl = 0x8040_4706u32 as libc::Ioctl;
 const GRANFS_IOC_TX_BEGIN: libc::Ioctl = 0xC020_4707u32 as libc::Ioctl;
 const GRANFS_IOC_TX_COMMIT: libc::Ioctl = 0xC020_4708u32 as libc::Ioctl;
 const GRANFS_IOC_TX_ABORT: libc::Ioctl = 0x0000_4709u32 as libc::Ioctl;
+const GRANFS_IOC_PACK_HOT: libc::Ioctl = 0xC040_470Bu32 as libc::Ioctl;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GranfsPackHotEntry {
+    fd: i32,
+    flags: u32,
+    page_offset: u64,
+}
+
+#[repr(C)]
+struct GranfsPackHotArgs {
+    entries_ptr: u64,
+    entry_count: u32,
+    flags: u32,
+    out_pack_id: u64,
+    out_pack_phys_start: u64,
+    out_pack_blocks: u32,
+    out_inodes_packed: u32,
+    reserved: [u64; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<GranfsPackHotEntry>() == 16);
+const _: () = assert!(std::mem::size_of::<GranfsPackHotArgs>() == 64);
 
 #[repr(C)]
 struct GranfsResizeArgs {
@@ -401,6 +425,24 @@ enum Commands {
     Tx {
         #[command(subcommand)]
         action: TxAction,
+    },
+    /// Configure or inspect bounded-RAM opportunistic CoW deduplication
+    Dedup {
+        /// Mounted GRANFS mountpoint directory
+        mountpoint: PathBuf,
+        /// "status", "on", "opportunistic", "off", or power-of-two MiB cap ("1", "2", "4", "8", "16")
+        action: String,
+    },
+    /// Pack hot 4 KiB pages in execution order into one contiguous physical extent (`GRANFS_IOC_PACK_HOT`)
+    Pack {
+        /// Optional trace file with lines: `<path> <hex_or_dec_page_offset>`
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        /// Pack the first N 4 KiB pages of each positional file without explicit offsets
+        #[arg(long)]
+        first_pages: Option<u64>,
+        /// Target file specifications: `<path>` or `<path:off1,off2,...>`
+        specs: Vec<String>,
     },
 }
 
@@ -917,6 +959,24 @@ fn main() -> Result<()> {
                 );
             }
         },
+        Commands::Dedup { mountpoint, action } => {
+            if action == "status" {
+                let stats_file = mountpoint.join(".granfs").join("stats");
+                let content = std::fs::read_to_string(&stats_file)
+                    .with_context(|| format!("reading {}", stats_file.display()))?;
+                for line in content.lines() {
+                    if line.starts_with("dedup=") {
+                        println!("{line}");
+                    }
+                }
+            } else {
+                let ctl = ctl_path(&mountpoint).with_context(|| {
+                    format!("{} is not a mounted GRANFS volume", mountpoint.display())
+                })?;
+                send_ctl(&ctl, &format!("dedup {action}\n"))?;
+                println!("Applied 'dedup {action}' on {}", mountpoint.display());
+            }
+        }
         Commands::Tx { action } => match action {
             TxAction::Run { dir, cmd } => {
                 anyhow::ensure!(!cmd.is_empty(), "command must not be empty");
@@ -1006,6 +1066,129 @@ fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Pack {
+            trace,
+            first_pages,
+            specs,
+        } => {
+            fn parse_u64_auto(s: &str) -> Result<u64> {
+                let t = s.trim();
+                if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    u64::from_str_radix(hex, 16)
+                        .with_context(|| format!("invalid hex offset '{t}'"))
+                } else {
+                    t.parse::<u64>()
+                        .with_context(|| format!("invalid offset '{t}'"))
+                }
+            }
+
+            let mut req_pairs: Vec<(PathBuf, u64)> = Vec::new();
+            if let Some(trace_path) = trace {
+                let text = std::fs::read_to_string(&trace_path)
+                    .with_context(|| format!("reading trace file {}", trace_path.display()))?;
+                for (ln, line) in text.lines().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    let mut it = trimmed.split_whitespace();
+                    let p_str = it.next().with_context(|| {
+                        format!("{}:{}: missing path", trace_path.display(), ln + 1)
+                    })?;
+                    let off_str = it.next().with_context(|| {
+                        format!("{}:{}: missing page offset", trace_path.display(), ln + 1)
+                    })?;
+                    let off = parse_u64_auto(off_str)?;
+                    anyhow::ensure!(
+                        off.is_multiple_of(BLOCK_SIZE_U64),
+                        "{}:{}: offset {off} is not 4096-byte aligned",
+                        trace_path.display(),
+                        ln + 1
+                    );
+                    req_pairs.push((PathBuf::from(p_str), off));
+                }
+            }
+
+            for spec in specs {
+                if let Some((path_part, offs_part)) = spec.split_once(':') {
+                    let p = PathBuf::from(path_part);
+                    for tok in offs_part.split(',') {
+                        if tok.trim().is_empty() {
+                            continue;
+                        }
+                        let off = parse_u64_auto(tok)?;
+                        anyhow::ensure!(
+                            off.is_multiple_of(BLOCK_SIZE_U64),
+                            "offset {off} for {} is not 4096-byte aligned",
+                            p.display()
+                        );
+                        req_pairs.push((p.clone(), off));
+                    }
+                } else {
+                    let p = PathBuf::from(&spec);
+                    let meta =
+                        std::fs::metadata(&p).with_context(|| format!("stat {}", p.display()))?;
+                    let total_pages = meta.len().div_ceil(BLOCK_SIZE_U64);
+                    let take = first_pages.unwrap_or(total_pages).min(total_pages);
+                    for pg in 0..take {
+                        req_pairs.push((p.clone(), pg * BLOCK_SIZE_U64));
+                    }
+                }
+            }
+
+            anyhow::ensure!(!req_pairs.is_empty(), "no pages specified to pack");
+            anyhow::ensure!(req_pairs.len() <= 4096, "too many pages (>4096)");
+
+            let mut files: Vec<File> = Vec::new();
+            let mut path_to_fd: std::collections::HashMap<PathBuf, i32> =
+                std::collections::HashMap::new();
+            let mut entries: Vec<GranfsPackHotEntry> = Vec::with_capacity(req_pairs.len());
+            for (p, off) in req_pairs {
+                let fd = if let Some(&fd) = path_to_fd.get(&p) {
+                    fd
+                } else {
+                    let f = File::open(&p).with_context(|| format!("opening {}", p.display()))?;
+                    let fd = f.as_raw_fd();
+                    files.push(f);
+                    path_to_fd.insert(p, fd);
+                    fd
+                };
+                entries.push(GranfsPackHotEntry {
+                    fd,
+                    flags: 0,
+                    page_offset: off,
+                });
+            }
+
+            let target_fd = files[0].as_raw_fd();
+            let mut args = GranfsPackHotArgs {
+                entries_ptr: entries.as_ptr() as u64,
+                entry_count: entries.len() as u32,
+                flags: 0,
+                out_pack_id: 0,
+                out_pack_phys_start: 0,
+                out_pack_blocks: 0,
+                out_inodes_packed: 0,
+                reserved: [0; 3],
+            };
+            let rc = unsafe {
+                libc::ioctl(
+                    target_fd,
+                    GRANFS_IOC_PACK_HOT,
+                    &mut args as *mut GranfsPackHotArgs,
+                )
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error()).context("GRANFS_IOC_PACK_HOT failed");
+            }
+            println!(
+                "packed: pack_id={} pack_phys_start={} pack_blocks={} inodes_packed={}",
+                args.out_pack_id,
+                args.out_pack_phys_start,
+                args.out_pack_blocks,
+                args.out_inodes_packed
+            );
+        }
     }
     Ok(())
 }

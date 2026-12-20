@@ -239,19 +239,19 @@ for DEV in /dev/vd[a-n]; do
         fi
     fi
 done
-for DEV in /dev/vd[o-r]; do
+for DEV in /dev/vd[o-u]; do
     if [ -b "$DEV" ]; then
         if mount -t granfs "$DEV" /mnt/fuzz 2>/dev/null; then
             if cat /mnt/fuzz/evil >/dev/null 2>&1; then
-                echo "FAIL: hostile verity image $DEV allowed reading /evil!"
+                echo "FAIL: hostile image $DEV allowed reading /evil!"
                 umount /mnt/fuzz
                 halt_vm
             else
-                echo "[OK] hostile verity image $DEV mounted cleanly and rejected /evil read"
+                echo "[OK] hostile image $DEV mounted cleanly and rejected /evil read"
                 umount /mnt/fuzz
             fi
         else
-            echo "FAIL: mountable verity fuzz image $DEV unexpectedly failed mount!"
+            echo "FAIL: mountable fuzz image $DEV unexpectedly failed mount!"
             halt_vm
         fi
     fi

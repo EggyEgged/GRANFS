@@ -261,6 +261,44 @@ mount -t granfs -o noatime /dev/vda /mnt/test
 root_verify --mode verity_bench --dir /mnt/test
 umount /mnt/test
 
+# Phase 4: Opportunistic Dedup Overhead A/B Check (RAM disk, zero NVMe SLC-cache variance) + Hot-Pack (NVMe)
+echo ""
+echo "=== [PHASE 4] Dedup-On Overhead A/B Check & Hot-Pack Cold-Read Benchmark ==="
+DD_DEV="/dev/vda"
+DD_SUITE="nvme"
+if [ -b /dev/ram0 ]; then
+    DD_DEV="/dev/ram0"
+    DD_SUITE="ram"
+fi
+for DD_MODE in off on; do
+    mkfs-granfs -f "$DD_DEV" --compress off --wal-mb 64 --alloc-groups 16 >/dev/null
+    if [ "$DD_MODE" = "on" ]; then
+        mount -t granfs -o noatime,dedup=opportunistic "$DD_DEV" /mnt/test
+    else
+        mount -t granfs -o noatime "$DD_DEV" /mnt/test
+    fi
+    drop_caches
+    OUT=$(fio --minimal --name="seqw_dd_${DD_MODE}" --directory=/mnt/test --filename=fio_seq.bin --rw=write --bs=1M --size=256M --refill_buffers --ioengine=psync --end_fsync=1 --group_reporting)
+    DD_SEQ_W_KBS=$(echo "$OUT" | cut -d';' -f48)
+    drop_caches
+    OUT=$(fio --minimal --name="seqr_dd_${DD_MODE}" --directory=/mnt/test --filename=fio_seq.bin --rw=read --bs=1M --size=256M --ioengine=psync --group_reporting)
+    DD_SEQ_R_KBS=$(echo "$OUT" | cut -d';' -f7)
+    rm -f /mnt/test/fio_seq.bin
+    sync
+    drop_caches
+    DD_META=$(meta-bench /mnt/test --label "granfs-dedup-${DD_MODE}" --threads 8 --small-files 20000 --data-mb 256 | grep '^RESULT|')
+    echo "DEDUP_BENCH|$DD_SUITE|$DD_MODE|$DD_SEQ_W_KBS|$DD_SEQ_R_KBS|$DD_META"
+    if [ "$DD_MODE" = "on" ]; then
+        echo "DEDUP_BENCH|stats|$(grep '^dedup=' /mnt/test/.granfs/stats)"
+    fi
+    umount /mnt/test
+done
+
+mkfs-granfs -f /dev/vda --compress off --wal-mb 64 --alloc-groups 16 >/dev/null
+mount -t granfs -o noatime /dev/vda /mnt/test
+root_verify --mode hotpack_bench --dir /mnt/test
+umount /mnt/test
+
 echo "=== CHECKING DMESG FOR ANY WARNINGS OR BUGS ==="
 dmesg | grep -iE "BUG:|Oops:|WARNING:|granfs" | tail -n 30 || true
 echo "=== KVM BENCHMARK COMPLETE ==="

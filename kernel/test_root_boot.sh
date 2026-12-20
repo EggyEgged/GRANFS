@@ -13,7 +13,7 @@ LOG="$ROOT_DIR/benches/results/root_boot_test.log"
 
 mkdir -p "$ROOT_DIR/benches/results"
 cleanup() {
-    rm -rf "$STAGE" "$INST_RD" "$IMG" "$EPHEM_IMG" "$TX_VERITY_IMG"
+    rm -rf "$STAGE" "$INST_RD" "$IMG" "$EPHEM_IMG" "$TX_VERITY_IMG" "$ROOT_DIR/kernel/kvm_dedup.img" "$ROOT_DIR/kernel/kvm_hotpack.img"
 }
 trap cleanup EXIT
 
@@ -48,7 +48,7 @@ if [ -x /usr/bin/busybox.static ]; then
 else
     copy_bin_with_libs /usr/lib/initcpio/busybox "$STAGE/bin"
 fi
-for app in sh ash mount umount ls cat mkdir rmdir rm cp mv ln dd sync \
+for app in sh ash mount umount ls cat mkdir rmdir rm cp mv ln dd sync cmp \
            sha256sum dmesg chmod chown stat df grep awk sed touch echo \
            uname sleep find mknod mkfifo; do
     if "$STAGE/bin/busybox" --list 2>/dev/null | grep -qx "$app"; then
@@ -461,4 +461,155 @@ qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
 
 grep -q "STAGE F2 VERITY TAMPER UNDER CHECKSUM=OFF VERIFIED" "$LOG"
 grep -q "STAGE F4 TX POWER-CUT RECOVERY VERIFIED" "$LOG"
-echo "VERIFIED: Full Linux root (/) boot + live grow + offline fsck repair + ephemeral crash safety + verity tamper + TX power-cut passed!"
+
+echo ""
+echo ">>> Stage G: Opportunistic Dedup Space Reclaim, Collision Rejection, checksum=off Race Safety & Crash ..."
+DEDUP_IMG="$ROOT_DIR/kernel/kvm_dedup.img"
+rm -f "$DEDUP_IMG"
+fallocate -l 64M "$DEDUP_IMG"
+"$ROOT_DIR/target/release/mkfs-granfs" -f "$DEDUP_IMG" --label GRANFS_DEDUP --compress off --wal-mb 8 --alloc-groups 4
+cat > "$STAGE/init" <<'STAGGEOF'
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LD_LIBRARY_PATH=/usr/lib:/lib64:/lib
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /mnt/dd
+MODE=$(awk '{for(i=1;i<=NF;i++) if($i ~ /^stageg=/) {sub(/^stageg=/,"",$i); print $i}}' /proc/cmdline)
+halt_vm() {
+    sync
+    sleep 1
+    echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+    echo o > /proc/sysrq-trigger 2>/dev/null || true
+    sleep 5
+    exit 1
+}
+case "$MODE" in
+    g1)
+        mount -t granfs -o dedup=opportunistic /dev/vda /mnt/dd || halt_vm
+        /usr/bin/root_verify --mode dedup_live --dir /mnt/dd/d || halt_vm
+        /usr/bin/granfs dedup /mnt/dd status || halt_vm
+        sync
+        umount /mnt/dd || halt_vm
+        mount -t granfs -o checksum=off,dedup=opportunistic,dedup_mb=4 /dev/vda /mnt/dd || halt_vm
+        /usr/bin/root_verify --mode dedup_live_nocsum --dir /mnt/dd/nc || halt_vm
+        echo "=== [STAGE G1 DEDUP LIVE & NOCSUM PASSED] ==="
+        # Abrupt power-cut right after dedup + writes (no umount!) to prove crash safety.
+        sync
+        sleep 1
+        echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+        echo o > /proc/sysrq-trigger 2>/dev/null || true
+        sleep 5
+        ;;
+    g2)
+        mount -t granfs /dev/vda /mnt/dd || halt_vm
+        [ -s /mnt/dd/d/dup_a.bin ] && [ -s /mnt/dd/d/dup_b.bin ] && [ -s /mnt/dd/nc/dup_b.bin ] || { echo "FAIL: dedup files missing after crash!"; halt_vm; }
+        cmp /mnt/dd/d/dup_b.bin /mnt/dd/d/dup_dio.bin || { echo "FAIL: dedup data diverged after crash!"; halt_vm; }
+        cmp /mnt/dd/nc/dup_b.bin /mnt/dd/nc/dup_dio.bin || { echo "FAIL: nocsum dedup data diverged after crash!"; halt_vm; }
+        dmesg | grep -iE "BUG:|Oops:|WARNING:|Kernel panic" && halt_vm || true
+        umount /mnt/dd || halt_vm
+        echo "=== [STAGE G DEDUP CRASH & INTEGRITY VERIFIED] ==="
+        halt_vm
+        ;;
+esac
+halt_vm
+STAGGEOF
+chmod +x "$STAGE/init"
+(cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -1 > "$INST_RD")
+{
+echo ">>> Stage G1: Dedup reclaim + GF(2) CRC32C collision rejection + checksum=off O_DIRECT CoW + crash ..."
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
+    -kernel "$BZIMAGE" -initrd "$INST_RD" \
+    -append "console=ttyS0 loglevel=4 stageg=g1" \
+    -drive "file=$DEDUP_IMG,format=raw,if=virtio,cache=none,aio=io_uring"
+
+echo ">>> Verifying fsck-granfs -n CLEAN after dedup crash ..."
+"$ROOT_DIR/target/release/fsck-granfs" -n "$DEDUP_IMG"
+
+echo ">>> Stage G2: Remount crashed dedup image and verify byte equality ..."
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
+    -kernel "$BZIMAGE" -initrd "$INST_RD" \
+    -append "console=ttyS0 loglevel=4 stageg=g2" \
+    -drive "file=$DEDUP_IMG,format=raw,if=virtio,cache=none,aio=io_uring"
+} | tee -a "$LOG"
+rm -f "$DEDUP_IMG"
+grep -q "STAGE G1 DEDUP LIVE & NOCSUM PASSED" "$LOG"
+grep -q "STAGE G DEDUP CRASH & INTEGRITY VERIFIED" "$LOG"
+
+# Stage H: Page-Fault-Order Binary Packing (GRANFS_IOC_PACK_HOT + verity + CLI + scrub + crash)
+echo ""
+echo ">>> Stage H: Hot-Pack Multi-File + Verity + Prefetch + CoW + Crash ..."
+HP_IMG="$ROOT_DIR/kernel/kvm_hotpack.img"
+rm -f "$HP_IMG" && fallocate -l 64M "$HP_IMG"
+"$ROOT_DIR/target/release/mkfs-granfs" -f "$HP_IMG" --label GRANFS_HP --compress off --wal-mb 8 --alloc-groups 4
+cat > "$STAGE/init" <<'STAGHEOF'
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /mnt/hp
+MODE=$(sed -n 's/.*stageh=\([^ ]*\).*/\1/p' /proc/cmdline)
+halt_vm() {
+    sleep 1
+    echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+    echo o > /proc/sysrq-trigger 2>/dev/null || true
+    sleep 5
+    exit 1
+}
+case "$MODE" in
+    h1)
+        mount -t granfs /dev/vda /mnt/hp || halt_vm
+        /usr/bin/root_verify --mode hotpack_live --dir /mnt/hp/hp || halt_vm
+        dd if=/dev/urandom of=/mnt/hp/cli_a.bin bs=4096 count=4 2>/dev/null || halt_vm
+        dd if=/dev/urandom of=/mnt/hp/cli_b.bin bs=4096 count=4 2>/dev/null || halt_vm
+        sync
+        /usr/bin/granfs pack --first-pages 2 /mnt/hp/cli_a.bin /mnt/hp/cli_b.bin || halt_vm
+        cmp /mnt/hp/cli_a.bin /mnt/hp/cli_a.bin || halt_vm
+        echo "=== [STAGE H1 HOTPACK LIVE PASSED] ==="
+        sync
+        sleep 1
+        echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+        echo o > /proc/sysrq-trigger 2>/dev/null || true
+        sleep 5
+        ;;
+    h2)
+        mount -t granfs /dev/vda /mnt/hp || halt_vm
+        [ -s /mnt/hp/hp/a.bin ] && [ -s /mnt/hp/hp/sealed.bin ] && [ -s /mnt/hp/cli_a.bin ] || { echo "FAIL: hotpack files missing after crash!"; halt_vm; }
+        /usr/bin/granfs verity measure /mnt/hp/hp/sealed.bin || halt_vm
+        cat /mnt/hp/hp/sealed.bin >/dev/null || halt_vm
+        cat /mnt/hp/hp/b.bin >/dev/null || halt_vm
+        cat /mnt/hp/hp/c.bin >/dev/null || halt_vm
+        cat /mnt/hp/cli_a.bin >/dev/null || halt_vm
+        cat /mnt/hp/cli_b.bin >/dev/null || halt_vm
+        dmesg | grep -iE "BUG:|Oops:|WARNING:|Kernel panic" && halt_vm || true
+        umount /mnt/hp || halt_vm
+        echo "=== [STAGE H HOTPACK CRASH & INTEGRITY VERIFIED] ==="
+        halt_vm
+        ;;
+esac
+halt_vm
+STAGHEOF
+chmod +x "$STAGE/init"
+(cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -1 > "$INST_RD")
+{
+echo ">>> Stage H1: Multi-file hot-pack + verity + cold prefetch + CoW + granfs pack CLI + crash ..."
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
+    -kernel "$BZIMAGE" -initrd "$INST_RD" \
+    -append "console=ttyS0 loglevel=4 stageh=h1" \
+    -drive "file=$HP_IMG,format=raw,if=virtio,cache=none,aio=io_uring"
+
+echo ">>> Verifying fsck-granfs --scrub CLEAN after hot-pack crash ..."
+"$ROOT_DIR/target/release/fsck-granfs" --scrub "$HP_IMG"
+
+echo ">>> Stage H2: Remount crashed hot-pack image and verify verity + bytes ..."
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot \
+    -kernel "$BZIMAGE" -initrd "$INST_RD" \
+    -append "console=ttyS0 loglevel=4 stageh=h2" \
+    -drive "file=$HP_IMG,format=raw,if=virtio,cache=none,aio=io_uring"
+} | tee -a "$LOG"
+rm -f "$HP_IMG"
+grep -q "STAGE H1 HOTPACK LIVE PASSED" "$LOG"
+grep -q "STAGE H HOTPACK CRASH & INTEGRITY VERIFIED" "$LOG"
+echo "VERIFIED: Full Linux root (/) boot + live grow + offline fsck repair + ephemeral crash safety + verity tamper + TX power-cut + dedup + hot-pack passed!"

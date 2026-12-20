@@ -22,6 +22,30 @@ const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660Bu32 as libc::Ioctl;
 const GRANFS_IOC_RESIZE_FS: libc::Ioctl = 0x4010_4701u32 as libc::Ioctl;
 const GRANFS_IOC_ENABLE_VERITY: libc::Ioctl = 0xC040_4705u32 as libc::Ioctl;
 const GRANFS_IOC_MEASURE_VERITY: libc::Ioctl = 0x8040_4706u32 as libc::Ioctl;
+const GRANFS_IOC_PACK_HOT: libc::Ioctl = 0xC040_470Bu32 as libc::Ioctl;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GranfsPackHotEntry {
+    fd: i32,
+    flags: u32,
+    page_offset: u64,
+}
+
+#[repr(C)]
+struct GranfsPackHotArgs {
+    entries_ptr: u64,
+    entry_count: u32,
+    flags: u32,
+    out_pack_id: u64,
+    out_pack_phys_start: u64,
+    out_pack_blocks: u32,
+    out_inodes_packed: u32,
+    reserved: [u64; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<GranfsPackHotEntry>() == 16);
+const _: () = assert!(std::mem::size_of::<GranfsPackHotArgs>() == 64);
 const GRANFS_IOC_TX_BEGIN: libc::Ioctl = 0xC020_4707u32 as libc::Ioctl;
 const GRANFS_IOC_TX_COMMIT: libc::Ioctl = 0xC020_4708u32 as libc::Ioctl;
 const GRANFS_IOC_TX_ABORT: libc::Ioctl = 0x0000_4709u32 as libc::Ioctl;
@@ -493,6 +517,210 @@ fn make_verity_fuzz_images(out_dir: &Path) {
         dev.write_blocks(1, &sbb).unwrap();
     }
     println!("Generated 4 mountable hostile verity fuzz images (fuzz15..fuzz18).");
+
+    // 19..21: Genuine mountable v3 images with crafted hostile META_ITEM_HOT_PACK items on /evil (ino=2).
+    use granfs_core::btree_v3::{
+        EXTENT_F_HOT_PACK, HOT_PACK_VERSION, INODE_FLAG_HAS_HOT_PACK, INODE_FLAG_INLINE,
+        MAX_HOT_PACK_BLOCKS, META_ITEM_HOT_PACK, META_ITEM_INLINE_DATA, MetaHotPackItem,
+    };
+
+    let hp_oob = MetaHotPackItem {
+        version: HOT_PACK_VERSION,
+        flags: EXTENT_F_HOT_PACK,
+        pad: 0,
+        pack_blocks: 2,
+        pack_id: 1,
+        pack_phys_start: 99_999,
+        reserved: 0,
+    };
+    let hp_oversize = MetaHotPackItem {
+        version: HOT_PACK_VERSION,
+        flags: EXTENT_F_HOT_PACK,
+        pad: 0,
+        pack_blocks: MAX_HOT_PACK_BLOCKS + 1,
+        pack_id: 2,
+        pack_phys_start: 2048,
+        reserved: 0,
+    };
+    let mut hp_bad_ver = MetaHotPackItem::new(3, 2048, 2).encode();
+    hp_bad_ver[0] = 99;
+
+    let hp_cases: [(&str, bool, [u8; 32]); 3] = [
+        ("fuzz19_hotpack_oob_phys.img", false, hp_oob.encode()),
+        (
+            "fuzz20_hotpack_oversize_blocks.img",
+            false,
+            hp_oversize.encode(),
+        ),
+        ("fuzz21_hotpack_bad_ver_inline.img", true, hp_bad_ver),
+    ];
+
+    for (fname, is_inline, hp_bytes) in hp_cases {
+        let img = out_dir.join(fname);
+        let dev = BlockDevice::create_image(&img, 16 * 1024 * 1024, true).unwrap();
+        let mut sb = GranFs::mkfs_v3(
+            dev.clone(),
+            MkfsOptions {
+                label: "HFUZZ".into(),
+                wal_mb: 2,
+                compression: CompressionMode::Off,
+                checksum: ChecksumMode::Crc32c,
+                alloc_groups: 4,
+            },
+        )
+        .unwrap();
+        let mut next_blk = sb.data_start_block;
+        let data_phys = next_blk;
+        if !is_inline {
+            next_blk += 2;
+            dev.write_blocks(data_phys, &[0u8; 8192]).unwrap();
+        }
+        let dir_name = b"evil";
+        let h = fnv1a_64(dir_name);
+        let mut meta_items: Vec<(BTreeKey, Vec<u8>)> = vec![
+            (
+                BTreeKey::new(ROOT_INO, META_ITEM_INODE, 0),
+                MetaInodeItem {
+                    mode: 0o040755,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 2,
+                    rdev: 0,
+                    fs_flags: 0,
+                    size: 0,
+                    atime: ts,
+                    mtime: ts,
+                    ctime: ts,
+                    inline_flags: 0,
+                    dir_next_seq: 1,
+                    extent_count_hint: 0,
+                }
+                .encode(),
+            ),
+            (
+                BTreeKey::new(ROOT_INO, META_ITEM_DIR_HASH, h),
+                encode_dir_hash_bucket(&[MetaDirHashEntry {
+                    child_ino: 2,
+                    d_type: 8,
+                    dir_seq: 0,
+                    name: dir_name.to_vec(),
+                }])
+                .unwrap(),
+            ),
+            (
+                BTreeKey::new(ROOT_INO, META_ITEM_DIR_INDEX, 0),
+                MetaDirIndexItem {
+                    child_ino: 2,
+                    d_type: 8,
+                    name: dir_name.to_vec(),
+                }
+                .encode()
+                .unwrap(),
+            ),
+            (
+                BTreeKey::new(2, META_ITEM_INODE, 0),
+                MetaInodeItem {
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 1,
+                    rdev: 0,
+                    fs_flags: 0,
+                    size: if is_inline { 4 } else { 8192 },
+                    atime: ts,
+                    mtime: ts,
+                    ctime: ts,
+                    inline_flags: INODE_FLAG_HAS_HOT_PACK
+                        | if is_inline { INODE_FLAG_INLINE } else { 0 },
+                    dir_next_seq: 0,
+                    extent_count_hint: if is_inline { 0 } else { 1 },
+                }
+                .encode(),
+            ),
+            (BTreeKey::new(2, META_ITEM_HOT_PACK, 0), hp_bytes.to_vec()),
+        ];
+        if is_inline {
+            meta_items.push((BTreeKey::new(2, META_ITEM_INLINE_DATA, 0), b"evil".to_vec()));
+        } else {
+            meta_items.push((
+                BTreeKey::new(2, META_ITEM_EXTENT, 0),
+                MetaExtentItem {
+                    logical_len: 8192,
+                    phys_block: data_phys,
+                    phys_blocks: 2,
+                    birth_gen: 2,
+                }
+                .encode(),
+            ));
+        }
+        meta_items.sort_by_key(|(k, _)| *k);
+
+        let (meta_root, meta_h, meta_nodes, snap_root, snap_h, snap_nodes) = {
+            let mut alloc_blk = || -> granfs_core::FsResult<u64> {
+                let b = next_blk;
+                next_blk += 1;
+                Ok(b)
+            };
+            let (mr, mh, mn) =
+                bulk_load_nodes(meta_items, NODE_TYPE_META, 2, sb.uuid, &mut alloc_blk).unwrap();
+            let (sr, sh, sn) =
+                bulk_load_nodes(Vec::new(), NODE_TYPE_SNAP, 2, sb.uuid, &mut alloc_blk).unwrap();
+            (mr, mh, mn, sr, sh, sn)
+        };
+        let alloc_reserve = next_blk + 4;
+        let ag_size = sb.ag_size_blocks;
+        let mut alloc_items: Vec<(BTreeKey, Vec<u8>)> = Vec::new();
+        for ag in 0..sb.num_alloc_groups {
+            let ag_s = sb.data_start_block + ag as u64 * ag_size;
+            let ag_e = (ag_s + ag_size).min(sb.total_blocks);
+            let ag_len = ag_e.saturating_sub(ag_s);
+            alloc_items.push((
+                BTreeKey::new(ag as u64, ALLOC_ITEM_AG_DESC, 0),
+                AllocAgDescItem {
+                    start_block: ag_s,
+                    total_blocks: ag_len,
+                }
+                .encode(),
+            ));
+            let fs = ag_s.max(alloc_reserve);
+            if fs < ag_e {
+                alloc_items.push((
+                    BTreeKey::new(ag as u64, ALLOC_ITEM_FREE_RUN, fs),
+                    (ag_e - fs).to_le_bytes().to_vec(),
+                ));
+            }
+        }
+        alloc_items.sort_by_key(|(k, _)| *k);
+        let mut alloc_blk2 = || -> granfs_core::FsResult<u64> {
+            let b = next_blk;
+            next_blk += 1;
+            Ok(b)
+        };
+        let (alloc_root, alloc_h, alloc_nodes) =
+            bulk_load_nodes(alloc_items, NODE_TYPE_ALLOC, 2, sb.uuid, &mut alloc_blk2).unwrap();
+        assert!(next_blk <= alloc_reserve);
+
+        for (b, buf) in meta_nodes
+            .iter()
+            .chain(snap_nodes.iter())
+            .chain(alloc_nodes.iter())
+        {
+            dev.write_blocks(*b, buf).unwrap();
+        }
+        sb.generation = 2;
+        sb.next_ino = 3;
+        sb.live_inode_count = 2;
+        sb.meta_root_block = meta_root;
+        sb.meta_tree_height = meta_h;
+        sb.snap_root_block = snap_root;
+        sb.snap_tree_height = snap_h;
+        sb.alloc_root_block = alloc_root;
+        sb.alloc_tree_height = alloc_h;
+        let sbb: [u8; BLOCK_SIZE_USIZE] = sb.encode();
+        dev.write_blocks(0, &sbb).unwrap();
+        dev.write_blocks(1, &sbb).unwrap();
+    }
+    println!("Generated 3 mountable hostile hot-pack fuzz images (fuzz19..fuzz21).");
 }
 
 #[repr(C)]
@@ -557,6 +785,325 @@ fn first_fiemap_phys(f: &File) -> u64 {
     fm.fm_extents[0].fe_physical
 }
 
+fn fiemap_phys_at(f: &File, off: u64) -> u64 {
+    let mut fm = FiemapWithExtents {
+        fm_start: off,
+        fm_length: 4096,
+        fm_flags: 0,
+        fm_mapped_extents: 0,
+        fm_extent_count: 8,
+        fm_reserved: 0,
+        fm_extents: [FiemapExtent {
+            fe_logical: 0,
+            fe_physical: 0,
+            fe_length: 0,
+            fe_reserved64: [0; 2],
+            fe_flags: 0,
+            fe_reserved: [0; 3],
+        }; 8],
+    };
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_FIEMAP, &mut fm as *mut _) };
+    assert!(
+        rc >= 0,
+        "FS_IOC_FIEMAP at {off} failed: {}",
+        std::io::Error::last_os_error()
+    );
+    assert!(
+        fm.fm_mapped_extents >= 1,
+        "expected mapped extent at offset {off}"
+    );
+    let e = fm.fm_extents[0];
+    assert!(off >= e.fe_logical && off < e.fe_logical + e.fe_length);
+    e.fe_physical + (off - e.fe_logical)
+}
+
+fn drop_caches_guest() {
+    let _ = std::fs::write("/proc/sys/vm/drop_caches", "3\n");
+}
+
+fn pattern_page(tag: u8, page_idx: usize) -> Vec<u8> {
+    let mut out = vec![0u8; 4096];
+    for (i, b) in out.iter_mut().enumerate() {
+        let mut x = ((tag as u64) << 32) ^ ((page_idx as u64) << 12) ^ (i as u64);
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        *b = (x ^ (x >> 27)) as u8;
+    }
+    out
+}
+
+fn pack_hot_ioctl(files: &[&File], pairs: &[(usize, u64)]) -> GranfsPackHotArgs {
+    let entries: Vec<GranfsPackHotEntry> = pairs
+        .iter()
+        .map(|&(fi, off)| GranfsPackHotEntry {
+            fd: files[fi].as_raw_fd(),
+            flags: 0,
+            page_offset: off,
+        })
+        .collect();
+    let mut args = GranfsPackHotArgs {
+        entries_ptr: entries.as_ptr() as u64,
+        entry_count: entries.len() as u32,
+        flags: 0,
+        out_pack_id: 0,
+        out_pack_phys_start: 0,
+        out_pack_blocks: 0,
+        out_inodes_packed: 0,
+        reserved: [0; 3],
+    };
+    let rc = unsafe { libc::ioctl(files[0].as_raw_fd(), GRANFS_IOC_PACK_HOT, &mut args) };
+    assert!(
+        rc == 0,
+        "GRANFS_IOC_PACK_HOT failed: {}",
+        std::io::Error::last_os_error()
+    );
+    args
+}
+
+fn run_hotpack_live(base: &Path, ctl_mnt: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::create_dir_all(base).unwrap();
+    let stats = ctl_mnt.join(".granfs").join("stats");
+
+    // Create 4 files interleaved with padding so hot pages live at scattered physical offsets.
+    let names = ["a.bin", "b.bin", "c.bin", "sealed.bin"];
+    let mut orig_data: Vec<Vec<u8>> = Vec::new();
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    for (idx, name) in names.iter().enumerate() {
+        let p = base.join(name);
+        let mut buf = Vec::with_capacity(16 * 4096);
+        for pg in 0..16usize {
+            buf.extend_from_slice(&pattern_page((idx + 1) as u8, pg));
+        }
+        std::fs::write(&p, &buf).unwrap();
+        File::open(&p).unwrap().sync_all().unwrap();
+        orig_data.push(buf);
+        paths.push(p);
+
+        let pad = base.join(format!("pad_{idx}.bin"));
+        std::fs::write(&pad, vec![0xA0u8 + idx as u8; 128 * 1024]).unwrap();
+        File::open(&pad).unwrap().sync_all().unwrap();
+    }
+
+    // Seal `sealed.bin` with BLAKE3 Merkle tree (`INODE_F_VERITY`); must be opened read-only (no writers -> ETXTBSY).
+    let sealed_ro = File::open(&paths[3]).unwrap();
+    let ver_en = enable_verity(&sealed_ro);
+    drop(sealed_ro);
+    let root_before = ver_en.root_hash;
+
+    // Record timestamps and sizes BEFORE packing.
+    let meta_before: Vec<(u64, i64, i64, i64, i64)> = paths
+        .iter()
+        .map(|p| {
+            let m = std::fs::metadata(p).unwrap();
+            (
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        })
+        .collect();
+
+    let files: Vec<File> = paths.iter().map(|p| File::open(p).unwrap()).collect();
+    let frefs: Vec<&File> = files.iter().collect();
+
+    // Execution order interleaving all 4 files (including sealed.bin) + a duplicate entry to test dedup.
+    let order: Vec<(usize, u64)> = vec![
+        (0, 0),
+        (3, 0),
+        (1, 4096),
+        (3, 12288),
+        (2, 8192),
+        (0, 16384),
+        (1, 20480),
+        (3, 4096),
+        (2, 24576),
+        (0, 0), // duplicate -> deduplicated preserving first-seen slot 0
+        (0, 32768),
+        (1, 36864),
+        (2, 40960),
+    ];
+    let expected_unique: Vec<(usize, u64)> = order
+        .iter()
+        .copied()
+        .filter({
+            let mut seen = std::collections::HashSet::new();
+            move |&x| seen.insert(x)
+        })
+        .collect();
+    let res = pack_hot_ioctl(&frefs, &order);
+    assert!(res.out_pack_id != 0);
+    assert_eq!(res.out_pack_blocks as usize, expected_unique.len());
+    assert_eq!(res.out_inodes_packed, 4);
+
+    // Verify exact contiguous FIEMAP order matches execution order!
+    let pack_base = res.out_pack_phys_start * 4096;
+    for (slot, &(fi, off)) in expected_unique.iter().enumerate() {
+        let got_phys = fiemap_phys_at(&files[fi], off);
+        assert_eq!(
+            got_phys,
+            pack_base + (slot as u64) * 4096,
+            "slot {slot} file {fi} off {off} not packed contiguously"
+        );
+    }
+
+    // Verify unchanged verity BLAKE3 root, i_size, mtime, ctime!
+    let ver_after = measure_verity(&files[3]);
+    assert_eq!(
+        ver_after.root_hash, root_before,
+        "verity root changed after pack!"
+    );
+    for (idx, p) in paths.iter().enumerate() {
+        let m = std::fs::metadata(p).unwrap();
+        let after = (
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        );
+        assert_eq!(
+            after,
+            meta_before[idx],
+            "metadata/timestamps churned on {}",
+            p.display()
+        );
+    }
+    drop(files);
+
+    // Drop caches and read cold across all 4 files (incl. sealed.bin), verifying prefetch hits!
+    let st_pre = std::fs::read_to_string(&stats).unwrap();
+    let reads_before = parse_stat_u64(&st_pre, "hot_pack_prefetch_reads").unwrap_or(0);
+    let hits_before = parse_stat_u64(&st_pre, "hot_pack_prefetch_hits").unwrap_or(0);
+    drop_caches_guest();
+    let mut page_buf = [0u8; 4096];
+    for &(fi, off) in &expected_unique {
+        let mut f = File::open(&paths[fi]).unwrap();
+        use std::io::{Seek, SeekFrom};
+        f.seek(SeekFrom::Start(off)).unwrap();
+        f.read_exact(&mut page_buf).unwrap();
+        assert_eq!(
+            &page_buf[..],
+            &orig_data[fi][off as usize..off as usize + 4096],
+            "cold packed read mismatch file={fi} off={off}"
+        );
+    }
+    let st_post = std::fs::read_to_string(&stats).unwrap();
+    let reads_after = parse_stat_u64(&st_post, "hot_pack_prefetch_reads").unwrap_or(0);
+    let hits_after = parse_stat_u64(&st_post, "hot_pack_prefetch_hits").unwrap_or(0);
+    assert_eq!(
+        reads_after,
+        reads_before + 1,
+        "expected exactly 1 sequential pack prefetch read across all 4 files: {reads_before} -> {reads_after} stats={st_post}"
+    );
+    assert!(
+        hits_after >= hits_before + 4,
+        "expected >= 4 prefetch hits (at least 1 per packed file), got {hits_before} -> {hits_after} stats={st_post}"
+    );
+    // Verify full contents of all 4 files (including untouched pages).
+    for (idx, p) in paths.iter().enumerate() {
+        assert_eq!(std::fs::read(p).unwrap(), orig_data[idx]);
+    }
+    println!(
+        "[OK] hotpack_live: pack_id={} phys={} blks={} verity+mtime+ctime intact prefetch_reads={}->{} hits={}->{}",
+        res.out_pack_id,
+        res.out_pack_phys_start,
+        res.out_pack_blocks,
+        reads_before,
+        reads_after,
+        hits_before,
+        hits_after
+    );
+
+    // Post-pack CoW write to packed page 0 of a.bin MUST isolate all other files!
+    let mut f_a = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&paths[0])
+        .unwrap();
+    let cow_page = vec![0xEEu8; 4096];
+    use std::io::{Seek, SeekFrom};
+    f_a.seek(SeekFrom::Start(0)).unwrap();
+    f_a.write_all(&cow_page).unwrap();
+    f_a.sync_all().unwrap();
+    drop(f_a);
+    let got_a = std::fs::read(&paths[0]).unwrap();
+    assert_eq!(&got_a[..4096], &cow_page[..]);
+    assert_eq!(&got_a[4096..], &orig_data[0][4096..]);
+    for idx in 1..4 {
+        assert_eq!(std::fs::read(&paths[idx]).unwrap(), orig_data[idx]);
+    }
+    println!("[OK] hotpack_live: post-pack CoW write isolated sibling packed files");
+}
+
+fn run_hotpack_bench(base: &Path) {
+    use std::io::{Seek, SeekFrom};
+    use std::time::Instant;
+    let d = base.join("hp_bench");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+
+    const N_FILES: usize = 16;
+    const HOT_PER_FILE: usize = 16; // 256 scattered 4 KiB hot pages (1 MiB pack)
+    const FILE_PAGES: usize = 128; // 512 KiB per file (hot pages spaced every 8 pages = 32 KiB)
+    let mut paths = Vec::with_capacity(N_FILES);
+    let mut order = Vec::with_capacity(N_FILES * HOT_PER_FILE);
+    for fi in 0..N_FILES {
+        let p = d.join(format!("lib_{fi:02}.so"));
+        let mut buf = vec![0u8; FILE_PAGES * 4096];
+        for pg in 0..FILE_PAGES {
+            buf[pg * 4096..(pg + 1) * 4096].copy_from_slice(&pattern_page((fi + 1) as u8, pg));
+        }
+        std::fs::write(&p, &buf).unwrap();
+        File::open(&p).unwrap().sync_all().unwrap();
+        paths.push(p);
+    }
+    // Interleave fault order across all 16 files to mimic cold ELF/DSO startup faults.
+    for h in 0..HOT_PER_FILE {
+        for fi in 0..N_FILES {
+            order.push((fi, (h * 8 * 4096) as u64));
+        }
+    }
+
+    let measure = |paths: &[std::path::PathBuf], order: &[(usize, u64)]| -> f64 {
+        let mut samples = Vec::new();
+        let mut buf = [0u8; 4096];
+        for _ in 0..3 {
+            drop_caches_guest();
+            let files: Vec<File> = paths.iter().map(|p| File::open(p).unwrap()).collect();
+            let t0 = Instant::now();
+            for &(fi, off) in order {
+                let mut f = &files[fi];
+                f.seek(SeekFrom::Start(off)).unwrap();
+                f.read_exact(&mut buf).unwrap();
+            }
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[1]
+    };
+
+    let scattered_ms = measure(&paths, &order);
+    let files: Vec<File> = paths.iter().map(|p| File::open(p).unwrap()).collect();
+    let frefs: Vec<&File> = files.iter().collect();
+    let res = pack_hot_ioctl(&frefs, &order);
+    drop(files);
+    let packed_ms = measure(&paths, &order);
+    let speedup = scattered_ms / packed_ms.max(0.001);
+    println!(
+        "HOTPACK_BENCH|pages={}|files={}|pack_blocks={}|scattered_ms={:.3}|packed_ms={:.3}|speedup={:.2}x",
+        order.len(),
+        N_FILES,
+        res.out_pack_blocks,
+        scattered_ms,
+        packed_ms,
+        speedup
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 fn cstr(s: &str) -> CString {
     CString::new(s).unwrap()
 }
@@ -565,9 +1112,338 @@ fn check(rc: libc::c_int, msg: &str) {
     assert!(rc >= 0, "{msg}: {}", std::io::Error::last_os_error());
 }
 
+fn parse_stat_u64(stats: &str, key: &str) -> Option<u64> {
+    let prefix = format!("{key}=");
+    for tok in stats.split_whitespace() {
+        if let Some(val) = tok.strip_prefix(&prefix) {
+            return val.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn statfs_free_blocks(path: &Path) -> u64 {
+    let c = cstr(&path.to_string_lossy());
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c.as_ptr(), &mut sfs) };
+    check(rc, "statfs");
+    sfs.f_bfree as u64
+}
+
+fn crc32c_table_sw() -> [u32; 256] {
+    let mut tbl = [0u32; 256];
+    for i in 0..256u32 {
+        let mut c = i;
+        for _ in 0..8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0x82F6_3B78;
+            } else {
+                c >>= 1;
+            }
+        }
+        tbl[i as usize] = c;
+    }
+    tbl
+}
+
+fn crc32c_sw(tbl: &[u32; 256], data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c = (c >> 8) ^ tbl[((c ^ b as u32) & 0xFF) as usize];
+    }
+    c ^ !0u32
+}
+
+fn forge_crc32c_collision_4k(orig: &[u8; 4096], flip_pos: usize) -> [u8; 4096] {
+    let tbl = crc32c_table_sw();
+    let mut inv = [0u8; 256];
+    for i in 0..256 {
+        inv[(tbl[i] >> 24) as usize] = i as u8;
+    }
+    let crc_raw = |data: &[u8]| -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c = (c >> 8) ^ tbl[((c ^ b as u32) & 0xFF) as usize];
+        }
+        c
+    };
+    let target = crc_raw(orig);
+    let mut out = *orig;
+    out[flip_pos] ^= 0xFF;
+    let before_tail = crc_raw(&out[..4092]);
+    let mut cur = target;
+    for _ in 0..4 {
+        let k = inv[(cur >> 24) as usize];
+        cur = ((cur ^ tbl[k as usize]) << 8) ^ (k as u32);
+    }
+    out[4092..4096].copy_from_slice(&(cur ^ before_tail).to_le_bytes());
+    assert_eq!(crc32c_sw(&tbl, orig), crc32c_sw(&tbl, &out));
+    assert_ne!(orig, &out);
+    out
+}
+
+fn alloc_aligned_4k(nbytes: usize, fill: u8) -> (Vec<u8>, usize) {
+    let mut buf = vec![fill; nbytes + 4096];
+    let addr = buf.as_ptr() as usize;
+    let mis = addr % 4096;
+    let off = if mis == 0 { 0 } else { 4096 - mis };
+    buf[off..off + nbytes].fill(fill);
+    (buf, off)
+}
+
+fn first_fiemap_phys_path(path: &Path) -> u64 {
+    let f = File::open(path).unwrap();
+    first_fiemap_phys(&f)
+}
+
+fn run_dedup_live(base: &Path, ctl_mnt: &Path, expect_checksum_off: bool) {
+    std::fs::create_dir_all(base).unwrap();
+    let ctl = ctl_mnt.join(".granfs").join("ctl");
+    let stats = ctl_mnt.join(".granfs").join("stats");
+
+    // 1. Validate invalid dedup ring sizes are rejected with EINVAL.
+    for bad in ["3", "32", "0foo", "99"] {
+        let mut f = OpenOptions::new().write(true).open(&ctl).unwrap();
+        let err = f
+            .write_all(format!("dedup {bad}\n").as_bytes())
+            .unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EINVAL),
+            "expected EINVAL for dedup {bad}, got {err}"
+        );
+    }
+    std::fs::write(&ctl, "dedup 4\n").unwrap();
+    let st0 = std::fs::read_to_string(&stats).unwrap();
+    assert!(st0.contains("dedup=on dedup_mb=4"), "bad stats: {st0}");
+
+    // 2. Write 3 identical 4 MiB non-repeating files (buffered + O_DIRECT), wait for background dedup, verify reclaim.
+    let mut payload = vec![0u8; 4 * 1024 * 1024];
+    for (i, b) in payload.iter_mut().enumerate() {
+        let mut x = (i as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        *b = (x ^ (x >> 31)) as u8;
+    }
+    let free_before = statfs_free_blocks(ctl_mnt);
+    let p1 = base.join("dup_a.bin");
+    let p2 = base.join("dup_b.bin");
+    let p3 = base.join("dup_dio.bin");
+    std::fs::write(&p1, &payload).unwrap();
+    File::open(&p1).unwrap().sync_all().unwrap();
+    std::fs::write(&p2, &payload).unwrap();
+    File::open(&p2).unwrap().sync_all().unwrap();
+
+    // O_DIRECT write of identical payload
+    let (mut abuf, aoff) = alloc_aligned_4k(payload.len(), 0);
+    abuf[aoff..aoff + payload.len()].copy_from_slice(&payload);
+    let f3 = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&p3)
+        .unwrap();
+    let mut wdone = 0usize;
+    while wdone < payload.len() {
+        let chunk = (payload.len() - wdone).min(256 * 1024);
+        let nw = unsafe {
+            libc::pwrite(
+                f3.as_raw_fd(),
+                abuf[aoff + wdone..].as_ptr().cast(),
+                chunk,
+                wdone as libc::loff_t,
+            )
+        };
+        assert_eq!(nw, chunk as isize, "O_DIRECT dup write failed");
+        wdone += chunk;
+    }
+    f3.sync_all().unwrap();
+    drop(f3);
+
+    // Poll `.granfs/stats` for background dedup worker to finish duplicate blocks.
+    // A fragmented 1-block boundary across 2x1024 blocks can leave at most 1 straddling 4-block chunk un-deduped.
+    let mut hits = 0u64;
+    let mut saved = 0u64;
+    for _ in 0..200 {
+        let s = std::fs::read_to_string(&stats).unwrap();
+        hits = parse_stat_u64(&s, "dedup_hits").unwrap_or(0);
+        saved = parse_stat_u64(&s, "dedup_blocks_saved").unwrap_or(0);
+        if saved >= 2000 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let s2 = std::fs::read_to_string(&stats).unwrap();
+            hits = parse_stat_u64(&s2, "dedup_hits").unwrap_or(hits);
+            saved = parse_stat_u64(&s2, "dedup_blocks_saved").unwrap_or(saved);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::fs::write(&ctl, "checkpoint\n").unwrap();
+    let free_after = statfs_free_blocks(ctl_mnt);
+    let pa = first_fiemap_phys_path(&p1);
+    let pb = first_fiemap_phys_path(&p2);
+    let pc = first_fiemap_phys_path(&p3);
+    assert!(
+        hits > 0 && saved > 0,
+        "expected dedup hits>0 saved>0, got hits={hits} saved={saved}"
+    );
+    assert_eq!(
+        pa, pb,
+        "expected dup_a and dup_b to share phys block ({pa} vs {pb})"
+    );
+    assert_eq!(
+        pa, pc,
+        "expected dup_a and dup_dio to share phys block ({pa} vs {pc})"
+    );
+    assert_eq!(std::fs::read(&p1).unwrap(), payload);
+    assert_eq!(std::fs::read(&p2).unwrap(), payload);
+    assert_eq!(std::fs::read(&p3).unwrap(), payload);
+    let final_stats = std::fs::read_to_string(&stats).unwrap();
+    let used_delta = free_before.saturating_sub(free_after);
+    assert!(
+        used_delta < 1600,
+        "expected dedup space reclaim (3x1024 blks -> ~1024 used): free_before={free_before} free_after={free_after} used_delta={used_delta} saved={saved} stats={final_stats}"
+    );
+    println!(
+        "[OK] dedup reclaim (checksum_off={expect_checksum_off}): hits={hits} saved_blks={saved} shared_phys={pa} free={free_before}->{free_after} (used_delta={used_delta})"
+    );
+
+    // 3. Deterministic GF(2) CRC32C hash-collision rejection test!
+    let mut blk0 = [0u8; 4096];
+    for (i, b) in blk0.iter_mut().enumerate() {
+        *b = ((i * 37) ^ 0xA5) as u8;
+    }
+    let blk0_coll = forge_crc32c_collision_4k(&blk0, 13);
+    let mut col_a = Vec::with_capacity(16384);
+    let mut col_b = Vec::with_capacity(16384);
+    col_a.extend_from_slice(&blk0);
+    col_b.extend_from_slice(&blk0_coll);
+    for blk_i in 1u8..4 {
+        col_a.extend_from_slice(&[blk_i; 4096]);
+        col_b.extend_from_slice(&[blk_i; 4096]);
+    }
+    let st_pre_col = std::fs::read_to_string(&stats).unwrap();
+    let cols_before = parse_stat_u64(&st_pre_col, "dedup_collisions").unwrap_or(0);
+    let ca = base.join("col_a.bin");
+    let cb = base.join("col_b.bin");
+    // Use O_DIRECT 16 KiB writes so checksum=off allocates each 4-block chunk contiguously even on a fragmented AG.
+    let (mut ca_buf, ca_off) = alloc_aligned_4k(col_a.len(), 0);
+    ca_buf[ca_off..ca_off + col_a.len()].copy_from_slice(&col_a);
+    let (mut cb_buf, cb_off) = alloc_aligned_4k(col_b.len(), 0);
+    cb_buf[cb_off..cb_off + col_b.len()].copy_from_slice(&col_b);
+    let fa = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&ca)
+        .unwrap();
+    let nwa = unsafe { libc::pwrite(fa.as_raw_fd(), ca_buf[ca_off..].as_ptr().cast(), 16384, 0) };
+    assert_eq!(nwa, 16384, "col_a O_DIRECT write failed");
+    fa.sync_all().unwrap();
+    drop(fa);
+    let fb = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&cb)
+        .unwrap();
+    let nwb = unsafe { libc::pwrite(fb.as_raw_fd(), cb_buf[cb_off..].as_ptr().cast(), 16384, 0) };
+    assert_eq!(nwb, 16384, "col_b O_DIRECT write failed");
+    fb.sync_all().unwrap();
+    drop(fb);
+
+    let mut cols_after = cols_before;
+    for _ in 0..100 {
+        let s = std::fs::read_to_string(&stats).unwrap();
+        cols_after = parse_stat_u64(&s, "dedup_collisions").unwrap_or(0);
+        if cols_after > cols_before {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        cols_after > cols_before,
+        "expected deterministic CRC32C collision rejection (before={cols_before} after={cols_after})"
+    );
+    assert_eq!(
+        std::fs::read(&ca).unwrap(),
+        col_a,
+        "collision corrupted col_a!"
+    );
+    assert_eq!(
+        std::fs::read(&cb).unwrap(),
+        col_b,
+        "collision corrupted col_b!"
+    );
+    assert_ne!(
+        first_fiemap_phys_path(&ca),
+        first_fiemap_phys_path(&cb),
+        "colliding files MUST NOT share physical block!"
+    );
+    println!(
+        "[OK] dedup byte-for-byte collision rejection verified (collisions={cols_before}->{cols_after})"
+    );
+
+    // 4. Overwrite candidate via O_DIRECT after dedup and assert target stays intact (especially under checksum=off!).
+    let (ovbuf, ovoff) = alloc_aligned_4k(4096, 0xEE);
+    let fd_ov = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&p1)
+        .unwrap();
+    let nw = unsafe { libc::pwrite(fd_ov.as_raw_fd(), ovbuf[ovoff..].as_ptr().cast(), 4096, 0) };
+    assert_eq!(nw, 4096, "candidate O_DIRECT overwrite failed");
+    fd_ov.sync_all().unwrap();
+    drop(fd_ov);
+
+    let got_p1 = std::fs::read(&p1).unwrap();
+    let got_p2 = std::fs::read(&p2).unwrap();
+    let got_p3 = std::fs::read(&p3).unwrap();
+    assert!(got_p1[..4096].iter().all(|&b| b == 0xEE));
+    assert_eq!(&got_p1[4096..], &payload[4096..]);
+    assert_eq!(
+        got_p2, payload,
+        "overwriting dedup candidate corrupted dup_b!"
+    );
+    assert_eq!(
+        got_p3, payload,
+        "overwriting dedup candidate corrupted dup_dio!"
+    );
+    println!("[OK] dedup post-dedup O_DIRECT candidate overwrite CoW isolation verified");
+}
+
 fn main() {
     let args = Args::parse();
     let base = Path::new(&args.dir);
+
+    if args.mode == "dedup_live" {
+        let mnt = base.parent().unwrap_or(base);
+        run_dedup_live(base, mnt, false);
+        return;
+    }
+
+    if args.mode == "dedup_live_nocsum" {
+        let mnt = base.parent().unwrap_or(base);
+        run_dedup_live(base, mnt, true);
+        return;
+    }
+
+    if args.mode == "hotpack_live" {
+        let mnt = base.parent().unwrap_or(base);
+        run_hotpack_live(base, mnt);
+        return;
+    }
+
+    if args.mode == "hotpack_bench" {
+        run_hotpack_bench(base);
+        return;
+    }
 
     if args.mode == "make_verity_fuzz" {
         make_verity_fuzz_images(base);

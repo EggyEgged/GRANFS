@@ -125,6 +125,23 @@ void rust_helper_granfs_lock_two_nondirectories(struct inode *inode1, struct ino
 	lock_two_nondirectories(inode1, inode2);
 }
 
+bool rust_helper_granfs_trylock_two_nondirectories(struct inode *inode1, struct inode *inode2)
+{
+	if (!inode1 || !inode2)
+		return false;
+	if (inode1 == inode2)
+		return inode_trylock(inode1) != 0;
+	if (inode1 > inode2)
+		swap(inode1, inode2);
+	if (!inode_trylock(inode1))
+		return false;
+	if (!inode_trylock(inode2)) {
+		inode_unlock(inode1);
+		return false;
+	}
+	return true;
+}
+
 void rust_helper_granfs_unlock_two_nondirectories(struct inode *inode1, struct inode *inode2)
 {
 	unlock_two_nondirectories(inode1, inode2);
@@ -555,6 +572,28 @@ void rust_helper_granfs_spin_init(spinlock_t *lock)
 	spin_lock_init(lock);
 }
 
+#ifdef CONFIG_DEBUG_SPINLOCK
+static struct lock_class_key granfs_spin_keys[3];
+static const char *const granfs_spin_names[3] = {
+	"granfs_dio_spinlock",
+	"granfs_dedup_shard_spinlock",
+	"granfs_dedup_queue_spinlock",
+};
+#endif
+
+void rust_helper_granfs_spin_init_class(spinlock_t *lock, unsigned int cls)
+{
+#ifdef CONFIG_DEBUG_SPINLOCK
+	unsigned int idx = cls < 3 ? cls : 0;
+
+	__raw_spin_lock_init(spinlock_check(lock), granfs_spin_names[idx],
+			     &granfs_spin_keys[idx], LD_WAIT_CONFIG);
+#else
+	(void)cls;
+	spin_lock_init(lock);
+#endif
+}
+
 void rust_helper_granfs_spin_lock(spinlock_t *lock)
 {
 	spin_lock(lock);
@@ -565,14 +604,16 @@ void rust_helper_granfs_spin_unlock(spinlock_t *lock)
 	spin_unlock(lock);
 }
 
-static struct lock_class_key granfs_mutex_keys[6];
-static const char *const granfs_mutex_names[6] = {
+static struct lock_class_key granfs_mutex_keys[8];
+static const char *const granfs_mutex_names[8] = {
 	"granfs_ag_mutex",
 	"granfs_reap_mutex",
 	"granfs_sbmeta_mutex",
 	"granfs_wal_mutex",
 	"granfs_metacache_mutex",
 	"granfs_tx_table_mutex",
+	"granfs_dedup_ctrl_mutex",
+	"granfs_hotpack_cache_mutex",
 };
 
 void rust_helper_granfs_mutex_init(struct mutex *lock)
@@ -582,7 +623,7 @@ void rust_helper_granfs_mutex_init(struct mutex *lock)
 
 void rust_helper_granfs_mutex_init_class(struct mutex *lock, unsigned int cls)
 {
-	unsigned int idx = cls < 6 ? cls : 0;
+	unsigned int idx = cls < 8 ? cls : 0;
 
 	__mutex_init(lock, granfs_mutex_names[idx], &granfs_mutex_keys[idx]);
 }
@@ -1124,9 +1165,37 @@ bool rust_helper_granfs_cancel_delayed_work_sync(struct delayed_work *dwork)
 	return cancel_delayed_work_sync(dwork);
 }
 
+bool rust_helper_granfs_queue_delayed_work(struct workqueue_struct *wq,
+					   struct delayed_work *dwork,
+					   unsigned long delay_ms)
+{
+	return queue_delayed_work(wq, dwork, msecs_to_jiffies(delay_ms));
+}
+
 struct workqueue_struct *rust_helper_granfs_alloc_ioend_wq(void)
 {
 	return alloc_workqueue("granfs-ioend", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+}
+
+struct workqueue_struct *rust_helper_granfs_alloc_dedup_wq(void)
+{
+	return alloc_workqueue("granfs-dedup", WQ_UNBOUND | WQ_CPU_INTENSIVE, 1);
+}
+
+bool rust_helper_granfs_cancel_work_sync(struct work_struct *work)
+{
+	return cancel_work_sync(work);
+}
+
+int rust_helper_granfs_filemap_write_and_wait_range(struct address_space *mapping,
+						    loff_t lstart, loff_t lend)
+{
+	return filemap_write_and_wait_range(mapping, lstart, lend);
+}
+
+bool rust_helper_granfs_sb_active(const struct super_block *sb)
+{
+	return (sb->s_flags & SB_ACTIVE) != 0;
 }
 
 void rust_helper_granfs_destroy_wq(struct workqueue_struct *wq)
@@ -1521,6 +1590,23 @@ void rust_helper_granfs_dput(struct dentry *dentry)
 {
 	if (dentry)
 		dput(dentry);
+}
+
+/* ---- Hot-pack (GRANFS_IOC_PACK_HOT) helpers ---- */
+struct file *rust_helper_granfs_fget(unsigned int fd)
+{
+	return fget(fd);
+}
+
+void rust_helper_granfs_fput(struct file *file)
+{
+	if (file)
+		fput(file);
+}
+
+bool rust_helper_granfs_inode_has_dirty_pages(struct inode *inode)
+{
+	return mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY);
 }
 
 void rust_helper_granfs_shrink_dcache_parent(struct dentry *dentry)

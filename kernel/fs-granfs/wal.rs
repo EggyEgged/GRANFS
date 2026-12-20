@@ -275,7 +275,10 @@ impl<'a> SliceWriter<'a> {
 impl WalOp<'_> {
     #[inline]
     fn marks_extent_data(&self) -> bool {
-        matches!(*self, WalOp::AddExtent { .. } | WalOp::SetVerity { .. })
+        matches!(
+            *self,
+            WalOp::AddExtent { .. } | WalOp::CloneExtent { .. } | WalOp::SetVerity { .. }
+        )
     }
 
     #[inline]
@@ -842,6 +845,11 @@ impl KernelWal {
                 }
             }
         }
+    }
+
+    #[inline]
+    pub fn live_span_blocks(&self) -> u64 {
+        self.live_span_atomic.load(Ordering::Relaxed)
     }
 
     #[inline]

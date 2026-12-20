@@ -23,6 +23,7 @@ pub const DIRTY_DELETED: u32 = 1 << 7;
 pub const DIRTY_ORPHAN: u32 = 1 << 8;
 pub const DIRTY_NEW: u32 = 1 << 9;
 pub const DIRTY_VERITY: u32 = 1 << 10;
+pub const DIRTY_HOT_PACK: u32 = 1 << 11;
 
 /// Internal `fs_flags` bit (bit 24, unused by Linux `FS_*_FL`) persisted on top-level
 /// `granfs.ephemeral` root directories so they remain empty ephemeral roots after crash/remount.
@@ -862,6 +863,7 @@ pub struct InodeMeta {
     pub xattrs: KVec<XattrItem>,
     pub verity_root: Option<crate::ondisk_btree::MetaVerityRootItem>,
     pub verity_extents: ExtentList,
+    pub hot_pack: Option<crate::ondisk_btree::MetaHotPackItem>,
 }
 
 impl InodeMeta {
@@ -918,6 +920,7 @@ pub struct GranfsInode {
     pub times_dirty: AtomicBool,
     pub ephemeral_state: AtomicU8,
     pub is_verity: AtomicBool,
+    pub has_hot_pack: AtomicBool,
     pub tx_id: AtomicU64,
     pub is_tx_root: AtomicBool,
     pub tx_gen: AtomicU64,
@@ -960,6 +963,7 @@ impl GranfsInode {
                 times_dirty: AtomicBool::new(false),
                 ephemeral_state: AtomicU8::new(EPHEM_DURABLE),
                 is_verity: AtomicBool::new(false),
+                has_hot_pack: AtomicBool::new(false),
                 tx_id: AtomicU64::new(0),
                 is_tx_root: AtomicBool::new(false),
                 tx_gen: AtomicU64::new(0),
@@ -988,6 +992,7 @@ impl GranfsInode {
                     xattrs: KVec::new(),
                     verity_root: None,
                     verity_extents: ExtentList::new(),
+                    hot_pack: None,
                 }),
             },
             GFP_KERNEL,
